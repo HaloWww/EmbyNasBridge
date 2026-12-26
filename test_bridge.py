@@ -80,7 +80,11 @@ with TemporaryDirectory() as d:
     a,z='a'*40,'b'*40
     Fake.items=[dict(Id='1',Name='TEST-1010'),dict(Id='2',Name='test_101')]
     assert [i['id'] for i in b.matches(c)]==['2']
-    assert post('status',code=c)['versions']==['普通版']
+    with patch.object(b,'catalog',side_effect=AssertionError('full scan on status')):
+        assert post('status',code=c)==dict(count=1,versions=['普通版'],ltx=False)
+        assert post('status',code=c,refresh=True)['count']==1
+        assert not post('status',code='YMDD-504')['count']
+    print('PASS status and refresh bypass catalog; dedup search hits and reject longer codes')
     Fake.items[1]['Path']='/films/TEST-101-LTX/movie.mp4'
     assert post('status',code=c,refresh=True)['ltx']
     Fake.items.pop()

@@ -1,6 +1,6 @@
 const vm=require('node:vm'),assert=require('node:assert/strict');
 const source=require('node:fs').readFileSync('nas.user.js','utf8');
-const id='7'.repeat(36), code='TEST-101';
+const id='7'.repeat(36), code='YMDD-504';
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
@@ -22,9 +22,9 @@ async function run(type){
     location:{hostname:'javdb.com'},alert(){},prompt:q=>{prompts.push(q);return '2'},
     document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:code,after(b){bar=b}}:null,querySelectorAll:()=>items,createElement:el}};
   ctx.GM_openInTab=url=>{
-    assert(url.includes('/movie/TEST-101#'));
+    assert(url.includes('/movie/YMDD-504#'));
     if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+code,hash:'#bridge='+id},
-      document:{addEventListener(){},removeEventListener(){},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('copy-btn')?type.startsWith('copy')?[{title:code+'-LTX',innerText:'复制 磁力',click:()=>clipboard.writeText(row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
+      document:{addEventListener(){},removeEventListener(){},body:{innerText:type==='missing'?'x'.repeat(400)+'未找到与「YMDD-504」匹配的作品':type==='different'?'未找到与「YMDD-5040」匹配的作品':''},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('copy-btn')?type.startsWith('copy')?[{title:code+'-LTX',innerText:'复制 磁力',click:()=>clipboard.writeText(row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){}};
   };
   await vm.runInNewContext(source,ctx);
@@ -34,14 +34,14 @@ async function run(type){
   const [library,ltx,actions]=bar.children;
   assert(library.textContent.includes(type==='hit'?'未入库':type==='existing'?'LTX':'普通版'));
   if(type==='blocked')assert(ltx.textContent.includes('访问受限'));
-  if(type==='404')assert(ltx.textContent.includes('没有对应资源'));
+  if(type==='404'||type==='missing')assert(ltx.textContent.includes('没有对应资源'));
   if(type==='timeout')assert(ltx.textContent.includes('超时'));
   if(type==='existing'){
     assert.equal(actions.children.length,0);
     console.log('PASS LTX already in Emby');
     return;
   }
-  const useLtx=['hit','copyauto'].includes(type);
+  const useLtx=['hit','copyauto','different'].includes(type);
   if(useLtx){
     assert.equal(actions.children.length,1);
     assert(!items[0].button);
@@ -59,4 +59,4 @@ async function run(type){
   assert(calls[1].body.magnet.includes((useLtx?'c':'b').repeat(40)));
   console.log('PASS auto lookup, no auto submit, selected row:',type);
 }
-(async()=>{for(const k of ['hit','404','blocked','wrong','timeout','copyauto','copywrong','existing'])await run(k)})();
+(async()=>{for(const k of ['hit','missing','different','404','blocked','wrong','timeout','copyauto','copywrong','existing'])await run(k)})();

@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.3
+// @version      0.6.4
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -70,7 +70,12 @@ if(location.hostname==='ltxlib.dpdns.org'){
     if(location.pathname!='/movie/'+req.code) return;
     const page=document.querySelector('main')||document.body;
     const title=[document.title,...Array.from(page.querySelectorAll('h1,h2'),x=>x.innerText)].join(' ').toUpperCase();
-    const hint=title+' '+(page.innerText||'').slice(0,300);
+    const text=(page.innerText||'')+' '+(document.body?.innerText||'');
+    const hint=title+' '+text.slice(0,300);
+    const missing=(title+' '+text).normalize('NFKC').replace(/\s+/g,'').toUpperCase();
+    if(missing.includes('未找到与「'+req.code+'」匹配的作品')){
+      result={missing:true,error:'LTX：没有对应资源'};break;
+    }
     if(/403 FORBIDDEN|ACCESS DENIED|JUST A MOMENT|访问受限|请先登录|请验证您是真人/i.test(hint)){result={error:'LTX：访问受限'};break;}
     if(/404 NOT FOUND|影片不存在|未找到影片|找不到该影片|没有找到相关影片|暂无资源|未找到相关资源/i.test(hint)){result={missing:true,error:'LTX：没有对应资源'};break;}
     if(!new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])').test(title))continue;
@@ -110,11 +115,11 @@ GM_registerMenuCommand('设置 NAS 接口',()=>{
 function api(path,data){
   return new Promise((resolve,reject)=>GM_xmlhttpRequest({
     method:'POST',url:GM_getValue('url')+path,anonymous:true,redirect:'error',
-    timeout:path==='/status'?5000:90000,headers:{Authorization:'Bearer '+GM_getValue('token'),'Content-Type':'application/json'},
+    timeout:path==='/status'?10000:90000,headers:{Authorization:'Bearer '+GM_getValue('token'),'Content-Type':'application/json'},
     data:JSON.stringify(data),onload:r=>{
       try{const v=JSON.parse(r.responseText);if(v.error)reject(Error(v.error));else resolve(v)}
       catch{reject(Error('NAS HTTP '+r.status))}
-    },onerror:()=>reject(Error('无法连接 NAS')),ontimeout:()=>reject(Error('请求超时，请查看任务'))
+    },onerror:()=>reject(Error('无法连接 NAS')),ontimeout:()=>reject(Error(path==='/status'?'查询超时，请点刷新重试':'请求超时，请查看任务'))
   }));
 }
 GM_registerMenuCommand('任务状态 / 重试',async()=>{
@@ -125,7 +130,7 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
   }catch(e){alert(e.message)}
 });
 async function lookup(code,force=false){
-  const cache='ltx:'+code;
+  const cache='ltx:064:'+code;
   const prev=GM_getValue(cache);
   if(!force&&prev?.expires>Date.now())return prev.hit;
   const id=crypto.randomUUID(),key='lookup:'+id;

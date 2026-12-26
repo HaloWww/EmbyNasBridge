@@ -168,10 +168,7 @@ class Bridge:
                 Fields='Path,ProviderIds,Tags',StartIndex=i,Limit=500,EnableTotalRecordCount='true')).json()
             rows=page['Items']
             for row in rows:
-                path=Path(row.get('Path') or '')
-                values=(row.get('Name',''),path.stem,path.parent.name,*(row.get('ProviderIds') or {}).values())
-                sources=[(x.get('Name',''),x.get('Path','')) for x in row.get('MediaSources') or []]
-                result.append((row['Id'],values,sources,row.get('Tags') or []))
+                result.append(self.catalog_row(row))
             i+=len(rows)
             if i>=page['TotalRecordCount']:break
             if not rows:raise Stop('Emby 分页不完整')
@@ -179,29 +176,45 @@ class Bridge:
         self.catalog_until=time.monotonic()+90
         return result
 
-    def matches(self,code,cached=False):
+    def matches(self,code,cached=False,rows=None):
         pattern=re.compile(r'(?<![A-Z0-9])'+code.replace('-',r'[-_ ]?')+r'(?![A-Z0-9])',re.I)
         ltx=re.compile(r'(?<![A-Z0-9])LTX(?![A-Z0-9])',re.I)
         hits=[]
-        for item,values,sources,tags in self.catalog(cached):
+        for item,values,sources,tags in (self.catalog(cached) if rows is None else rows):
             source_values=[str(name)+' '+str(path) for name,path in sources]
             if not any(pattern.search(str(v)) for v in (*values,*source_values)):continue
             tagged=any(ltx.search(str(v)) for v in (*values[:3],*tags,*source_values))
             hits.append(dict(id=item,name=values[0],ltx=tagged))
         return hits
 
+    @staticmethod
+    def catalog_row(row):
+        path=Path(row.get('Path') or '')
+        values=(row.get('Name',''),path.stem,path.parent.name,*(row.get('ProviderIds') or {}).values())
+        sources=[(x.get('Name',''),x.get('Path','')) for x in row.get('MediaSources') or []]
+        return row['Id'],values,sources,row.get('Tags') or []
+
     def status(self,code,refresh=False):
-        hits=self.matches(code,not refresh)
+        # Interactive requests never wait on the writer's full-library lock.
+        candidates={}
+        for sep in ('-','_',' ',''):
+            term=code.replace('-',sep)
+            start=0
+            while True:
+                page=self.emby('Items',params=dict(SearchTerm=term,Recursive='true',
+                    IncludeItemTypes='Movie,Video',Fields='Path,ProviderIds,Tags,MediaSources',
+                    StartIndex=start,Limit=100,EnableTotalRecordCount='true')).json()
+                rows=page['Items']
+                for row in rows:candidates[row['Id']]=self.catalog_row(row)
+                start+=len(rows)
+                if start>=page['TotalRecordCount']:break
+                if not rows:raise Stop('Emby 搜索分页不完整')
+        hits=self.matches(code,rows=candidates.values())
         versions=set('LTX' if x['ltx'] else '普通版' for x in hits)
-        if hits:
-            ids=','.join(str(x['id']) for x in hits[:30])
-            extra=self.emby('Items',params=dict(Ids=ids,StartIndex=0,Limit=30,Fields='MediaSources')).json()
-            for item in extra['Items']:
-                if str(item.get('Id')) not in ids.split(','):continue
-                sources=item.get('MediaSources') or []
-                if any(re.search(r'(?i)(?<![A-Z0-9])LTX(?![A-Z0-9])',str(x.get('Name'))+' '+str(x.get('Path'))) for x in sources):
-                    if len(hits)==1 and len(sources)==1:versions.discard('普通版')
-                    versions.add('LTX')
+        for hit in hits:
+            sources=candidates[hit['id']][2]
+            if len(sources)>1 and any(not re.search(r'(?i)(?<![A-Z0-9])LTX(?![A-Z0-9])',str(x)) for x in sources):
+                versions.add('普通版')
         owned=self.lib/code
         marker=owned/'.bridge'
         if marker.is_file() and not marker.is_symlink() and not owned.is_symlink():
