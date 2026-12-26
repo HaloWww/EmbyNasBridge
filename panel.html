@@ -110,7 +110,16 @@ function show(){
   if(!state.tasks.length)el('log').append(make('p','暂无任务'));
   for(const t of state.tasks){
    const line=make('div','');
-   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({deferred:'等待刮削',local:'等待导入',skipped:'Emby 已有，跳过',done:'已完成',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({deferred:'等待刮削',local:'等待导入',skipped:'Emby 有同番号，已跳过（未比较文件内容）',done:'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   if(t.phase==='done'){
+    const verify=make('button','核对 Emby 收录');
+    verify.onclick=async()=>{
+     verify.disabled=true;
+     try{const row=await api('verify',{h:t.h});verify.textContent=row.indexed?'已收录 · ID '+row.id:'尚未查到，点击复查'}
+     catch(e){msg(e.message,true)}finally{verify.disabled=false}
+    };
+    line.append(verify);
+   }
    if(t.phase==='deferred'&&t.reason)line.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
    if((t.error||t.phase==='deferred')&&t.phase!=='cancelled'){
     for(const action of ['retry','cancel']){

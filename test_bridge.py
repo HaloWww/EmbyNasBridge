@@ -16,10 +16,11 @@ class Fake(BaseHTTPRequestHandler):
         p=urlsplit(self.path)
         q=parse_qs(p.query)
         data=self.rfile.read(int(self.headers.get('Content-Length',0)))
-        if p.path=='/Items':
+        if p.path=='/Library/VirtualFolders':result=[{'Locations':['/movies']}]
+        elif p.path=='/Items':
             assert self.headers['X-Emby-Token']=='fake'
-            i=int(q['StartIndex'][0])
-            result=dict(Items=self.items[i:i+1],TotalRecordCount=len(self.items))
+            i=int(q.get('StartIndex',['0'])[0])
+            result=dict(Items=self.items if "SearchTerm" in q else self.items[i:i+1],TotalRecordCount=len(self.items))
         elif p.path.endswith('/login'): result='Ok.'
         elif p.path.endswith('/info'):
             row=self.rows.get(q['hashes'][0])
@@ -113,7 +114,13 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert post('tasks')[0]['phase']=='done',post('tasks')
     assert z not in Fake.rows and a in Fake.rows
-    assert video.read_bytes()==b'b'*4096
+    assert not video.exists()
+    assert (dest/'TEST-101-LTX.mp4').read_bytes()==b'b'*4096
+    assert not b.library_warning
+    assert not b.verify_item(z)['indexed']
+    Fake.items.append(dict(Id='78',Name=c,Path='/movies/TEST-101/TEST-101-LTX.mp4'))
+    assert b.verify_item(z)['id']=='78'
+    Fake.items.pop()
     assert (b.lib/('.bridge-backup-'+z)/video.name).read_bytes()==b'a'*4096
     for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
         with Image.open(dest/file) as im:
@@ -148,7 +155,13 @@ with TemporaryDirectory() as d:
     assert len(post('tasks'))==3,post('tasks')
     t=post('tasks')[0]
     assert (t['phase'],t['mode'],t['src'])==('done','inbox','LTX'),t
-    assert (b.lib/'TEST-605'/'TEST-605.mkv').read_bytes()==movie.read_bytes()
+    assert (b.lib/'TEST-605'/'TEST-605-LTX.mkv').read_bytes()==movie.read_bytes()
+    nfo=b.lib/'TEST-605'/'movie.nfo'
+    mark_ltx(nfo)
+    tree=ElementTree.parse(nfo)
+    assert tree.findtext('title').endswith('-LTX') and tree.findtext('title').count('-LTX')==1
+    assert tree.findtext('id')=='TEST-605' and len(tree.findall("tag[.='LTX']"))==1
+    print('PASS LTX suffix MP4/MKV, title, tag, ID preservation, index verification')
     assert not list(b.lib.glob('.bridge-new-*'))
     print('PASS watch stability, recursive scan, source preserved, LTX, partial/symlink/disc exclusion, dedup, no qB')
     # Public first; a missing session must not consume a download slot.

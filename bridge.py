@@ -16,6 +16,23 @@ class Stop(Exception): pass
 class Deferred(Stop): pass
 ART=('movie.nfo','thumb.jpg','poster.jpg','fanart.jpg')
 
+def mark_ltx(nfo):
+    tree=ElementTree.parse(nfo)
+    root=tree.getroot()
+    title=root.find('title')
+    if title is None or not title.text:raise Stop('NFO 缺少标题')
+    title.text=re.sub(r'(?:-LTX)+$','',title.text.strip(),flags=re.I)+'-LTX'
+    if not any((x.text or '').upper()=='LTX' for x in root.findall('tag')):
+        ElementTree.SubElement(root,'tag').text='LTX'
+    tmp=nfo.with_name('.ltx-'+secrets.token_hex(8))
+    try:
+        with tmp.open('xb') as out:
+            tree.write(out,encoding='utf-8',xml_declaration=True)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(nfo)
+    finally:tmp.unlink(missing_ok=True)
+
 def code_of(s):
     if not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9]{2,18}(?:-[A-Z0-9]{1,12}){1,3}',s):
         raise Stop('番号格式无效')
@@ -102,6 +119,33 @@ class Bridge:
 
     def emby(self,path,**kw):
         return remote(self.e,env['EMBY'].rstrip('/')+'/'+path,**kw)
+
+    def check_library(self):
+        self.check_after=time.monotonic()+300
+        try:
+            folders=self.emby('Library/VirtualFolders').json()
+            paths=[Path(x) for item in folders for x in (item.get('Locations') or []) if x]
+            target=Path(env['EMBY_LIBRARY'])
+            mapped=target.resolve()
+            ok=any(target==p or p in target.parents or mapped==p.resolve() or p.resolve() in mapped.parents for p in paths)
+            self.library_warning='' if ok else 'Emby 没有扫描当前入库目录。请把这个目录加入 Emby 电影库，否则文件写完也不会显示。'
+        except Exception:self.library_warning='无法确认 Emby 是否扫描当前目录。'
+
+    def verify_item(self,h):
+        task=self.db.execute("SELECT * FROM tasks WHERE h=? AND phase='done'",(h,)).fetchone()
+        if not task:raise Stop('找不到已写入的任务')
+        dest=self.target(task)
+        mark=dest/'.bridge'
+        if not mark.is_file() or mark.read_text()!=h:raise Stop('目标文件夹已变更或影片已升级')
+        expected=Path(env['EMBY_LIBRARY'])/dest.name
+        result=self.emby('Items',params=dict(SearchTerm=task['code'],Recursive='true',Fields='Path,MediaSources',
+                        IncludeItemTypes='Movie,Video',Limit=100)).json()
+        for row in result['Items']:
+            for src in [row]+(row.get('MediaSources') or []):
+                path=Path(src.get('Path') or '')
+                if (path.parent==expected or path.parent.resolve()==dest) and (dest/path.name).is_file():
+                    return {'indexed':True,'id':row['Id']}
+        return {'indexed':False}
 
     def catalog(self,cached):
         with self.catalog_lock:
@@ -332,7 +376,11 @@ class Bridge:
             if not self.upgradable(dest,t['code']): raise Stop('原目录已变更')
         elif dest.exists(): raise Stop('目标已存在')
         temp.mkdir(exist_ok=True)
-        files={t['code']+video.suffix.lower():video}
+        stem=t['code']+('-LTX' if t['src']=='LTX' else '')
+        files={stem+video.suffix.lower():video}
+        legacy=temp/(t['code']+video.suffix.lower())
+        if t['src']=='LTX' and legacy.is_file() and not legacy.is_symlink():
+            exchange(legacy,temp/next(iter(files)),1)
         original=self.identity(video)
         if t['mode']=='inbox':self.local_file(t)
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
@@ -362,6 +410,7 @@ class Bridge:
                 os.fsync(b.fileno())
             if part.stat().st_size!=source.stat().st_size: raise Stop('写入长度异常')
             part.replace(out)
+        if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
         if self.identity(video)!=original:
             (temp/next(iter(files))).unlink(missing_ok=True)
             raise Stop('源视频在写入期间变化，未入库')
@@ -473,6 +522,7 @@ class Bridge:
         self.watch_info=time.strftime('%H:%M:%S')+f' · 新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
 
     def cycle(self):
+        if time.monotonic()>=getattr(self,'check_after',0):self.check_library()
         if time.time()>=self.next_probe:self.probe()
         if time.time()>=self.next_prune:
             try:self.prune_cache()
@@ -540,7 +590,7 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/read','/settings/save','/settings/retry','/settings/cancel')
+        admin=self.path in ('/settings/read','/settings/save','/settings/verify','/settings/retry','/settings/cancel')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -553,6 +603,7 @@ class API(BaseHTTPRequestHandler):
             app=self.server.app
             if self.path=='/settings/read':result=panel.view(app,env)
             elif self.path=='/settings/save':result=panel.update(self.server,p,env,Stop)
+            elif self.path=='/settings/verify':result=app.verify_item(p['h'])
             elif self.path=='/status':result=app.status(code_of(p['code']),p.get('refresh') is True)
             elif self.path=='/add': result=app.enqueue(p)
             elif self.path=='/tasks': result=[dict(x) for x in app.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]

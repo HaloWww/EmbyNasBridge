@@ -29,7 +29,7 @@ def view(app,env):
     mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
     metrics=dict(status=app.session_state,checked=app.last_check,hits=app.cache_hits,last=app.last_scrape,
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
-    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else '',watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
+    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=[dict(x) for x in app.db.execute('SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY tasks.rowid DESC LIMIT 20')])
 
@@ -109,6 +109,8 @@ def update(server,p,env,Stop):
         app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
         app.login_at=0
         app.catalog_until=0
+        app.check_after=0
+        app.check_after=0
         if 'JAVDB_COOKIE' in delta:
             app.db.execute('UPDATE deferred SET due=0,attempt=0')
             app.session_state='即将检测'
