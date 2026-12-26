@@ -2,7 +2,9 @@
 import base64, ctypes, fcntl, hmac, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread, Lock
+from threading import Thread, Lock, Event
+from urllib.parse import unquote
+import panel, secrets
 from urllib.parse import urlsplit, parse_qs
 from xml.etree import ElementTree
 import requests
@@ -45,19 +47,11 @@ def remote(session,url,data=None,**args):
 
 class Bridge:
     def __init__(self):
-        self.state,self.ssd,self.lib,self.stage,self.tmp=[
-            Path(env[k]).resolve(strict=True) for k in ('STATE','SSD','LIBRARY','STAGE','SCRATCH')]
-        if any(not x.is_dir() for x in (self.state,self.ssd,self.lib,self.stage,self.tmp)):
-            raise Stop('目录不存在')
-        if any(x==self.lib or self.lib in x.parents or x in self.lib.parents
-               for x in (self.state,self.ssd,self.stage,self.tmp)):
-            raise Stop('媒体库需独立目录')
-        roots=(self.stage,self.state,self.ssd)
-        if any(a==b or a in b.parents or b in a.parents for i,a in enumerate(roots) for b in roots[i+1:]):
-            raise Stop('暂存、状态和下载目录必须相互独立')
-        if self.stage.stat().st_dev!=self.lib.stat().st_dev: raise Stop('暂存和媒体库需同卷')
-        if env.get('ALLOW_SHARED_DEVICE')!='yes' and any(x.stat().st_dev==self.lib.stat().st_dev
-                for x in (self.ssd,self.state,self.tmp)): raise Stop('缓存和媒体盘不能同卷')
+        self.apply_lock=Lock()
+        self.wake=Event()
+        self.revision=secrets.token_hex(16)
+        self.settings=panel.load(env)
+        self.state,self.ssd,self.lib,self.stage,self.tmp=self.check_paths(env)
         self.lock=(self.state/'writer.lock').open('a')
         fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         self.db=sqlite3.connect(self.state/'tasks.db',check_same_thread=False,isolation_level=None)
@@ -68,6 +62,25 @@ class Bridge:
         self.e.trust_env=False
         self.q.trust_env=False
         self.e.headers.update({'X-Emby-Token':env['EMBY_KEY']})
+
+    @staticmethod
+    def check_paths(cfg):
+        from types import SimpleNamespace
+        obj=SimpleNamespace()
+        obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp=[
+            Path(cfg[k]).resolve(strict=True) for k in ('STATE','SSD','LIBRARY','STAGE','SCRATCH')]
+        if any(not x.is_dir() for x in (obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp)):
+            raise Stop('目录不存在')
+        if any(x==obj.lib or obj.lib in x.parents or x in obj.lib.parents
+               for x in (obj.state,obj.ssd,obj.stage,obj.tmp)):
+            raise Stop('媒体库需独立目录')
+        roots=(obj.stage,obj.state,obj.ssd,obj.tmp)
+        if any(a==b or a in b.parents or b in a.parents for i,a in enumerate(roots) for b in roots[i+1:]):
+            raise Stop('暂存、状态和下载目录必须相互独立')
+        if obj.stage.stat().st_dev!=obj.lib.stat().st_dev: raise Stop('暂存和媒体库需同卷')
+        if cfg.get('ALLOW_SHARED_DEVICE')!='yes' and any(x.stat().st_dev==obj.lib.stat().st_dev
+                for x in (obj.ssd,obj.state,obj.tmp)): raise Stop('缓存和媒体盘不能同卷')
+        return obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp
 
     def emby(self,path,**kw):
         return remote(self.e,env['EMBY'].rstrip('/')+'/'+path,**kw)
@@ -271,23 +284,42 @@ class Bridge:
 
     def run(self):
         while True:
-            self.cycle()
-            time.sleep(int(env.get('POLL','15')))
+            with self.apply_lock:
+                self.cycle()
+            self.wake.wait(int(env.get('POLL','15')))
+            self.wake.clear()
 
 class API(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def setup(self):
         super().setup()
         self.connection.settimeout(10)
+    def do_GET(self):
+        if self.path not in ('/','/settings'):return self.send_error(404)
+        data=(HOME/'panel.html').read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type','text/html; charset=utf-8')
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header('Content-Length',str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self):
-        if not hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+env['TOKEN']).encode()):
+        admin=self.path in ('/settings/read','/settings/save')
+        key=env.get('PANEL_KEY','') if admin else env['TOKEN']
+        auth=self.headers.get('Authorization','')
+        if admin:auth=unquote(auth)
+        if not key or not hmac.compare_digest(auth.encode(),('Bearer '+key).encode()):
             return self.send_error(401)
         try:
             n=int(self.headers.get('Content-Length',0))
             if not 0<n<=32768: raise Stop('请求长度异常')
             p=json.loads(self.rfile.read(n))
             app=self.server.app
-            if self.path=='/add': result=app.enqueue(p)
+            if self.path=='/settings/read':result=panel.view(app,env)
+            elif self.path=='/settings/save':result=panel.update(self.server,p,env,Stop)
+            elif self.path=='/add': result=app.enqueue(p)
             elif self.path=='/tasks': result=[dict(x) for x in app.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path=='/cancel':
                 result={'cancelled':app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND error!='' AND phase IN ('queued','waiting')",(p['h'],)).rowcount}
@@ -310,7 +342,12 @@ if __name__=='__main__':
         sys.exit('请填写独立密钥和配置')
     if env.get('QB_LOCAL')!='yes' and not (env.get('QB_USER') and env.get('QB_PASSWORD')):
         sys.exit('qB credentials missing')
+    app=Bridge()
     server=HTTPServer((env.get('BIND','127.0.0.1'),int(env.get('PORT','8765'))),API)
-    server.app=Bridge()
+    server.app=app
     Thread(target=server.app.run,daemon=True).start()
-    server.serve_forever()
+    while True:
+        server.handle_request()
+        if hasattr(server,'next_listener'):
+            server.server_close()
+            server=server.next_listener

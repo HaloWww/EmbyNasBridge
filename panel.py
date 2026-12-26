@@ -1,0 +1,119 @@
+"""Single-port settings API. The startup state root anchors the private overrides."""
+import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
+from pathlib import Path
+from urllib.parse import urlsplit
+
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE STATE SSD SCRATCH LIBRARY STAGE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
+limits=dict(PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
+defaults=dict(BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
+paths=set("SSD SCRATCH LIBRARY STAGE STATE QB_SSD EMBY_LIBRARY".split())
+
+def load(env):
+    path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
+    if path.exists():
+        if path.is_symlink() or path.stat().st_mode & 0o077:
+            raise RuntimeError("Unsafe settings permissions")
+        values=json.loads(path.read_text())
+        if not set(values)<=set(fields): raise RuntimeError('Invalid settings keys')
+        env.update(values)
+    return path
+
+def current(env):
+    return {k:env.get(k,defaults.get(k,'')) for k in fields}
+
+def view(app,env):
+    data=current(env)
+    return dict(values={k:v for k,v in data.items() if k not in hidden},
+                configured=[k for k in hidden if data[k]],revision=app.revision,
+                tasks=[dict(x) for x in app.db.execute('SELECT code,src,phase,error FROM tasks ORDER BY rowid DESC LIMIT 20')])
+
+def validate(c,delta,Stop):
+    for k,(lo,hi) in limits.items():
+        if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
+            raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
+    for k in ('QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
+        if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
+    try:ip=ipaddress.IPv4Address(c['BIND'])
+    except ValueError:raise Stop('监听地址应为本机 IPv4')
+    if not (ip.is_private and not ip.is_unspecified) and 'BIND' in delta:
+        raise Stop('仅支持本机回环或内网地址')
+    for k in paths:
+        if not c[k].startswith('/') or '..' in Path(c[k]).parts or c[k].strip('/')=='':
+            raise Stop(k+' 需要专用绝对路径')
+    for k,secret in [('QB','QB_PASSWORD'),('EMBY','EMBY_KEY')]:
+        u=urlsplit(c[k])
+        if u.scheme not in ('http','https') or not u.hostname or u.username or u.query or u.fragment:
+            raise Stop(k+' URL 无效')
+        if k in delta and secret not in delta and c[secret]:
+            raise Stop('修改服务地址须重新输入对应密钥或密码')
+    if c['QB_LOCAL']=='yes':
+        if urlsplit(c['QB']).hostname not in ('127.0.0.1','::1'):raise Stop('本地免登录只允许回环地址')
+    elif not c['QB_USER'] or not c['QB_PASSWORD']:raise Stop('请填写 qB 账号及密码')
+    if not c['EMBY_KEY'] or (c['EMBY_FOLDER_ID'] and not c['EMBY_FOLDER_ID'].isascii()) or not re.fullmatch('[0-9]*',c['EMBY_FOLDER_ID']):
+        raise Stop('Emby 密钥或目录 ID 无效')
+    if not re.fullmatch(r'[a-zA-Z0-9_-]{32,256}',c['TOKEN']):raise Stop('API 令牌需要 32–256 位字母、数字、下划线或短横线')
+    if len(c['PANEL_KEY'])<12 or c['PANEL_KEY'] in (c['TOKEN'],c['EMBY_KEY'],c['QB_PASSWORD']): raise Stop('面板密码至少 12 位且不得与 API 令牌相同')
+
+def update(server,p,env,Stop):
+    app=server.app
+    if p.get('revision')!=app.revision:raise Stop('配置已更新，请刷新后重试')
+    before=current(env)
+    changes=p.get('changes')
+    if not isinstance(changes,dict) or not set(changes)<=set(fields):raise Stop('未知字段')
+    if any(not isinstance(v,str) or re.search(r'[\x00-\x1f]',v) for v in changes.values()):raise Stop('非法内容')
+    delta={k:v for k,v in changes.items() if v!=before[k]}
+    if not delta:return view(app,env)
+    candidate=before|delta
+    validate(candidate,delta,Stop)
+    if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
+        if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled') LIMIT 1").fetchone():
+            raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
+    if not app.apply_lock.acquire(False):raise Stop('正在处理文件，请稍后保存')
+    newserver=db=lock=None
+    try:
+        dirs=app.check_paths(candidate)
+        if any(not os.access(x,os.W_OK|os.X_OK) for x in dirs):raise Stop('目录没有写入权限')
+        if 'STATE' in delta and dirs[0]!=app.state:
+            if any(dirs[0].iterdir()) or dirs[0].stat().st_mode&0o077:raise Stop('新状态目录必须为空，权限 700')
+            lock=(dirs[0]/'writer.lock').open('x')
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            db=sqlite3.connect(dirs[0]/'tasks.db',check_same_thread=False,isolation_level=None)
+            db.row_factory=sqlite3.Row
+            app.db.backup(db)
+        if {'PORT','BIND'} & delta.keys():
+            try:newserver=type(server)((candidate['BIND'],int(candidate['PORT'])),server.RequestHandlerClass)
+            except OSError:raise Stop('监听地址不可用或端口被占用，未保存')
+        with tempfile.NamedTemporaryFile('w',dir=app.settings.parent,delete=False) as out:
+            try:
+                os.fchmod(out.fileno(),0o600)
+                json.dump(candidate,out)
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(out.name,app.settings)
+            finally:Path(out.name).unlink(missing_ok=True)
+        env.update(candidate)
+        app.state,app.ssd,app.lib,app.stage,app.tmp=dirs
+        if db:
+            app.db.close();app.lock.close()
+            app.db,app.lock=db,lock
+            db=lock=None
+        app.q.cookies.clear();app.e.cookies.clear()
+        app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
+        app.login_at=0
+        if newserver:
+            newserver.app=app
+            server.next_listener=newserver
+            newserver=None
+        app.revision=secrets.token_hex(16)
+        app.wake.set()
+        return view(app,env)
+    finally:
+        if newserver:newserver.server_close()
+        if db:
+            db.close()
+            (dirs[0]/'tasks.db').unlink(missing_ok=True)
+        if lock:
+            lock.close()
+            (dirs[0]/'writer.lock').unlink(missing_ok=True)
+        app.apply_lock.release()

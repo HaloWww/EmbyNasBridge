@@ -1,0 +1,65 @@
+"""Real HTTP lifecycle with isolated writable paths; no external downloads."""
+import os, sys, tempfile, subprocess, socket, time, requests
+from pathlib import Path
+
+def free():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1',0))
+        return s.getsockname()[1]
+
+def launch():
+    p=subprocess.Popen([sys.executable,'bridge.py'],env=env)
+    for _ in range(100):
+        try:
+            if client.get(url,timeout=.5).ok:return p
+        except requests.ConnectionError:pass
+        if p.poll()!=None:raise RuntimeError('server exited')
+        time.sleep(.05)
+    p.terminate();p.wait()
+    raise RuntimeError('timeout')
+
+def call(path='read',expected=200,key='panel-pass-123',**params):
+    r=client.post(url+'/settings/'+path,json=params,headers={'Authorization':'Bearer '+key},timeout=5)
+    assert r.status_code==expected,(r.status_code,r.text[:180])
+    assert 'panel-pass-123' not in r.text and env['TOKEN'] not in r.text
+    return r.json() if expected!=401 else None
+
+with tempfile.TemporaryDirectory() as tmp:
+    client=requests.Session()
+    client.trust_env=False
+    env=dict(os.environ,EMBY='http://127.0.0.1:8096/emby',EMBY_KEY='SECRET-EMBY',
+             TOKEN='a'*64,PANEL_KEY='panel-pass-123',QB='http://127.0.0.1:8085',QB_LOCAL='yes',
+             ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',QB_SSD='/downloads',
+             BIND='127.0.0.1',PORT=str(free()))
+    for k in ('SSD','STATE','LIBRARY','STAGE','SCRATCH'):
+        folder=Path(tmp)/k
+        folder.mkdir(mode=0o700)
+        env[k]=str(folder)
+    url='http://127.0.0.1:'+env['PORT']
+    p=launch()
+    try:
+        assert '管理中心' in client.get(url).text
+        call(expected=401,key=env['TOKEN'])
+        x=call()
+        assert 'SECRET-EMBY' not in str(x)
+        rev=x['revision']
+        for invalid in [{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'STAGE':env['SSD']},{'EMBY':'http://other'}]:
+            call('save',400,revision=rev,changes=invalid)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0));sock.listen()
+            call('save',400,revision=rev,changes={'PORT':str(sock.getsockname()[1])})
+        assert call()['revision']==rev
+        dest=Path(tmp)/'migrated'
+        dest.mkdir(mode=0o700)
+        port=free()
+        x=call('save',revision=rev,changes={'PORT':str(port),'STATE':str(dest),'MAX_DOWNLOADS':'3','POLL':'3'})
+        url='http://127.0.0.1:'+str(port)
+        assert call()['values']['MAX_DOWNLOADS']=='3' and (dest/'tasks.db').exists()
+        call('save',400,revision=rev,changes={'POLL':'4'})
+        assert client.post(url+'/tasks',json={},headers={'Authorization':'Bearer '+env['TOKEN']}).json()==[]
+        assert (Path(env['STATE'])/'panel.json').stat().st_mode&0o077==0
+    finally:p.terminate();p.wait()
+    p=launch()
+    try:assert call()['values']['POLL']=='3'
+    finally:p.terminate();p.wait()
+    print('PASS auth isolation, redaction, rejected updates, port rebind, DB migration, stale edits, single port, persistence')

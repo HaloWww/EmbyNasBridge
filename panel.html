@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NAS Bridge · 管理中心</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#172b39;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}header{background:#102d39;color:white}header div,main{max-width:1020px;margin:auto;padding:20px}header div,footer,nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap}strong{font-size:19px;margin-right:auto}i{font-style:normal;color:#63dfc6}section,form{background:white;border:1px solid #dce5eb;padding:24px;border-radius:16px;margin:16px 0}form{max-width:440px;margin:8vh auto}h2{margin:0;font-size:20px}p,small{color:#516878}label{display:grid;gap:5px;font-size:14px;min-width:0}input,select,button{font:inherit;padding:10px 14px;border:1px solid #ccd7df;border-radius:9px;background:white;color:inherit;min-width:0}input:focus,select:focus{outline:2px solid #119780}button{cursor:pointer;background:#087967;color:white;border:none;font-weight:600}button:disabled{opacity:.55}nav button{background:none;color:#516878}nav .on{background:#d2eee8;color:#07594b}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:18px}footer{position:sticky;bottom:0;background:#f2f5f8;padding:14px 0}#msg{flex:1;min-width:150px;overflow-wrap:anywhere}#msg.bad,#err{color:#a03227}#log div{padding:10px 0;border-top:1px solid #eee;overflow-wrap:anywhere}#log b{display:inline-block;min-width:135px}form button{width:100%;margin-top:18px}#exit{background:#254a59}small{font-size:12px}
+</style>
+<header><div><strong><i>▥</i>　NAS Bridge</strong><span>管理中心</span><button hidden id="exit">退出</button></div></header>
+<main>
+<form id="login"><h2>登录管理面板</h2><p>使用安装时设置的面板密码，不是 Emby 密钥或油猴令牌。仅在可信内网访问。</p><label>管理密码<input id="password" type="password" autocomplete="current-password" required></label><button>登录</button><p id="err" role="alert"></p></form>
+<div hidden id="desk"><nav id="tabs"></nav><section><h2 id="title"></h2><p id="help"></p><div id="grid"></div><div id="log"></div></section>
+<footer><span id="msg" role="status"></span><button id="reload">重新读取</button><button id="save">保存并生效</button></footer></div></main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const groups=[
+['任务','最近 20 条任务。重新读取可刷新状态。',{}],
+['Emby','修改服务器地址时请同时填写密钥。目录使用 Emby 所见路径。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
+['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
+['存储','请先在 NAS 创建目录。暂存区与媒体库须同卷且相互独立。迁移状态库需空目录、权限 700；保留原始启动目录。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',STAGE:'机械盘暂存区',LIBRARY:'媒体库输出目录',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
+['刮削','默认使用公开页面。密钥留空保持不变。',{JAVDB_COOKIE:'JavDB Cookie'}],
+['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
+const flags=['ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','QB_LOCAL'];
+let key='',state,tab=0,changes={};
+const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
+function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
+async function api(action,data={}){
+ const r=await fetch('/settings/'+action,{method:'POST',headers:{Authorization:'Bearer '+encodeURIComponent(key),'Content-Type':'application/json'},body:JSON.stringify(data),cache:'no-store',redirect:'error'});
+ if(r.status===401)throw Error('管理密码错误或面板尚未初始化');
+ const v=await r.json();if(!r.ok)throw Error(v.error);return v;
+}
+function show(){
+ const [name,help,fields]=groups[tab];el('title').textContent=name;el('help').textContent=help;
+ el('tabs').replaceChildren();el('grid').replaceChildren();el('log').replaceChildren();
+ groups.forEach(([label],i)=>{const b=make('button',label);if(i===tab)b.className='on';b.onclick=()=>{tab=i;show()};el('tabs').append(b)});
+ if(!tab){
+  if(!state.tasks.length)el('log').append(make('p','暂无任务'));
+  for(const t of state.tasks){const line=make('div','');line.append(make('b',t.code),document.createTextNode(t.src+' · '+t.phase+' '+t.error));el('log').append(line)}
+ }
+ for(const [k,label] of Object.entries(fields)){
+  const secret=!(k in state.values),l=make('label',label),x=document.createElement(flags.includes(k)?'select':'input');
+  if(flags.includes(k))x.add(new Option('关闭','no')),x.add(new Option('开启','yes'));
+  else if(secret){x.type='password';x.autocomplete='new-password';x.placeholder=state.configured.includes(k)?'已设置 · 留空不修改':'未设置'}
+  x.value=changes[k]??state.values[k]??'';
+  x.oninput=()=>{if(x.value===(state.values[k]??''))delete changes[k];else changes[k]=x.value;msg('待保存：'+Object.keys(changes).length+' 项')};
+  l.append(x,make('small',k));if(k==='JAVDB_COOKIE'){const clear=make('button','清除 Cookie');clear.onclick=()=>{changes[k]='';x.value='';msg('保存后清除 Cookie')};l.append(clear)}
+  el('grid').append(l)
+ }
+}
+async function read(){state=await api('read');changes={};show();msg('已读取当前配置')}
+el('login').onsubmit=async e=>{e.preventDefault();key=el('password').value;try{await read();el('password').value='';el('login').hidden=true;el('exit').hidden=el('desk').hidden=false}catch(e){el('err').textContent=e.message}};
+el('exit').onclick=()=>location.reload();
+el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
+el('save').onclick=async()=>{
+ if(!Object.keys(changes).length)return msg('没有修改');
+ if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
+ if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
+ const move=changes.BIND||changes.PORT;
+ el('save').disabled=true;
+ try{state=await api('save',{revision:state.revision,changes});if(changes.PANEL_KEY)key=changes.PANEL_KEY;
+ changes={};show();msg('已保存并生效');if(move)location.assign('http://'+state.values.BIND+':'+state.values.PORT+'/')}
+ catch(e){msg(e.message,true)}finally{el('save').disabled=false}
+};
+</script></html>

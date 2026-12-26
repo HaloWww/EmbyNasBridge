@@ -1,4 +1,4 @@
-# Emby NAS Bridge 0.3（Linux，独立于 Emby 插件）
+# Emby NAS Bridge 0.4（Linux，独立于 Emby 插件）
 服务和油猴脚本采用 MIT。第三方 jav_scraper 需自行从原仓库取得，许可证不由本项目变更。仅对有权限的内容使用。当前接入 qBittorrent Web API v2，不含迅雷。
 
 ## 安装
@@ -45,5 +45,15 @@ journalctl -u nasbridge -n 40
 ## 停用及回退
 sudo systemctl disable --now nasbridge；禁用油猴。python3 rollback.py 将生成的 scrape_cli.py 还原为固定提交原件，python3 prepare.py 可重建补丁版本，两者不改上游。回退托管视频需停服务后核对 STAGE 备份和目标 .bridge，使用同卷原子交换恢复，重新扫描 Emby 并核对队列；脚本不自动回退实际媒体。保留 STATE 供审计。
 
-## 已部署 fnOS 实例
-fnos_boot.py 仅面向已部署的指定路径和账号，并非通用安装器。python3 -I app/fnos_boot.py 只验证挂载和 systemd 模板。核对脚本与发布版本哈希一致后，由管理员运行 sudo python3 -I app/fnos_boot.py --enable，按提示输入 Bridge 令牌和 Emby API Key。不会覆盖已有服务，不中断当前进程；重启后执行 systemctl is-active nasbridge 确认。仅取消自启：sudo systemctl disable nasbridge。
+## Windows 一键安装（已部署的 fnOS 实例）
+在原 Windows 用户下双击 Install.cmd。依赖 Python 3.13、paramiko 5、requests、Chrome 和已允许用户脚本的篡改猴。安装器读取原电脑 T:\EmbyNasBridge\nas-token.dpapi，不要把此文件打包或提交。先用 python -X utf8 install_windows.py --check 可只验证令牌与服务。
+首次按提示输入 NAS 密码、Emby API Key，另设独立的面板密码。脚本校验 SSH 主机指纹，凭据通过 SSH 标准输入传递。队列空闲时将原临时 Bridge 进程切换为 systemd 托管，并启用自启，不重启 Emby 或 NAS；遇到其他同名服务或配置会退出。重复运行可为浏览器重新配对。
+在 Chrome 确认安装/更新，回终端按 Enter，打开 YMDD-503 详情页后等待配对成功。脚本下载入口仅监听 Windows 回环地址，5 分钟过期，配对仅领取一次。服务令牌存入脚本管理器，不写入源码；现有 NAS API 为 HTTP，只在可信内网使用。请勿分享临时安装地址。浏览器超时不撤销已成功的 NAS 自启。重新双击可重试。安装不会发起下载。
+取消开机启动：sudo systemctl disable nasbridge。浏览器中在篡改猴管理面板删除该脚本。
+
+## 单端口配置面板
+安装后浏览器打开 http://192.168.8.10:8765/ ，登录后即可配置。通用安装请在首次启动前设置独立的 PANEL_KEY；未设置则管理接口拒绝访问。不要把服务直接发布到公网。现有内网 HTTP 不加密，跨网使用 HTTPS 反代或 SSH 隧道。
+- 管理页面与油猴 API 共用监听地址。管理密码不同于油猴令牌；表单中密钥留空不变。修改油猴令牌、地址或端口后需要在油猴菜单中更新连接，原 Windows 加密令牌不会自动更改。
+- 保存前先验证参数；写入期间若有文件处理中，请稍后重试。更换映射、清理策略及目录需要先结束队列。普通设置立即应用。更换端口先验证新端口可用，再切换；监听地址改为回环后不能从其他设备访问。
+- 实际生效值保存在初始 STATE 下权限为 600 的 panel.json，包含敏感数据，切勿分享或提交。请保留初始状态目录。STATE 迁移复制任务库到权限 700 的空目录，原库留作备份，不搬移影片或暂存文件。更换目录须先在 NAS 创建并设置权限。仅更换媒体库映射不会自动修改 Emby 或 qB 自身的配置。
+- 面板内显示最近 20 条任务。测试命令：python3 test_panel.py（Linux）；python -X utf8 test_installer.py（Windows）。默认安装包针对指定 fnOS 实例，不适用于全新服务器。
