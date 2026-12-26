@@ -1,4 +1,4 @@
-# Emby NAS Bridge 0.4（Linux，独立于 Emby 插件）
+# Emby NAS Bridge 0.5（Linux，独立于 Emby 插件）
 服务和油猴脚本采用 MIT。第三方 jav_scraper 需自行从原仓库取得，许可证不由本项目变更。仅对有权限的内容使用。当前接入 qBittorrent Web API v2，不含迅雷。
 
 ## 安装
@@ -20,10 +20,10 @@ sudoedit /etc/nasbridge.env
 把随机值填入 TOKEN。EMBY_KEY 需可读全库并通知刷新，QB 填 Web UI 根地址（仅在回环地址已允许本机访问时可用 QB_LOCAL=yes 省略账号密码），若站点公开访问受限，JAVDB_COOKIE 填有效 Cookie（systemd 中含空格用引号）。密钥仅放服务端，油猴只填独立 TOKEN。默认回环监听，推荐通过内网 HTTPS 反代或 SSH 隧道（本地 localhost:8765 转发 NAS 的 127.0.0.1:8765），不要暴露到公网。更换主机请改油猴 @connect 并重新安装。
 
 ## 路径和磁盘
-- 先挂载、创建配置内五个本机目录，均为绝对路径且相互独立。SSD 和 QB_SSD 指向同一 SSD 下载目录，后者是 qB 容器内路径；LIBRARY 和 EMBY_LIBRARY 同理，后者在 Emby 电影库内。STAGE 必须位于同一 SMR 文件系统、同一可重命名子卷，并在整个 Emby 扫描范围外。仅使用专用空目录。LIBRARY 与 STATE/SSD/SCRATCH 不能同文件系统。示例：
+- 先挂载、创建配置内四个必需的本机目录，均为绝对路径且相互独立。SSD 和 QB_SSD 指向同一 SSD 下载目录，后者是 qB 容器内路径；LIBRARY 和 EMBY_LIBRARY 同理，后者在 Emby 电影库内。不再要求独立的机械盘暂存区，升级时忽略原 STAGE，不移动也不清空原有备份。仅使用专用空目录。LIBRARY 与 STATE/SSD/SCRATCH 不能同文件系统。示例：
 ```sh
 sudo install -d -o nasbridge -g media -m 2700 /mnt/ssd/bridge-state /mnt/ssd/bridge-scratch
-sudo install -d -o nasbridge -g media -m 2770 /mnt/ssd/bridge-downloads /mnt/smr/movies/bridge /mnt/smr/.bridge-stage
+sudo install -d -o nasbridge -g media -m 2770 /mnt/ssd/bridge-downloads /mnt/smr/movies/bridge
 ```
 - qB 未完成文件、临时目录和分类路径也要设在 SSD，关掉自动迁移，启用 Web UI。服务只发送 BTIH（不透传任意 tracker、网页地址），依赖 DHT 或下载器已有 tracker；私有或纯 v2 种子不适合。支持单一主视频，多分卷停下待确认。SSD_RESERVE_GIB 是启动门槛而非容量配额，另设 qB 空间限制。默认保留做种，需管理 SSD；REMOVE_QB_AFTER_IMPORT=yes 才会在通知成功后对本服务路径和标签匹配的任务调用 qB 删除任务和下载文件，不影响媒体副本。通知成功不等于 Emby 已完成索引。可用 EMBY_FOLDER_ID 指定导入目录在 Emby 中的数字 ID，导入后额外触发一次非递归刷新，不替换已有图片或元数据。首次建目录时请先让 Emby 识别该目录。
 - STATE 放 SSD，存任务队列和临时元数据；SCRATCH 可改为已创建、容量受限的 tmpfs 子目录（如 /dev/shm/bridge，需确保服务启动前存在），仅放刮削临时文件。不把整部视频放内存。服务单实例、默认一次一项下载、单写入线程按 4 MiB 顺序复制并 fsync，最后同卷改名；不保证底层物理落盘顺序。中断的单个文件重拷，已完成文件按长度复用。源目录必须可信且导入时不可修改。不要启动其他写入同盘的任务。
@@ -36,14 +36,20 @@ journalctl -u nasbridge -n 40
 ```
 
 ## 操作与更新
-安装 nas.user.js，菜单设置接口。在 JavDB 详情页点“发送到 NAS”。浏览器后台打开同番号 LTX 页，标题及链接文本或 dn 匹配才自动发；多条则选择。403、超时、页面结构不识别或无匹配均不会自动下普通版，弹窗提示并从本页手选；取消不下载。LTX 仅提供复制按钮时，脚本只在触发同番号按钮的同步调用期间接收磁力参数，随后恢复原方法。不读取系统剪贴板。异步按钮或无法核验时提示手选 JavDB，不要求粘贴磁力。Shift + 点击发送按钮仅检测 NAS 和页面，不创建任务。刮削器只处理该番号，配置隔离，先裁剪再在 poster 和 thumb 左上角绘制 LTX，一次 JPEG 编码，fanart 不动。
+已安装旧版的 Windows 用户双击 UpdateBrowser.cmd，只更新油猴，不改 NAS 设置。JavDB 详情页会自动并行查询 Emby 和 LTX，不自动提交。Emby 列表缓存 90 秒，可点重新检查。版本根据文件名、上级目录、标签、合并版本与本程序的入库记录判断；没有标记的旧片可能被当成普通版。LTX 可用且库中尚无 LTX 时显示专用发送按钮。无可用 LTX 或查询失败时在每条 JavDB 磁力旁提供单独的发送按钮；错误不等同于没有资源。
+
+## 待导入目录
+在网页“自动导入”填写一个已建好的绝对路径（留空关闭）。不要和媒体库、下载目录、状态或缓存互相包含。递归扫描，默认间隔 60 秒，连续 120 秒大小、时间等信息未变才加入队列。建议写入时使用 .part 扩展名，完成后再改回正式文件名。用 ABC-123.mp4 或 ABC-123-LTX.mkv 命名。跳过隐藏文件、符号链接、常见预告片、不明确的番号和已识别的分卷。仅处理视频，不处理字幕。已有同番号不覆盖，失败任务可在面板重试或取消。保留源文件，定期自行管理空间。
+
+先刮削，直接写到输出目录内本任务的隐藏目录，写完再原子改名，避免半成品。同文件系统优先 FICLONE 共享数据块，不影响源文件；不支持或跨盘时单次顺序复制。切换目录不会迁移现有影片。
+刮削器只处理该番号，配置隔离，先裁剪再在 poster 和 thumb 左上角绘制 LTX，一次 JPEG 编码，fanart 不动。
  
-提交时分页核对 Emby 名称、路径文件名和 ProviderIds；不识别缺少番号的异名。重复种子返回原任务。已有影片默认取消，可选独立目录保留新版（不自动合并 Emby 版本）。仅本服务记录且有标记的普通版可显式升级为 LTX：Linux renameat2 原子交换整个目录，旧目录保留在 STAGE/新种子哈希，需自行确认后清理，附加字幕等也留在备份中。文件系统不支持交换则停止，不先删旧版。不要手工改托管目录。通知失败从 notify 重试，不重写媒体。油猴菜单可查看近期状态和重试；POST /tasks 请求 {} 返回最近 100 条；POST /retry 或 /cancel 请求 {"h":"40位哈希"}，带 Authorization: Bearer 服务令牌。取消仅解除失败的 queued/waiting 队列阻塞，不删除下载器任务、缓存或历史哈希。
+提交时分页核对 Emby 名称、路径文件名和 ProviderIds；不识别缺少番号的异名。重复种子返回原任务。已有影片默认取消，可选独立目录保留新版（不自动合并 Emby 版本）。仅本服务记录且有标记的普通版可显式升级为 LTX：Linux renameat2 原子交换整个目录，旧目录保留在 LIBRARY/.bridge-backup-新种子哈希，需自行确认后清理，附加字幕等也留在备份中。文件系统不支持交换则停止，不先删旧版。不要手工改托管目录。通知失败从 notify 重试，不重写媒体。油猴菜单可查看近期状态和重试；POST /tasks 请求 {} 返回最近 100 条；POST /retry 或 /cancel 请求 {"h":"40位哈希"}，带 Authorization: Bearer 服务令牌。取消仅解除失败的 queued/waiting 队列阻塞，不删除下载器任务、缓存或历史哈希。
  
 开发验证：在有 git、systemd-analyze、Node 和 Python 依赖的检出目录，运行 PYTHONPATH=.upstream python3 verify.py（会重建 CLI 副本、验证记录及压缩包）。
 
 ## 停用及回退
-sudo systemctl disable --now nasbridge；禁用油猴。python3 rollback.py 将生成的 scrape_cli.py 还原为固定提交原件，python3 prepare.py 可重建补丁版本，两者不改上游。回退托管视频需停服务后核对 STAGE 备份和目标 .bridge，使用同卷原子交换恢复，重新扫描 Emby 并核对队列；脚本不自动回退实际媒体。保留 STATE 供审计。
+sudo systemctl disable --now nasbridge；禁用油猴。python3 rollback.py 将生成的 scrape_cli.py 还原为固定提交原件，python3 prepare.py 可重建补丁版本，两者不改上游。回退托管视频需停服务后核对 .bridge-backup- 备份和目标 .bridge，使用同卷原子交换恢复，重新扫描 Emby 并核对队列；脚本不自动回退实际媒体。保留 STATE 供审计。
 
 ## Windows 一键安装（已部署的 fnOS 实例）
 在原 Windows 用户下双击 Install.cmd。依赖 Python 3.13、paramiko 5、requests、Chrome 和已允许用户脚本的篡改猴。安装器读取原电脑 T:\EmbyNasBridge\nas-token.dpapi，不要把此文件打包或提交。先用 python -X utf8 install_windows.py --check 可只验证令牌与服务。

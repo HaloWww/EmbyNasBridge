@@ -8,8 +8,7 @@ disk = Path('/vol00/HSH721414ALN6M0_VFG38XJD')
 unit = Path('/etc/systemd/system/nasbridge.service')
 conf = Path('/etc/nasbridge.env')
 paths = dict(SSD=base/'downloads', QB_SSD=base/'downloads', STATE=base/'state',
-             SCRATCH=base/'scratch', LIBRARY=disk/'JAV/EmbyNasBridge',
-             STAGE=disk/'.EmbyNasBridge-stage')
+             SCRATCH=base/'scratch', LIBRARY=disk/'JAV/EmbyNasBridge')
 params = dict(**paths, EMBY_LIBRARY='/vol2/1000/MAIN-HDD/HC620-1/JAV/EmbyNasBridge',
               EMBY_FOLDER_ID='30407', EMBY='http://127.0.0.1:8096/emby',
               QB='http://127.0.0.1:8085', QB_LOCAL='yes', POLL=10,
@@ -119,7 +118,7 @@ def activate():
                 if proc.stat().st_uid!=uid or (proc/'cmdline').read_bytes().split(b'\0')[:-1]!=[arg.encode() for arg in expected]:continue
                 import sqlite3
                 db=sqlite3.connect('file:'+str(paths['STATE']/'tasks.db')+'?mode=ro',uri=True)
-                if db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled') LIMIT 1").fetchone():
+                if db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
                     raise SystemExit('Pending tasks; no interruption')
                 db.close()
                 signal.pidfd_send_signal(handle,signal.SIGTERM)

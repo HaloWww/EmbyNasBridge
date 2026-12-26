@@ -78,7 +78,11 @@ with TemporaryDirectory() as d:
     a,z='a'*40,'b'*40
     Fake.items=[dict(Id='1',Name='TEST-1010'),dict(Id='2',Name='test_101')]
     assert [i['id'] for i in b.matches(c)]==['2']
+    assert post('status',code=c)['versions']==['普通版']
+    Fake.items[1]['Path']='/films/TEST-101-LTX/movie.mp4'
+    assert post('status',code=c,refresh=True)['ltx']
     Fake.items.pop()
+    assert not post('status',code=c,refresh=True)['count']
     def job(h,src='JavDB',mode='new'):
         return post('add',code=c,src=src,mode=mode,magnet='magnet:?xt=urn:btih:'+h)
     assert job(a)==job(a) or len(post('tasks'))==1
@@ -109,7 +113,7 @@ with TemporaryDirectory() as d:
     assert post('tasks')[0]['phase']=='done',post('tasks')
     assert z not in Fake.rows and a in Fake.rows
     assert video.read_bytes()==b'b'*4096
-    assert (b.stage/z/video.name).read_bytes()==b'a'*4096
+    assert (b.lib/('.bridge-backup-'+z)/video.name).read_bytes()==b'a'*4096
     for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
         with Image.open(dest/file) as im:
             assert (im.getpixel((15,15))[0]<150)==(file!='fanart.jpg')
@@ -120,5 +124,31 @@ with TemporaryDirectory() as d:
         try:code_of(bad)
         except Stop:continue
         raise AssertionError(bad)
+    inbox=Path(d)/'inbox'
+    folder=inbox/'sub'
+    folder.mkdir(parents=True)
+    env['WATCH_DIR']=str(inbox)
+    env['WATCH_STABLE']='10'
+    env['WATCH_INTERVAL']='10'
+    movie=folder/'TEST-605-LTX.mkv'
+    movie.write_bytes(b'video')
+    (folder/'TEST-688.mp4.part').touch()
+    (folder/'TEST-690.mp4').symlink_to(movie)
+    (folder/'TEST-610-CD1.mp4').write_bytes(b'skip')
+    b.scan()
+    assert len(b.observed)==1
+    movie.write_bytes(b'longer-video')
+    b.scan()
+    assert len(post('tasks'))==2
+    b.observed={k:v-20 for k,v in b.observed.items()}
+    with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('qB')):
+        b.cycle()
+        b.scan()
+    assert len(post('tasks'))==3,post('tasks')
+    t=post('tasks')[0]
+    assert (t['phase'],t['mode'],t['src'])==('done','inbox','LTX'),t
+    assert (b.lib/'TEST-605'/'TEST-605.mkv').read_bytes()==movie.read_bytes()
+    assert not list(b.lib.glob('.bridge-new-*'))
+    print('PASS watch stability, recursive scan, source preserved, LTX, partial/symlink/disc exclusion, dedup, no qB')
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

@@ -161,8 +161,9 @@ def main():
     if r.status_code!=200 or not isinstance(r.json(),list):raise RuntimeError('Bridge 服务或令牌验证失败')
     print('本机令牌及 NAS API 验证成功')
     if sys.argv[1:]==['--check']:return
-    if any(x["phase"] not in ("done","cancelled") for x in r.json()):raise RuntimeError("请先完成队列中的任务再升级")
-    enable(token)
+    if sys.argv[1:]!=['--browser-only']:
+        if any(x["phase"] not in ("done","cancelled","skipped") for x in r.json()):raise RuntimeError("请先完成队列中的任务再升级")
+        enable(token)
     http,path,done=server(token)
     with http:
         threading.Thread(target=http.serve_forever,daemon=True).start()

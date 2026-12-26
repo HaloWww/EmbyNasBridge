@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
         x=call()
         assert 'SECRET-EMBY' not in str(x)
         rev=x['revision']
-        for invalid in [{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'STAGE':env['SSD']},{'EMBY':'http://other'}]:
+        for invalid in [{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'WATCH_DIR':env['SSD']},{'WATCH_INTERVAL':'0'},{'EMBY':'http://other'}]:
             call('save',400,revision=rev,changes=invalid)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));sock.listen()

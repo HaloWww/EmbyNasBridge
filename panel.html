@@ -3,6 +3,13 @@
 <title>NAS Bridge · 管理中心</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f5f8;color:#172b39;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}header{background:#102d39;color:white}header div,main{max-width:1020px;margin:auto;padding:20px}header div,footer,nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap}strong{font-size:19px;margin-right:auto}i{font-style:normal;color:#63dfc6}section,form{background:white;border:1px solid #dce5eb;padding:24px;border-radius:16px;margin:16px 0}form{max-width:440px;margin:8vh auto}h2{margin:0;font-size:20px}p,small{color:#516878}label{display:grid;gap:5px;font-size:14px;min-width:0}input,select,button{font:inherit;padding:10px 14px;border:1px solid #ccd7df;border-radius:9px;background:white;color:inherit;min-width:0}input:focus,select:focus{outline:2px solid #119780}button{cursor:pointer;background:#087967;color:white;border:none;font-weight:600}button:disabled{opacity:.55}nav button{background:none;color:#516878}nav .on{background:#d2eee8;color:#07594b}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,330px),1fr));gap:18px}footer{position:sticky;bottom:0;background:#f2f5f8;padding:14px 0}#msg{flex:1;min-width:150px;overflow-wrap:anywhere}#msg.bad,#err{color:#a03227}#log div{padding:10px 0;border-top:1px solid #eee;overflow-wrap:anywhere}#log b{display:inline-block;min-width:135px}form button{width:100%;margin-top:18px}#exit{background:#254a59}small{font-size:12px}
+
+.setting{position:relative;display:grid;align-content:start;gap:5px;min-width:0;font-size:14px}
+.caption{display:flex;align-items:center;gap:6px}
+.hint{display:inline-grid;place-items:center;padding:0;width:21px;height:21px;border-radius:50%;background:#def2ed;color:#076658;font-size:13px}
+.hint:focus-visible,.hint:hover,.hint[aria-expanded=true]{background:#087967;color:white;outline:2px solid #a2dcd1}
+.tip{position:absolute;bottom:calc(100% + 5px);left:0;z-index:5;max-width:min(100%,360px);background:#143440;color:#fff;padding:10px 13px;border-radius:9px;line-height:1.6;box-shadow:0 5px 16px #102d3926;pointer-events:none}
+.tip.below{bottom:auto;top:calc(100% + 5px)}
 </style>
 <header><div><strong><i>▥</i>　NAS Bridge</strong><span>管理中心</span><button hidden id="exit">退出</button></div></header>
 <main>
@@ -14,11 +21,68 @@
 const el=id=>document.getElementById(id);
 const groups=[
 ['任务','最近 20 条任务。重新读取可刷新状态。',{}],
-['Emby','修改服务器地址时请同时填写密钥。目录使用 Emby 所见路径。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
+['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
-['存储','请先在 NAS 创建目录。暂存区与媒体库须同卷且相互独立。迁移状态库需空目录、权限 700；保留原始启动目录。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',STAGE:'机械盘暂存区',LIBRARY:'媒体库输出目录',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
+['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
+['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录，保留原文件，不覆盖旧片。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
 ['刮削','默认使用公开页面。密钥留空保持不变。',{JAVDB_COOKIE:'JavDB Cookie'}],
 ['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
+const tips={
+ WATCH_DIR:'在 NAS 上建一个单独的文件夹，填它的完整路径。不要和下载目录、媒体库重叠。放入已下完的影片即可，不需要经过 qB。',
+ WATCH_INTERVAL:'默认每 60 秒看看有没有新片，范围 10–86400 秒。正在写入其他影片时会等它完成再检查。',
+ WATCH_STABLE:'默认连续 120 秒大小和修改时间都没变才开始处理，至少检查两次。复制大文件较慢时可调高。',
+ EMBY:'填 NAS 能访问的 Emby 服务地址，例如 http://127.0.0.1:8096/emby。换地址时要重新填密钥。',
+ EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
+ EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
+ EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
+ QB:'填 qBittorrent 网页管理地址，例如 http://127.0.0.1:8085。不是种子连接端口。',
+ QB_LOCAL:'只有下载器和服务在同一台机器，且下载器已允许本机免登录时才开启。此项不会修改下载器设置。',
+ QB_USER:'登录 qBittorrent 网页用的账号，不是 NAS 登录账号。开启本机免登录后可以不填。',
+ QB_PASSWORD:'登录 qBittorrent 网页用的密码。留空保留原密码，换下载器地址时请重新填写。',
+ QB_SSD:'告诉 qBittorrent 把下载好的文件放在哪。应与「服务看到的 SSD 下载目录」指向同一处。容器里用容器路径。',
+ MAX_DOWNLOADS:'本服务最多同时下载几部影片，填 1–32。设为 1 就是排队下载；写入媒体盘仍然一次一部。',
+ POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
+ REMOVE_QB_AFTER_IMPORT:'开启后，通知 Emby 成功就删除本任务和下载副本，停止做种。媒体库里的成片保留，不会等到 Emby 确认收录。',
+ SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
+ SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
+ STATE:'存放任务进度和去重记录。迁移要选空目录，权限设为 700。原目录仍存有面板设置，请勿删除。',
+ LIBRARY:'服务把整理好的影片、封面和简介最终放在这里。选 Emby 会扫描的文件夹，并与「Emby → 入库目录」对应。',
+ SSD_RESERVE_GIB:'SSD 剩余空间低于这个数就不再启动新下载。只在开始前检查，不会中途停下，也不保证下载后还剩这么多。',
+ RESERVE_GIB:'写入新片前，先算写完还能剩多少空间。不够这个数就暂停入库，腾出空间后重试。',
+ ALLOW_SHARED_DEVICE:'允许下载缓存和媒体库放在同一分区。使用叠瓦盘建议关闭，让下载和临时写入留在 SSD。',
+ JAVDB_COOKIE:'公开页面能正常刮削就不用填。需要登录时再填 JavDB 的登录凭据，不要分享给别人。',
+ BIND:'决定从哪个 IP 访问面板和接口。填 NAS 局域网地址可供其他设备访问；127.0.0.1 只能在 NAS 本机访问。',
+ PORT:'面板和油猴共用的端口，默认 8765。可填 1024–65535 中未占用的端口，改后记得更新油猴地址。',
+ TOKEN:'油猴连接 NAS 的通行证，不是 Emby 密钥。用 32–256 位字母、数字、短横线或下划线。更换后油猴也要同步更新。',
+ PANEL_KEY:'登录这个管理页面的密码，至少 12 位。不要和下载器密码、油猴令牌或 Emby 密钥相同。留空不改。'
+};
+let opened=null;
+function hideTip(){
+ if(!opened)return;
+ opened.tip.hidden=true;opened.btn.setAttribute('aria-expanded','false');opened=null;
+}
+document.addEventListener('keydown',e=>{if(e.key==='Escape')hideTip()});
+document.addEventListener('pointerdown',e=>{if(opened&&!opened.btn.contains(e.target))hideTip()});
+function addHelp(box,input,k,label){
+ const line=make('div',''),name=make('label',label),btn=make('button','?'),tip=make('div',tips[k]);
+ line.className='caption';name.htmlFor=input.id='field-'+k;
+ btn.className='hint';btn.type='button';btn.setAttribute('aria-label',label+'的说明');
+ tip.className='tip';tip.id='tip-'+k;tip.hidden=true;tip.setAttribute('role','tooltip');
+ input.setAttribute('aria-describedby',tip.id);btn.setAttribute('aria-describedby',tip.id);
+ btn.setAttribute('aria-expanded','false');
+ function open(pinned){
+  hideTip();opened={btn,tip,pinned};tip.hidden=false;
+  tip.classList.toggle('below',box.getBoundingClientRect().top<tip.offsetHeight+12);
+  btn.setAttribute('aria-expanded','true');
+ }
+ function close(){if(opened?.btn===btn)hideTip()}
+ box.onpointerenter=e=>{if(e.pointerType==='mouse'&&!opened?.pinned)open(false)};
+ box.onpointerleave=()=>{if(!opened?.pinned)close()};
+ btn.onfocus=()=>{if(btn.matches(':focus-visible'))open(false)};
+ btn.onblur=close;
+ btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
+ line.append(name,btn);box.append(line,tip);
+}
 const flags=['ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','QB_LOCAL'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
@@ -29,15 +93,34 @@ async function api(action,data={}){
  const v=await r.json();if(!r.ok)throw Error(v.error);return v;
 }
 function show(){
+ hideTip();
  const [name,help,fields]=groups[tab];el('title').textContent=name;el('help').textContent=help;
  el('tabs').replaceChildren();el('grid').replaceChildren();el('log').replaceChildren();
  groups.forEach(([label],i)=>{const b=make('button',label);if(i===tab)b.className='on';b.onclick=()=>{tab=i;show()};el('tabs').append(b)});
+ if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
+ if(name==='自动导入'||!tab)el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab){
   if(!state.tasks.length)el('log').append(make('p','暂无任务'));
-  for(const t of state.tasks){const line=make('div','');line.append(make('b',t.code),document.createTextNode(t.src+' · '+t.phase+' '+t.error));el('log').append(line)}
+  for(const t of state.tasks){
+   const line=make('div','');
+   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({local:'等待导入',skipped:'Emby 已有，跳过',done:'已完成',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   if(t.error&&t.phase!=='cancelled'){
+    for(const action of ['retry','cancel']){
+     if(action==='cancel'&&!['local','queued','waiting'].includes(t.phase))continue;
+     const btn=make('button',action==='retry'?'重试':'取消失败任务');
+     btn.onclick=async()=>{
+      if(!confirm(btn.textContent+' '+t.code+'？不会删除原文件或下载器任务。'))return;
+      try{await api(action,{h:t.h});state=await api('read');show()}catch(e){msg(e.message,true)}
+     };
+     line.append(btn);
+    }
+   }
+   el('log').append(line)
+  }
  }
  for(const [k,label] of Object.entries(fields)){
-  const secret=!(k in state.values),l=make('label',label),x=document.createElement(flags.includes(k)?'select':'input');
+  const secret=!(k in state.values),l=make('div',''),x=document.createElement(flags.includes(k)?'select':'input');
+  l.className='setting';addHelp(l,x,k,label);
   if(flags.includes(k))x.add(new Option('关闭','no')),x.add(new Option('开启','yes'));
   else if(secret){x.type='password';x.autocomplete='new-password';x.placeholder=state.configured.includes(k)?'已设置 · 留空不修改':'未设置'}
   x.value=changes[k]??state.values[k]??'';

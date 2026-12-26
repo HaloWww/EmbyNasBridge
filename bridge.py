@@ -4,7 +4,7 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread, Lock, Event
 from urllib.parse import unquote
-import panel, secrets
+import panel, secrets, hashlib, errno
 from urllib.parse import urlsplit, parse_qs
 from xml.etree import ElementTree
 import requests
@@ -29,9 +29,9 @@ def infohash(url):
             if re.fullmatch('[A-F0-9]{40}',v): return v.lower()
     raise Stop('仅支持 BTIH 或混合种子')
 
-def exchange(a,b):
+def exchange(a,b,flag=2):
     fn=ctypes.CDLL(None,use_errno=True).renameat2
-    if fn(-100,os.fsencode(a),-100,os.fsencode(b),2):
+    if fn(-100,os.fsencode(a),-100,os.fsencode(b),flag):
         raise OSError(ctypes.get_errno(),'renameat2')
 
 def syncdir(p):
@@ -51,12 +51,18 @@ class Bridge:
         self.wake=Event()
         self.revision=secrets.token_hex(16)
         self.settings=panel.load(env)
-        self.state,self.ssd,self.lib,self.stage,self.tmp=self.check_paths(env)
+        self.state,self.ssd,self.lib,self.tmp=self.check_paths(env)
         self.lock=(self.state/'writer.lock').open('a')
         fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         self.db=sqlite3.connect(self.state/'tasks.db',check_same_thread=False,isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
+        self.catalog_lock=Lock()
+        self.db.execute('CREATE INDEX IF NOT EXISTS tasks_code ON tasks(code)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS imports(h TEXT PRIMARY KEY,path TEXT,identity TEXT)')
+        self.observed={}
+        self.next_scan=0
+        self.watch_info='等待首次检查'
         self.q=requests.Session()
         self.e=requests.Session()
         self.e.trust_env=False
@@ -67,40 +73,83 @@ class Bridge:
     def check_paths(cfg):
         from types import SimpleNamespace
         obj=SimpleNamespace()
-        obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp=[
-            Path(cfg[k]).resolve(strict=True) for k in ('STATE','SSD','LIBRARY','STAGE','SCRATCH')]
-        if any(not x.is_dir() for x in (obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp)):
+        obj.state,obj.ssd,obj.lib,obj.tmp=[
+            Path(cfg[k]).resolve(strict=True) for k in ('STATE','SSD','LIBRARY','SCRATCH')]
+        if any(not x.is_dir() for x in (obj.state,obj.ssd,obj.lib,obj.tmp)):
             raise Stop('目录不存在')
         if any(x==obj.lib or obj.lib in x.parents or x in obj.lib.parents
-               for x in (obj.state,obj.ssd,obj.stage,obj.tmp)):
+               for x in (obj.state,obj.ssd,obj.tmp)):
             raise Stop('媒体库需独立目录')
-        roots=(obj.stage,obj.state,obj.ssd,obj.tmp)
+        roots=(obj.state,obj.ssd,obj.tmp)
+        if cfg.get('WATCH_DIR'):
+            watch=Path(cfg['WATCH_DIR']).resolve(strict=True)
+            if not watch.is_dir() or not os.access(watch,os.R_OK|os.X_OK):raise Stop('导入目录不可读')
+            roots+=watch,obj.lib
         if any(a==b or a in b.parents or b in a.parents for i,a in enumerate(roots) for b in roots[i+1:]):
-            raise Stop('暂存、状态和下载目录必须相互独立')
-        if obj.stage.stat().st_dev!=obj.lib.stat().st_dev: raise Stop('暂存和媒体库需同卷')
+            raise Stop('导入、媒体库、缓存和下载目录不能相同或互相包含')
         if cfg.get('ALLOW_SHARED_DEVICE')!='yes' and any(x.stat().st_dev==obj.lib.stat().st_dev
                 for x in (obj.ssd,obj.state,obj.tmp)): raise Stop('缓存和媒体盘不能同卷')
-        return obj.state,obj.ssd,obj.lib,obj.stage,obj.tmp
+        return obj.state,obj.ssd,obj.lib,obj.tmp
 
     def emby(self,path,**kw):
         return remote(self.e,env['EMBY'].rstrip('/')+'/'+path,**kw)
 
-    def matches(self,code):
-        pattern=re.compile(r'(?<![A-Z0-9])'+code.replace('-',r'[-_ ]?')+r'(?![A-Z0-9])',re.I)
-        hits=[]
+    def catalog(self,cached):
+        with self.catalog_lock:
+            return self._catalog(cached)
+
+    def _catalog(self,cached):
+        if cached and time.monotonic()<getattr(self,'catalog_until',0):
+            return self.catalog_items
+        result=[]
         i=0
         while True:
-            result=self.emby('Items',params=dict(Recursive='true',IncludeItemTypes='Movie,Video',
-                Fields='Path,ProviderIds',StartIndex=i,Limit=500,EnableTotalRecordCount='true')).json()
-            rows=result['Items']
+            page=self.emby('Items',params=dict(Recursive='true',IncludeItemTypes='Movie,Video',
+                Fields='Path,ProviderIds,Tags',StartIndex=i,Limit=500,EnableTotalRecordCount='true')).json()
+            rows=page['Items']
             for row in rows:
-                values=[row.get('Name'),Path(row.get('Path') or '').stem,
-                        *(row.get('ProviderIds') or {}).values()]
-                if any(pattern.search(str(v)) for v in values):
-                    hits.append({'id':row['Id'],'name':row['Name']})
+                path=Path(row.get('Path') or '')
+                values=(row.get('Name',''),path.stem,path.parent.name,*(row.get('ProviderIds') or {}).values())
+                sources=[(x.get('Name',''),x.get('Path','')) for x in row.get('MediaSources') or []]
+                result.append((row['Id'],values,sources,row.get('Tags') or []))
             i+=len(rows)
-            if i>=result['TotalRecordCount']: return hits
-            if not rows: raise Stop('Emby 分页不完整')
+            if i>=page['TotalRecordCount']:break
+            if not rows:raise Stop('Emby 分页不完整')
+        self.catalog_items=result
+        self.catalog_until=time.monotonic()+90
+        return result
+
+    def matches(self,code,cached=False):
+        pattern=re.compile(r'(?<![A-Z0-9])'+code.replace('-',r'[-_ ]?')+r'(?![A-Z0-9])',re.I)
+        ltx=re.compile(r'(?<![A-Z0-9])LTX(?![A-Z0-9])',re.I)
+        hits=[]
+        for item,values,sources,tags in self.catalog(cached):
+            source_values=[str(name)+' '+str(path) for name,path in sources]
+            if not any(pattern.search(str(v)) for v in (*values,*source_values)):continue
+            tagged=any(ltx.search(str(v)) for v in (*values[:3],*tags,*source_values))
+            hits.append(dict(id=item,name=values[0],ltx=tagged))
+        return hits
+
+    def status(self,code,refresh=False):
+        hits=self.matches(code,not refresh)
+        versions=set('LTX' if x['ltx'] else '普通版' for x in hits)
+        if hits:
+            ids=','.join(str(x['id']) for x in hits[:30])
+            extra=self.emby('Items',params=dict(Ids=ids,StartIndex=0,Limit=30,Fields='MediaSources')).json()
+            for item in extra['Items']:
+                if str(item.get('Id')) not in ids.split(','):continue
+                sources=item.get('MediaSources') or []
+                if any(re.search(r'(?i)(?<![A-Z0-9])LTX(?![A-Z0-9])',str(x.get('Name'))+' '+str(x.get('Path'))) for x in sources):
+                    if len(hits)==1 and len(sources)==1:versions.discard('普通版')
+                    versions.add('LTX')
+        owned=self.lib/code
+        marker=owned/'.bridge'
+        if marker.is_file() and not marker.is_symlink() and not owned.is_symlink():
+            task=self.db.execute("SELECT src FROM tasks WHERE h=? AND code=? AND phase='done'",(marker.read_text(),code)).fetchone()
+            if task and task['src']=='LTX':
+                if len(hits)==1:versions.discard('普通版')
+                versions.add('LTX')
+        return dict(count=len(hits),versions=sorted(versions),ltx='LTX' in versions)
 
     def target(self,t):
         return self.lib/(t['code']+(' - '+t['src']+'-'+t['h'][:10] if t['mode']=='version' else ''))
@@ -115,10 +164,13 @@ class Bridge:
         hits=self.matches(c)
         with gate:
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
+            if old and old['phase']=='cancelled' and old['code']==c:
+                self.db.execute("DELETE FROM tasks WHERE h=? AND phase='cancelled'",(h,))
+                old=None
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
                 return dict(old)
-            if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','cancelled')",(c,)).fetchone():
+            if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','cancelled','skipped')",(c,)).fetchone():
                 raise Stop('同番号任务未结束，请检查任务列表')
             owned=self.lib/c
             if mode=='new' and (hits or owned.exists() or self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done'",(c,)).fetchone()):
@@ -199,40 +251,54 @@ class Bridge:
 
     def publish(self,t,video,meta):
         dest=self.target(t)
-        temp=self.stage/t['h']
+        temp=self.lib/('.bridge-'+('backup-' if t['mode']=='upgrade' else 'new-')+t['h'])
         if temp.is_symlink() or dest.is_symlink(): raise Stop('路径不可为符号链接')
-        if t['mode']=='new' and self.matches(t['code']): raise Stop('下载期间已入库，停止写入')
+        if t['mode'] in ('new','inbox') and self.matches(t['code']): raise Stop('下载期间已入库，停止写入')
         if t['mode']=='upgrade':
             if not self.upgradable(dest,t['code']): raise Stop('原目录已变更')
         elif dest.exists(): raise Stop('目标已存在')
         temp.mkdir(exist_ok=True)
         files={t['code']+video.suffix.lower():video}
+        original=self.identity(video)
+        if t['mode']=='inbox':self.local_file(t)
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if any(p.name not in {*files,'.bridge','.part'} or p.is_symlink() for p in temp.iterdir()):
             raise Stop('暂存目录存在意外内容')
         (temp/'.part').unlink(missing_ok=True)
-        need=sum(p.stat().st_size for n,p in files.items() if not (temp/n).exists())
-        if shutil.disk_usage(temp).free<need+int(env.get('RESERVE_GIB','10'))*2**30:
-            raise Stop('目标盘空间不足')
+        reserve=int(env.get('RESERVE_GIB','10'))*2**30
+        sidecars=sum(p.stat().st_size for p in files.values() if p!=video)
+        if shutil.disk_usage(temp).free<reserve+sidecars: raise Stop('目标盘空间不足')
         for name,source in files.items():
             out=temp/name
             if out.exists() and out.stat().st_size==source.stat().st_size: continue
             part=temp/'.part'
             with source.open('rb') as a,part.open('xb') as b:
-                shutil.copyfileobj(a,b,4*1024**2)
+                cloned=False
+                if source==video and os.fstat(a.fileno()).st_dev==os.fstat(b.fileno()).st_dev:
+                    try:
+                        fcntl.ioctl(b.fileno(),0x40049409,a.fileno())  # Linux FICLONE
+                        cloned=True
+                    except OSError as ex:
+                        if ex.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.ENOTTY,errno.EINVAL,errno.ENOSYS):raise
+                if not cloned:
+                    if source==video and shutil.disk_usage(temp).free<reserve+sidecars+source.stat().st_size:
+                        raise Stop('目标盘空间不足')
+                    shutil.copyfileobj(a,b,4*1024**2)
                 b.flush()
                 os.fsync(b.fileno())
             if part.stat().st_size!=source.stat().st_size: raise Stop('写入长度异常')
             part.replace(out)
+        if self.identity(video)!=original:
+            (temp/next(iter(files))).unlink(missing_ok=True)
+            raise Stop('源视频在写入期间变化，未入库')
         with (temp/'.bridge').open('w') as mark:
             mark.write(t['h'])
             mark.flush()
             os.fsync(mark.fileno())
         syncdir(temp)
         if t['mode']=='upgrade': exchange(temp,dest)
-        else: temp.rename(dest)
+        else: exchange(temp,dest,1)  # RENAME_NOREPLACE
         syncdir(self.lib)
-        syncdir(self.stage)
 
     def step(self,t):
         dest=self.target(t)
@@ -247,9 +313,12 @@ class Bridge:
             return 'done'
         if not (mark.is_file() and mark.read_text()==t['h']):
             if t['phase']=='notify': raise Stop('已发布目录丢失')
-            video=self.download(t)
+            if t['mode']=='inbox' and self.matches(t['code'],True):
+                return 'skipped'
+            video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
             self.publish(t,video,self.scrape(t))
+            self.catalog_until=0
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
         self.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
@@ -264,13 +333,82 @@ class Bridge:
                 ReplaceAllMetadata='false',ReplaceAllImages='false'))
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
-        if env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
+        self.catalog_until=0
+        if t['mode']!='inbox' and env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
             return 'cleanup'
         return 'done'
 
+    @staticmethod
+    def identity(path):
+        st=path.stat()
+        return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}'
+
+    def local_file(self,t):
+        record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(t['h'],)).fetchone()
+        if not record or not env.get('WATCH_DIR'):raise Stop('未启用导入目录')
+        path=Path(record['path'])
+        if (not path.is_file() or path.resolve()!=path or
+            not path.is_relative_to(Path(env['WATCH_DIR']).resolve()) or
+            self.identity(path)!=record['identity']):raise Stop('源文件已移动或变化，请取消旧任务后重新扫描')
+        return path
+
+    def scan(self):
+        root=Path(env['WATCH_DIR']).resolve(strict=True)
+        if not root.is_dir() or not os.access(root,os.R_OK|os.X_OK):raise Stop('导入目录不可读')
+        if any(root==x or root in x.parents or x in root.parents for x in (self.lib,self.state,self.ssd,self.tmp)):
+            raise Stop('导入目录与工作目录重叠')
+        seen={}
+        pending=ignored=added=duplicates=errors=0
+        now=time.monotonic()
+        delay=int(env.get('WATCH_STABLE','120'))
+        def unreadable(_):
+            nonlocal errors
+            errors+=1
+        for folder,subdirs,names in os.walk(root,onerror=unreadable):
+            subdirs[:]=[x for x in subdirs if not x.startswith('.') and not (Path(folder)/x).is_symlink()]
+            for name in names:
+                path=Path(folder)/name
+                if name.startswith('.') or path.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm'):continue
+                if re.search(r'(?i)(?:^|[_. -])(sample|trailer|partial|part|tmp)(?:[_. -]|$)',name):continue
+                try:
+                    if path.is_symlink() or not path.is_file() or path.resolve()!=path or not path.stat().st_size:continue
+                    signature=self.identity(path)
+                except OSError:
+                    errors+=1
+                    continue
+                codes=set(re.findall(r'(?<![A-Z0-9])([A-Z]{2,12})[-_ ](\d{2,7})(?![A-Z0-9])',path.stem.upper()))
+                if len(codes)!=1 or re.search(r'(?i)(?:^|[._ -])(?:cd|part|disc)\s*\d+',path.stem):
+                    ignored+=1
+                    continue
+                code='-'.join(codes.pop())
+                h=hashlib.sha256(('watch:'+str(path)+':'+signature).encode('utf8','surrogateescape')).hexdigest()
+                first=self.observed.get(h,now)
+                seen[h]=first
+                if first==now or now-first<delay:
+                    pending+=1
+                    continue
+                source='LTX' if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
+                with gate:
+                    if self.db.execute("SELECT 1 FROM tasks WHERE h=? OR (code=? AND phase!='cancelled') LIMIT 1",(h,code)).fetchone() or (self.lib/code).exists():
+                        duplicates+=1
+                        continue
+                    self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
+                    self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox','local','')",(h,code,source))
+                    added+=1
+        self.observed=seen
+        self.watch_info=time.strftime('%H:%M:%S')+f' · 新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
+
     def cycle(self):
-        active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting'").fetchone()[0]
-        for t in self.db.execute("SELECT * FROM tasks WHERE phase!='done' AND error='' ORDER BY rowid").fetchall():
+        if env.get('WATCH_DIR') and time.monotonic()>=self.next_scan:
+            self.next_scan=time.monotonic()+int(env.get('WATCH_INTERVAL','60'))
+            try:self.scan()
+            except Exception as exc:self.watch_info=str(exc) if isinstance(exc,Stop) else '扫描失败：'+type(exc).__name__
+        local_busy=False
+        active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error=''").fetchone()[0]
+        for t in self.db.execute("SELECT * FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') AND error='' ORDER BY mode='inbox',rowid").fetchall():
+            if t['mode']=='inbox':
+                if local_busy:continue
+                local_busy=True
             if t['phase']=='queued':
                 if active>=int(env.get('MAX_DOWNLOADS','1')): continue
                 active+=1
@@ -286,7 +424,9 @@ class Bridge:
         while True:
             with self.apply_lock:
                 self.cycle()
-            self.wake.wait(int(env.get('POLL','15')))
+            wait=int(env.get('POLL','15'))
+            if env.get('WATCH_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))
+            self.wake.wait(wait)
             self.wake.clear()
 
 class API(BaseHTTPRequestHandler):
@@ -306,7 +446,7 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/read','/settings/save')
+        admin=self.path in ('/settings/read','/settings/save','/settings/retry','/settings/cancel')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -319,13 +459,15 @@ class API(BaseHTTPRequestHandler):
             app=self.server.app
             if self.path=='/settings/read':result=panel.view(app,env)
             elif self.path=='/settings/save':result=panel.update(self.server,p,env,Stop)
+            elif self.path=='/status':result=app.status(code_of(p['code']),p.get('refresh') is True)
             elif self.path=='/add': result=app.enqueue(p)
             elif self.path=='/tasks': result=[dict(x) for x in app.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
-            elif self.path=='/cancel':
-                result={'cancelled':app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND error!='' AND phase IN ('queued','waiting')",(p['h'],)).rowcount}
-            elif self.path=='/retry':
+            elif self.path in ('/cancel','/settings/cancel'):
+                result={'cancelled':app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND error!='' AND phase IN ('queued','waiting','local')",(p['h'],)).rowcount}
+            elif self.path in ('/retry','/settings/retry'):
                 result={'retried':app.db.execute("UPDATE tasks SET error='' WHERE h=? AND error!='' AND phase!='cancelled'",(p['h'],)).rowcount}
             else: return self.send_error(404)
+            if self.path.endswith('/retry'):app.wake.set()
             status=200
         except Exception as e:
             status=400

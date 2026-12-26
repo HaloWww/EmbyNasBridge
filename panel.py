@@ -3,11 +3,11 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE STATE SSD SCRATCH LIBRARY STAGE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
 hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
-limits=dict(PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
-defaults=dict(BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
-paths=set("SSD SCRATCH LIBRARY STAGE STATE QB_SSD EMBY_LIBRARY".split())
+limits=dict(WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
+defaults=dict(WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
+paths=set("SSD SCRATCH LIBRARY STATE QB_SSD EMBY_LIBRARY".split())
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -15,6 +15,7 @@ def load(env):
         if path.is_symlink() or path.stat().st_mode & 0o077:
             raise RuntimeError("Unsafe settings permissions")
         values=json.loads(path.read_text())
+        values.pop('STAGE',None)  # legacy path; old backups are never removed
         if not set(values)<=set(fields): raise RuntimeError('Invalid settings keys')
         env.update(values)
     return path
@@ -24,9 +25,11 @@ def current(env):
 
 def view(app,env):
     data=current(env)
-    return dict(values={k:v for k,v in data.items() if k not in hidden},
+    target=Path(data['EMBY_LIBRARY'])
+    mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
+    return dict(pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else '',watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
-                tasks=[dict(x) for x in app.db.execute('SELECT code,src,phase,error FROM tasks ORDER BY rowid DESC LIMIT 20')])
+                tasks=[dict(x) for x in app.db.execute('SELECT h,code,mode,src,phase,error FROM tasks ORDER BY rowid DESC LIMIT 20')])
 
 def validate(c,delta,Stop):
     for k,(lo,hi) in limits.items():
@@ -38,7 +41,7 @@ def validate(c,delta,Stop):
     except ValueError:raise Stop('监听地址应为本机 IPv4')
     if not (ip.is_private and not ip.is_unspecified) and 'BIND' in delta:
         raise Stop('仅支持本机回环或内网地址')
-    for k in paths:
+    for k in paths|({'WATCH_DIR'} if c['WATCH_DIR'] else set()):
         if not c[k].startswith('/') or '..' in Path(c[k]).parts or c[k].strip('/')=='':
             raise Stop(k+' 需要专用绝对路径')
     for k,secret in [('QB','QB_PASSWORD'),('EMBY','EMBY_KEY')]:
@@ -67,8 +70,10 @@ def update(server,p,env,Stop):
     candidate=before|delta
     validate(candidate,delta,Stop)
     if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
-        if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled') LIMIT 1").fetchone():
+        if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
             raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
+    if 'WATCH_DIR' in delta and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
+        raise Stop('请先完成或取消未结束的目录导入任务')
     if not app.apply_lock.acquire(False):raise Stop('正在处理文件，请稍后保存')
     newserver=db=lock=None
     try:
@@ -93,7 +98,7 @@ def update(server,p,env,Stop):
                 os.replace(out.name,app.settings)
             finally:Path(out.name).unlink(missing_ok=True)
         env.update(candidate)
-        app.state,app.ssd,app.lib,app.stage,app.tmp=dirs
+        app.state,app.ssd,app.lib,app.tmp=dirs
         if db:
             app.db.close();app.lock.close()
             app.db,app.lock=db,lock
@@ -101,6 +106,11 @@ def update(server,p,env,Stop):
         app.q.cookies.clear();app.e.cookies.clear()
         app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
         app.login_at=0
+        app.catalog_until=0
+        if {'WATCH_DIR','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
+            app.observed={}
+            app.next_scan=0
+            app.watch_info='等待检查'
         if newserver:
             newserver.app=app
             server.next_listener=newserver

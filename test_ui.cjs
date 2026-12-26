@@ -4,14 +4,23 @@ const id='7'.repeat(36), code='TEST-101';
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
-  const button={},calls=[],prompts=[];
+  const calls=[],prompts=[],items=[row('A','a'),row('B','b')];
+  let bar,sync;
+  for(const item of items)item.after=b=>item.button=b;
+  const el=()=>({style:{},setAttribute(){},children:[],append(...a){this.children.push(...a)},remove(){this.isConnected=false},isConnected:true});
+  const event={isTrusted:true,preventDefault(){},stopPropagation(){}};
   const write=()=>{throw Error('unexpected clipboard write')};
   const clipboard={writeText:write};
-  const ctx={URL,unsafeWindow:{navigator:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),
+  const ctx={URL,MutationObserver:class{constructor(f){sync=f}observe(){}disconnect(){}},unsafeWindow:{navigator:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),
     GM_getValue:k=>data[k],GM_setValue:(k,v)=>data[k]=v,GM_deleteValue:k=>delete data[k],
-    GM_registerMenuCommand(){},GM_xmlhttpRequest:r=>{calls.push(JSON.parse(r.data));r.onload({responseText:'{"phase":"queued"}'})},
+    GM_registerMenuCommand(){},GM_xmlhttpRequest:r=>{
+      const data=JSON.parse(r.data);
+      calls.push({path:r.url,body:data});
+      let value=r.url.endsWith('/status')?{count:type==='hit'?0:1,versions:[type==='existing'?'LTX':'普通版'],ltx:type==='existing'}:{phase:'queued'};
+      r.onload({responseText:JSON.stringify(value)})
+    },
     location:{hostname:'javdb.com'},alert(){},prompt:q=>{prompts.push(q);return '2'},
-    document:{querySelector:q=>q.includes('first-block')?{innerText:code,after(){}}:{querySelectorAll:()=>[row('A','a'),row('B','b')]},createElement:()=>button}};
+    document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:code,after(b){bar=b}}:null,querySelectorAll:()=>items,createElement:el}};
   ctx.GM_openInTab=url=>{
     assert(url.includes('/movie/TEST-101#'));
     if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+code,hash:'#bridge='+id},
@@ -19,21 +28,32 @@ async function run(type){
     return {close(){}};
   };
   await vm.runInNewContext(source,ctx);
-  if(type==='copy'){
-    let summary='';
-    ctx.GM_xmlhttpRequest=r=>{assert(r.url.endsWith('/tasks'));r.onload({responseText:'[]'})};
-    ctx.alert=m=>{summary=m};
-    await button.onclick({isTrusted:true,shiftKey:true});
-    assert(summary.includes('LTX 磁力 1 条'),summary);
-    console.log('PASS copy-only dry run');
-    return;
-  }
-  await button.onclick({isTrusted:true});
   assert.equal(clipboard.writeText,write);
   assert.equal(calls.length,1);
-  assert.equal(calls[0].src,(type==='hit'||type==='copyauto')?'LTX':'JavDB');
-  assert(calls[0].magnet.includes(((type==='hit'||type==='copyauto')?'c':'b').repeat(40)));
-  assert.equal(prompts.length,(type==='hit'||type==='copyauto')?0:1);
-  console.log('PASS',type);
+  assert(calls[0].path.endsWith('/status'));
+  const [library,ltx,actions]=bar.children;
+  assert(library.textContent.includes(type==='hit'?'未入库':type==='existing'?'LTX':'普通版'));
+  if(type==='existing'){
+    assert.equal(actions.children.length,0);
+    console.log('PASS LTX already in Emby');
+    return;
+  }
+  const useLtx=['hit','copyauto'].includes(type);
+  if(useLtx){
+    assert.equal(actions.children.length,1);
+    assert(!items[0].button);
+    await actions.children[0].onclick(event)
+  }else{
+    assert.equal(actions.children.length,0);
+    assert(items.every(i=>i.button));
+    const btn=items[1].button;
+    sync();assert.equal(btn,items[1].button);
+    await btn.onclick(event);
+  }
+  assert.equal(calls.length,2);
+  assert(calls[1].path.endsWith('/add'));
+  assert.equal(calls[1].body.src,useLtx?'LTX':'JavDB');
+  assert(calls[1].body.magnet.includes((useLtx?'c':'b').repeat(40)));
+  console.log('PASS auto lookup, no auto submit, selected row:',type);
 }
-(async()=>{for(const k of ['hit','404','wrong','timeout','copy','copyauto','copywrong'])await run(k)})();
+(async()=>{for(const k of ['hit','404','wrong','timeout','copyauto','copywrong','existing'])await run(k)})();

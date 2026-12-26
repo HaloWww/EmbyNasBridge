@@ -1,7 +1,7 @@
 """Run from the development checkout with the Linux dependencies on PYTHONPATH."""
 import hashlib, pathlib,sys,subprocess,tempfile,zipfile,os,shlex
 P=pathlib.Path
-files='.gitignore README.md LICENSE bridge.py panel.py panel.html test_panel.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service fnos_boot.py Install.cmd install_windows.py test_installer.py test_bridge.py test_ui.cjs verify.py'.split()
+files='.gitignore README.md LICENSE bridge.py panel.py panel.html test_panel.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service fnos_boot.py Install.cmd UpdateBrowser.cmd install_windows.py test_installer.py test_bridge.py test_ui.cjs test_tips.cjs verify.py'.split()
 record=P('verification.txt')
 def readback(p):
     b=p.read_bytes()
@@ -9,7 +9,7 @@ def readback(p):
     return f'{p.name} | {p.absolute()} | {len(b)} | {hashlib.sha256(b).hexdigest()} | {first}'
 def log(s):
     with record.open('a',encoding='utf8') as stream:print(s,file=stream)
-record.write_text('Emby NAS Bridge 0.4 | Linux WSL | OpenAI assistant | Python + Node | offline integration\n')
+record.write_text('Emby NAS Bridge 0.5 | Linux WSL | OpenAI assistant | Python + Node | offline integration\n')
 log('PARENT_PATH PARENT_SHA256 NEXT_REVISION CANDIDATE_PATH = <未提供> (new project)')
 log('Verification environment: '+sys.version)
 def run(*cmd):
@@ -28,6 +28,7 @@ run('python3','test_bridge.py')
 run('python3','test_panel.py')
 run(os.getenv('NODE','node'),'--check','nas.user.js')
 run(os.getenv('NODE','node'),'test_ui.cjs')
+run(os.getenv('NODE','node'),'test_tips.cjs')
 with tempfile.TemporaryDirectory() as d:
     unit=P(d)/'nasbridge.service'
     unit.write_text(P(unit.name).read_text().replace('/opt/nasbridge/.venv/bin/python',sys.executable))
