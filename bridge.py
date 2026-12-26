@@ -79,6 +79,8 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,h TEXT,code TEXT,stamp INTEGER,level TEXT,detail TEXT)')
+        self.progress={}
         self.last_check=0
         self.session_state='尚未检测'
         self.cache_hits=0
@@ -318,6 +320,18 @@ class Bridge:
             raise Stop('qB 登录失败')
         self.login_at=time.monotonic()+120
 
+    def note(self,t,detail,pct=None,level='info',extra=''):
+        h=t['h']
+        before=self.progress.get(h,{})
+        changed=before.get('detail')!=detail or before.get('level')!=level
+        now=int(time.time())
+        self.progress[h]=dict(detail=detail,pct=pct,extra=extra,level=level,since=now if changed else before['since'])
+        if changed:
+            try:
+                self.db.execute('INSERT INTO events(h,code,stamp,level,detail) VALUES(?,?,?,?,?)',(h,t['code'],now,level,detail[:220]))
+                self.db.execute('DELETE FROM events WHERE id<=(SELECT max(id)-2000 FROM events)')
+            except sqlite3.Error:pass
+
     def download(self,t):
         h=t['h']
         self.login()
@@ -331,11 +345,15 @@ class Bridge:
                      autoTMM='false',sequentialDownload='true',tags='nasbridge')
             if self.qb('torrents/add',{},files={k:(None,v) for k,v in fields.items()}).text.strip()!='Ok.':
                 raise Stop('qB 拒绝添加')
+            self.note(t,'已提交 qB，等待获取种子信息')
             return
         row=rows[0]
         if row['hash'].lower()!=h or row['save_path'].rstrip('/')!=root or 'nasbridge' not in re.split(', *',row['tags']):
             raise Stop('已有同种子任务，拒绝接管')
         if row['state'] in ('error','missingFiles'): raise Stop('qB 文件异常')
+        if t['phase']!='cleanup':
+            status={'stalledDL':'等待可用下载源','metaDL':'获取种子信息','pausedDL':'下载已暂停','stoppedDL':'下载已停止','queuedDL':'下载排队中','checkingDL':'校验下载文件'}.get(row['state'],'下载视频')
+            self.note(t,status,round(row['progress']*100,1),extra='%.2f MiB/s'%(row.get('dlspeed',0)/1048576))
         if row['progress']<1 or row['state'] not in ('uploading','stalledUP','pausedUP','stoppedUP','queuedUP','forcedUP'):
             return
         files=self.qb('torrents/files',params={'hash':h}).json()
@@ -394,8 +412,11 @@ class Bridge:
                 return (not path.is_symlink() and all((path/n).is_file() and (path/n).stat().st_size for n in ART)
                         and ElementTree.parse(path/'movie.nfo').findtext('id','').upper()==code)
             except (OSError,ElementTree.ParseError):return False
-        if (d/'ready').exists() and valid(d):return d
+        if (d/'ready').exists() and valid(d):
+            self.note(t,'复用已完成的刮削结果')
+            return d
         if days and valid(cache) and cache.stat().st_mtime>=time.time()-days*86400:
+            self.note(t,'命中元数据缓存')
             self.cache_hits+=1
             self.last_scrape=code+' · 复用缓存'
             return cache
@@ -408,6 +429,7 @@ class Bridge:
             if private:
                 if not env.get('JAVDB_COOKIE'):raise Deferred('需要登录或页面不可用')
                 child['JAVDB_COOKIE']=env['JAVDB_COOKIE']
+            self.note(t,'刮削 JavDB 元数据和封面（登录）' if private else '刮削 JavDB 元数据和封面（公开页面）')
             try:
                 proc=subprocess.run([sys.executable,str(HOME/'scrape_cli.py'),code,'--config',str(cfg),
                     '--flat','--overwrite','--timeout','15','--retries','0','-o',str(d)],cwd=d,
@@ -434,10 +456,10 @@ class Bridge:
                 if cache.is_dir() and not cache.is_symlink():shutil.rmtree(cache,ignore_errors=True)
         return d
 
-    def recheck(self,h=None):
+    def recheck(self,h=None,as_ltx=False):
         count=0
         with gate:
-            query="SELECT * FROM tasks WHERE phase='skipped' AND "+("src='LTX'" if h is None else "h=?")
+            query="SELECT * FROM tasks WHERE phase='skipped' AND "+("(src='LTX' OR mode='inbox')" if h is None and as_ltx else "src='LTX'" if h is None else "h=?")
             for row in self.db.execute(query,() if h is None else (h,)).fetchall():
                 if row['mode']=='inbox':
                     try:self.local_file(row)
@@ -445,6 +467,9 @@ class Bridge:
                         if h is not None:raise Stop('源文件已变化，请重新扫描')
                         continue
                 if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','cancelled','skipped')",(row['code'],)).fetchone():continue
+                if as_ltx and row['mode']=='inbox':
+                    self.db.execute("UPDATE tasks SET src='LTX' WHERE h=? AND phase='skipped'",(row['h'],))
+                self.note(row,'按 LTX 重新排队' if as_ltx else '重新检查，等待调度')
                 count+=self.db.execute("UPDATE tasks SET phase=CASE WHEN mode='inbox' THEN 'local' ELSE 'queued' END,error='' WHERE h=? AND phase='skipped'",(row['h'],)).rowcount
         self.catalog_until=0
         return count
@@ -511,6 +536,7 @@ class Bridge:
             raise Stop('暂存目录存在意外内容')
         (temp/'.part').unlink(missing_ok=True)
         reserve=int(env.get('RESERVE_GIB','10'))*2**30
+        self.note(t,'检查目标盘空间和写入条件')
         sidecars=sum(p.stat().st_size for p in files.values() if p!=video)
         if shutil.disk_usage(temp).free<reserve+sidecars: raise Stop('目标盘空间不足')
         for name,source in files.items():
@@ -518,6 +544,9 @@ class Bridge:
             if out.exists() and out.stat().st_size==source.stat().st_size: continue
             part=temp/'.part'
             with source.open('rb') as a,part.open('xb') as b:
+                size=source.stat().st_size
+                if source==video:self.note(t,'写入视频',0)
+                else:self.note(t,'写入元数据及图片')
                 cloned=False
                 if source==video and os.fstat(a.fileno()).st_dev==os.fstat(b.fileno()).st_dev:
                     try:
@@ -528,7 +557,16 @@ class Bridge:
                 if not cloned:
                     if source==video and shutil.disk_usage(temp).free<reserve+sidecars+source.stat().st_size:
                         raise Stop('目标盘空间不足')
-                    shutil.copyfileobj(a,b,4*1024**2)
+                    if source==video:
+                        copied=0
+                        last=0
+                        while chunk:=a.read(4*1024**2):
+                            copied+=b.write(chunk)
+                            if time.monotonic()-last>=0.5 or copied==size:
+                                self.note(t,'写入视频',round(copied*100/size,1),extra='%.2f / %.2f GiB'%(copied/2**30,size/2**30))
+                                last=time.monotonic()
+                    else:shutil.copyfileobj(a,b)
+                if source==video:self.note(t,'同步视频到磁盘',100)
                 b.flush()
                 os.fsync(b.fileno())
             if part.stat().st_size!=source.stat().st_size: raise Stop('写入长度异常')
@@ -542,6 +580,7 @@ class Bridge:
             mark.flush()
             os.fsync(mark.fileno())
         syncdir(temp)
+        self.note(t,'发布前核对原版及目录')
         if plan:
             if self.ordinary(t['code'],self.matches(t['code']))!=tuple(plan)[1:]:
                 raise Stop('普通版在写入期间发生变化，未覆盖')
@@ -555,11 +594,32 @@ class Bridge:
         else: exchange(temp,dest,1)  # RENAME_NOREPLACE
         syncdir(dest.parent)
 
+    def refresh_movie_folder(self,t,plan):
+        # The old item can disappear between the media notification and this lookup.
+        try:
+            item=str(json.loads(plan['signature'])[0])
+            def by_id(i):
+                rows=self.emby('Items',params=dict(Ids=i,StartIndex=0,Limit=1,Fields='ParentId,Path')).json()['Items']
+                return rows[0] if len(rows)==1 and str(rows[0].get('Id'))==i else {}
+            parent=str(by_id(item).get('ParentId',''))
+            if not parent.isdecimal():return
+            folder=by_id(parent)
+            if folder.get('Type')!='Folder' or folder.get('Path')!=plan['alias']:return
+            self.note(t,'请求 Emby 单独扫描影片目录')
+            self.emby('Items/'+parent+'/Refresh',data={},params=dict(Recursive='true',
+                MetadataRefreshMode='Default',ImageRefreshMode='Default',
+                ReplaceAllMetadata='false',ReplaceAllImages='false'))
+        except (Stop,requests.RequestException,ValueError,KeyError,IndexError) as exc:
+            self.note(t,'目录刷新未确认，继续核对索引：'+type(exc).__name__,level='warn')
+
     def step(self,t):
         dest=self.target(t)
         mark=dest/'.bridge'
         if t['phase']=='indexing':
-            if not self.verify_item(t['h'])['indexed']:return 'indexing'
+            if not self.verify_item(t['h'])['indexed']:
+                self.note(t,'等待 Emby 核对新版路径和大小',extra='暂留原版，上次核对 '+time.strftime('%H:%M:%S'))
+                return 'indexing'
+            self.note(t,'Emby 已确认新版，清理原版')
             self.retire(t,dest)
             return 'cleanup' if t['mode']!='inbox' and env.get('REMOVE_QB_AFTER_IMPORT')=='yes' else 'done'
         if t['phase']=='cleanup':
@@ -572,6 +632,7 @@ class Bridge:
             return 'done'
         if not (mark.is_file() and mark.read_text()==t['h']):
             if t['phase']=='notify': raise Stop('已发布目录丢失')
+            if t['phase'] in ('local','queued'):self.note(t,'检查 Emby 同番号和版本')
             if t['mode'] in ('inbox','new') and t['src']=='LTX' and t['phase'] in ('local','queued') and not self.replacement(t['h']):
                 hits=self.matches(t['code'])
                 if hits:
@@ -581,17 +642,22 @@ class Bridge:
                     dest=Path(details[0])
             elif t['mode']=='inbox' and t['src']!='LTX' and self.matches(t['code'],True):
                 return 'skipped'
+            if t['mode']=='inbox':self.note(t,'检查导入文件是否完整')
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
-            self.publish(t,video,self.scrape(t))
+            meta=self.scrape(t)
+            self.note(t,'检查入库位置和重复影片')
+            self.publish(t,video,meta)
             self.catalog_until=0
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
         plan=self.replacement(t['h'])
+        self.note(t,'通知 Emby 更新媒体库')
         self.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
             'Path':plan['alias'] if plan else env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,
             'UpdateType':'Modified' if plan or t['mode']=='upgrade' else 'Created'}]}),
             headers={'Content-Type':'application/json'})
+        if plan:self.refresh_movie_folder(t,plan)
         folder_id=env.get('EMBY_FOLDER_ID','')
         if folder_id:
             if not folder_id.isdecimal(): raise Stop('Invalid Emby folder ID')
@@ -655,7 +721,7 @@ class Bridge:
                 if first==now or now-first<delay:
                     pending+=1
                     continue
-                source='LTX' if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
+                source='LTX' if env.get('WATCH_LTX')=='yes' or re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
                 with gate:
                     busy=self.db.execute("SELECT 1 FROM tasks WHERE h=? OR (code=? AND phase NOT IN ('done','skipped','cancelled')) LIMIT 1",(h,code)).fetchone()
                     prior=self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done' AND (src='LTX' OR ?!='LTX')",(code,source)).fetchone()
@@ -664,6 +730,7 @@ class Bridge:
                         continue
                     self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
                     self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox','local','')",(h,code,source))
+                    self.note(dict(h=h,code=code),'文件已稳定，按 '+source+' 排队')
                     added+=1
         self.observed=seen
         self.watch_info=time.strftime('%H:%M:%S')+f' · 新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
@@ -678,7 +745,9 @@ class Bridge:
         if env.get('WATCH_DIR') and time.monotonic()>=self.next_scan:
             self.next_scan=time.monotonic()+int(env.get('WATCH_INTERVAL','60'))
             try:self.scan()
-            except Exception as exc:self.watch_info=str(exc) if isinstance(exc,Stop) else '扫描失败：'+type(exc).__name__
+            except Exception as exc:
+                self.watch_info=str(exc) if isinstance(exc,Stop) else '扫描失败：'+type(exc).__name__
+                self.note(dict(h='',code='目录扫描'),self.watch_info,level='error')
         local_busy=False
         active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error=''").fetchone()[0]
         tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
@@ -690,14 +759,24 @@ class Bridge:
                 if retry_used:continue
                 retry_used=True
             if t['mode']=='inbox' and t['phase']!='indexing':
-                if local_busy:continue
+                if local_busy:
+                    self.note(t,'等待上一条目录任务完成，下一轮继续')
+                    continue
                 local_busy=True
             if t['phase']=='queued':
-                if active>=int(env.get('MAX_DOWNLOADS','1')): continue
+                if active>=int(env.get('MAX_DOWNLOADS','1')):
+                    self.note(t,'等待 qB 下载名额')
+                    continue
                 active+=1
             try:
                 phase=self.step(t)
+                if phase=='skipped':
+                    self.note(t,'已有同番号普通版，普通文件不自动覆盖' if t['src']!='LTX' else '已有 LTX 或未开启覆盖，已跳过',level='skip')
+                elif phase=='done':self.note(t,'处理完成',100)
+                elif phase=='indexing' and t['phase']!='indexing':self.note(t,'等待 Emby 核对新版路径和大小')
+                elif phase=='cleanup':self.note(t,'等待清理 qB 下载副本')
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
+                if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
             except Deferred as e:
                 prior=self.db.execute('SELECT attempt FROM deferred WHERE h=?',(t['h'],)).fetchone()
@@ -705,16 +784,19 @@ class Bridge:
                 due=int(time.time())+min(21600,300*2**min(7,attempt-1))
                 self.db.execute('INSERT OR REPLACE INTO deferred VALUES(?,?,?,?)',(t['h'],attempt,due,str(e)))
                 self.db.execute("UPDATE tasks SET phase='deferred' WHERE h=?",(t['h'],))
+                self.note(t,'等待重试：'+str(e),level='warn')
                 self.last_scrape=t['code']+' · '+str(e)
             except Exception as e:
                 self.login_at=0
                 reason=str(e) if isinstance(e,Stop) else type(e).__name__
+                self.note(t,reason,level='error')
                 self.db.execute('UPDATE tasks SET error=? WHERE h=?',(reason,t['h']))
 
     def run(self):
         while True:
             with self.apply_lock:
-                self.cycle()
+                try:self.cycle()
+                except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
             wait=int(env.get('POLL','15'))
             if env.get('WATCH_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))
             self.wake.wait(wait)
@@ -737,7 +819,7 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/read','/settings/save','/settings/verify','/settings/retry','/settings/cancel')
+        admin=self.path in ('/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -748,7 +830,21 @@ class API(BaseHTTPRequestHandler):
             if not 0<n<=32768: raise Stop('请求长度异常')
             p=json.loads(self.rfile.read(n))
             app=self.server.app
-            if self.path=='/settings/read':result=panel.view(app,env)
+            if self.path=='/settings/live':result=panel.live(app,env,p.get('h'))
+            elif self.path=='/settings/import-ltx':
+                if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
+                try:
+                    ids=p.get('hs') or [p['h']]
+                    if not isinstance(ids,list) or len(ids)>20 or len(set(ids))!=len(ids):raise Stop('任务列表无效')
+                    for h in ids:
+                        row=app.db.execute("SELECT * FROM tasks WHERE h=? AND mode='inbox' AND phase='skipped'",(h,)).fetchone()
+                        if not row:raise Stop('只允许重新处理已跳过的目录任务')
+                        app.local_file(row)
+                    result=dict(retried=sum(app.recheck(h,True) for h in ids))
+                    if not result['retried']:raise Stop('同番号任务正在处理')
+                    app.wake.set()
+                finally:app.apply_lock.release()
+            elif self.path=='/settings/read':result=panel.view(app,env)
             elif self.path=='/settings/save':result=panel.update(self.server,p,env,Stop)
             elif self.path=='/settings/verify':result=app.verify_item(p['h'])
             elif self.path=='/status':result=app.status(code_of(p['code']),p.get('refresh') is True)

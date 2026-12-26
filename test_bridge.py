@@ -11,6 +11,7 @@ class Fake(BaseHTTPRequestHandler):
     items=[]
     fail=False
     refresh=[]
+    scoped=[]
     def log_message(self,*a): pass
     def do_GET(self):
         p=urlsplit(self.path)
@@ -21,6 +22,8 @@ class Fake(BaseHTTPRequestHandler):
             assert self.headers['X-Emby-Token']=='fake'
             i=int(q.get('StartIndex',['0'])[0])
             result=dict(Items=self.items if "SearchTerm" in q else self.items[i:i+1],TotalRecordCount=len(self.items))
+            if q.get('Ids')==['998']:
+                result=dict(Items=[dict(Id='998',Type='Folder',Path=str(Path(self.items[0]['Path']).parent))])
         elif p.path.endswith('/login'): result='Ok.'
         elif p.path.endswith('/info'):
             row=self.rows.get(q['hashes'][0])
@@ -32,6 +35,10 @@ class Fake(BaseHTTPRequestHandler):
             result='Ok.'
         elif p.path.endswith('/files'):
             result=[dict(name='movie.mp4',size=4096,progress=1)]
+        elif p.path=='/Items/998/Refresh':
+            assert q['Recursive']==['true'] and q['ReplaceAllMetadata']==['false']
+            self.scoped.append(True)
+            result=''
         elif p.path=='/Items/1234/Refresh':
             assert q['Recursive']==['false'] and q['ReplaceAllMetadata']==['false']
             self.refresh.append(True)
@@ -215,8 +222,8 @@ with TemporaryDirectory() as d:
     ordinary=prior/'TEST-771 [中文字幕].mp4'
     ordinary.write_bytes(b'ordinary')
     Fake.roots=[str(b.lib),str(prior.parent)]
-    Fake.items=[dict(Id='771',Name='TEST-771',Path=str(ordinary),MediaSources=[dict(Path=str(ordinary))])]
-    incoming=folder/'TEST-771-LTX.mkv'
+    Fake.items=[dict(Id='771',ParentId='998',Name='TEST-771',Path=str(ordinary),MediaSources=[dict(Path=str(ordinary))])]
+    incoming=folder/'TEST-771.mkv'
     incoming.write_bytes(b'ltx')
     def scan_now():
         b.scan()
@@ -227,6 +234,13 @@ with TemporaryDirectory() as d:
     assert post('tasks')[0]['phase']=='skipped' and ordinary.read_bytes()==b'ordinary'
     retry=requests.post(base+'/settings/retry',json={'h':post('tasks')[0]['h']},headers={'Authorization':'Bearer '+env['PANEL_KEY']},timeout=5)
     assert retry.json()['retried']==1 and post('tasks')[0]['phase']=='local'
+    assert post('tasks')[0]['src']=='JavDB'
+    b.cycle()
+    auth={'Authorization':'Bearer '+env['PANEL_KEY']}
+    h=post('tasks')[0]['h']
+    assert requests.post(base+'/settings/live',headers={'Authorization':'Bearer '+env['TOKEN']},json={}).status_code==401
+    assert requests.post(base+'/settings/import-ltx',headers=auth,json={'h':h}).json()['retried']
+    assert post('tasks')[0]['src']=='LTX'
     b.cycle()
     assert post('tasks')[0]['phase']=='skipped'
     assert panel.current(env)['LTX_REPLACE']=='no'
@@ -237,13 +251,34 @@ with TemporaryDirectory() as d:
     else:raise AssertionError('multi version')
     Fake.items[0]['MediaSources'].pop()
     assert post('tasks')[0]['phase']=='local'
-    with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('qB')):
-        b.cycle()
+    entered=Event()
+    resume=Event()
+    def hold(cmd,**kw):
+        entered.set()
+        assert resume.wait(10)
+        return offline(cmd,**kw)
+    def work():
+        with b.apply_lock:b.cycle()
+    with patch.object(subprocess,'run',hold),patch.object(b,'download',side_effect=AssertionError('qB')):
+        worker=Thread(target=work)
+        worker.start()
+        assert entered.wait(5)
+        try:
+            for _ in range(3):
+                snapshot=requests.post(base+'/settings/live',headers=auth,json={'h':h},timeout=2).json()
+                assert '刮削' in snapshot['tasks'][0]['progress']['detail']
+                assert snapshot['events'] and all(x['code']=='TEST-771' for x in snapshot['events'])
+                assert 'example=fake' not in str(snapshot)
+                assert requests.post(base+'/settings/read',headers=auth,json={},timeout=2).ok
+        finally:resume.set();worker.join(10)
+    assert not worker.is_alive()
+    print('PASS admin log isolation, suffixless LTX reclassification and reload during active scraper')
     task=post('tasks')[0]
     assert task['phase']=='indexing',task
     assert (prior/'TEST-771-LTX.mkv').read_bytes()==incoming.read_bytes()
     assert (prior.parent.parent/('.bridge-backup-'+task['h'])/ordinary.name).read_bytes()==b'ordinary'
     assert not (b.lib/'TEST-771').exists()
+    assert Fake.scoped==[True]
     assert Fake.notifications[-1]['Updates']==[dict(Path=str(prior),UpdateType='Modified')]
     backup=prior.parent.parent/('.bridge-backup-'+task['h'])
     b.cycle()
@@ -278,5 +313,9 @@ with TemporaryDirectory() as d:
     assert (qdir/'TEST-772-LTX.mp4').read_bytes()==b'7'*4096
     assert not qold.exists()
     print('PASS qB default skip before submission and LTX overwrite')
+    env['WATCH_LTX']='yes'
+    (folder/'TEST-773.mp4').write_bytes(b'no suffix')
+    scan_now()
+    assert post('tasks')[0]['src']=='LTX' and post('tasks')[0]['code']=='TEST-773'
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

@@ -3,10 +3,10 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
 hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
-defaults=dict(LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
+defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE QB_SSD EMBY_LIBRARY".split())
 
 def load(env):
@@ -23,6 +23,19 @@ def load(env):
 def current(env):
     return {k:env.get(k,defaults.get(k,'')) for k in fields}
 
+def live(app,env,h=None):
+    import time
+    query="SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY phase IN ('done','cancelled','skipped'),tasks.rowid DESC LIMIT 20"
+    tasks=[]
+    for row in app.db.execute(query):
+        task=dict(row)
+        if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
+            task['progress']=app.progress.get(task['h'])
+        tasks.append(task)
+    sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if h else '')+'ORDER BY id DESC LIMIT 100'
+    return dict(tasks=tasks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
+                now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') else '未启用')
+
 def view(app,env):
     data=current(env)
     target=Path(data['EMBY_LIBRARY'])
@@ -31,13 +44,13 @@ def view(app,env):
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
     return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
-                tasks=[dict(x) for x in app.db.execute('SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY tasks.rowid DESC LIMIT 20')])
+                tasks=live(app,env)['tasks'])
 
 def validate(c,delta,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('LTX_REPLACE','QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')
@@ -110,14 +123,15 @@ def update(server,p,env,Stop):
         app.login_at=0
         app.catalog_until=0
         app.check_after=0
-        if delta.get('LTX_REPLACE')=='yes':app.recheck()
+        if delta.get('WATCH_LTX')=='yes':app.recheck(as_ltx=True)
+        elif delta.get('LTX_REPLACE')=='yes':app.recheck(as_ltx=candidate['WATCH_LTX']=='yes')
         if 'JAVDB_COOKIE' in delta:
             app.db.execute('UPDATE deferred SET due=0,attempt=0')
             app.session_state='即将检测'
             app.last_check=0
         if {'JAVDB_COOKIE','PROBE_HOURS'} & delta.keys():app.next_probe=0
         if 'CACHE_DAYS' in delta:app.next_prune=0
-        if {'WATCH_DIR','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
+        if {'WATCH_DIR','WATCH_LTX','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
             app.observed={}
             app.next_scan=0
             app.watch_info='等待检查'
