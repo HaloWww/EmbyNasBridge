@@ -12,12 +12,20 @@ class Fake(BaseHTTPRequestHandler):
     fail=False
     refresh=[]
     scoped=[]
+    segments={'771':[dict(Id='a',Name='scene',StartMs=1000,EndMs=2300,Order=1)]}
     def log_message(self,*a): pass
     def do_GET(self):
         p=urlsplit(self.path)
         q=parse_qs(p.query)
         data=self.rfile.read(int(self.headers.get('Content-Length',0)))
         if p.path=='/Library/VirtualFolders':result=[{'Locations':getattr(self,'roots',['/movies'])}]
+        elif p.path.startswith('/SegmentLoop/'):
+            ident=p.path.split('/')[-1]
+            if data:
+                payload=json.loads(data)
+                assert payload['ExpectedRevision']=='v1' and payload['ItemId']==ident
+                self.segments[ident]=payload['Segments']
+            result=dict(Revision='v1',Segments=self.segments.get(ident,[]))
         elif p.path=='/Items':
             assert self.headers['X-Emby-Token']=='fake'
             i=int(q.get('StartIndex',['0'])[0])
@@ -283,20 +291,27 @@ with TemporaryDirectory() as d:
     backup=prior.parent.parent/('.bridge-backup-'+task['h'])
     b.cycle()
     assert backup.exists()
-    Fake.items=[indexed('771','TEST-771',prior/'TEST-771-LTX.mkv',3)]
+    Fake.items=[indexed('871','TEST-771',prior/'TEST-771-LTX.mkv',3)]
+    Fake.items[0]['RunTimeTicks']=50000000
     unexpected=backup/'unexpected'
     unexpected.touch()
     b.cycle()
     assert post('tasks')[0]['error'] and (backup/ordinary.name).exists()
+    assert Fake.segments['871']==Fake.segments['771']
     unexpected.unlink()
     post('retry',h=task['h'])
     b.cycle()
     assert not backup.exists() and incoming.exists() and post('tasks')[0]['phase']=='done'
+    assert len(Fake.segments['871'])==1
+    print('PASS revision guarded segment migration and idempotent retry')
     print('PASS requeue skipped, stale Emby and unexpected file guard, verified retirement')
     qdir=prior.parent/'TEST-772'
     qdir.mkdir()
     qold=qdir/'TEST-772.mp4'
     qold.write_bytes(b'normal')
+    (qdir/'TEST-772.nfo').write_text('<movie><id>TEST-772</id><title>TEST-772</title><plot>preserved</plot></movie>')
+    for art in ART[1:]:Image.new('RGB',(640,440),'white').save(qdir/art)
+    fan=(qdir/'fanart.jpg').read_bytes()
     Fake.items=[dict(Id='772',Name='TEST-772',Path=str(qold),MediaSources=[dict(Path=str(qold))])]
     def send772():
         return b.enqueue(dict(code='TEST-772',src='LTX',magnet='magnet:?xt=urn:btih:'+'7'*40))
@@ -305,7 +320,11 @@ with TemporaryDirectory() as d:
     assert '7'*40 not in Fake.rows
     panel.update(api,dict(revision=b.revision,changes={'LTX_REPLACE':'yes'}),env,Stop)
     assert send772()['phase']=='queued'
-    finish('7'*40)
+    with patch.object(b,'scrape',side_effect=AssertionError('no scrape on upgrade')):
+        finish('7'*40)
+    assert ElementTree.parse(qdir/'movie.nfo').findtext('plot')=='preserved'
+    assert fan==(qdir/'fanart.jpg').read_bytes()
+    print('PASS existing sidecars reused without scraper, fanart unchanged')
     assert post('tasks')[0]['phase']=='indexing'
     Fake.items=[indexed('772','TEST-772',qdir/'TEST-772-LTX.mp4',4096)]
     b.cycle()
@@ -317,5 +336,22 @@ with TemporaryDirectory() as d:
     (folder/'TEST-773.mp4').write_bytes(b'no suffix')
     scan_now()
     assert post('tasks')[0]['src']=='LTX' and post('tasks')[0]['code']=='TEST-773'
+    from io import BytesIO
+    class Art:
+        status_code=200
+        headers={'Content-Type':'image/jpeg'}
+        def __init__(self,url,*args,**kw):self.url=url
+        def __enter__(self):return self
+        def __exit__(self,*args):pass
+        def iter_content(self,n):
+            data=BytesIO()
+            Image.new('RGB',(1800,1200) if 'wrong' in self.url else (1500,1000),'black' if 'wrong' in self.url else 'white').save(data,'JPEG')
+            yield data.getvalue()
+    art=Path(d)/'cover'
+    client=cli.JavDBClient('https://javdb.com','',5,0,0)
+    with patch.object(cli.requests,'get',Art),patch.object(client,'download',lambda url,p:Image.new('RGB',(800,533),'white').save(p,'JPEG')):
+        cli.best_cover(client,cli.Movie(code='TEST-888',originals=['https://sample/hd','https://sample/wrong']),art)
+    with Image.open(art) as selected:assert selected.size==(1500,1000)
+    print('PASS prefer higher resolution, reject different image')
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

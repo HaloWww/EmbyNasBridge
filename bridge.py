@@ -80,6 +80,7 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,h TEXT,code TEXT,stamp INTEGER,level TEXT,detail TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS clips(h TEXT PRIMARY KEY,old_id TEXT,records TEXT)')
         self.progress={}
         self.last_check=0
         self.session_state='尚未检测'
@@ -400,6 +401,79 @@ class Bridge:
             if not days or i>=256 or d.stat().st_mtime<time.time()-days*86400:
                 shutil.rmtree(d,ignore_errors=True)
 
+    def reuse(self,t):
+        from PIL import Image
+        from scrape_cli import badge
+        dest=self.target(t)
+        nfo=dest/'movie.nfo'
+        if not nfo.is_file():
+            files=list(dest.glob('*.nfo'))
+            if len(files)!=1:return None
+            nfo=files[0]
+        if nfo.is_symlink() or nfo.stat().st_size>8*1024**2:return None
+        try:
+            root=ElementTree.parse(nfo).getroot()
+            code=t['code']
+            pattern=r'(?i)(?<![a-z0-9])'+code.replace('-',r'[-_ ]?')+r'(?![a-z0-9])'
+            if not root.findtext('title') or not any(re.search(pattern,root.findtext(k) or '') for k in ('id','title','originaltitle','sorttitle')):return None
+            if any((x.text or '').strip().upper()=='LTX' for x in root.findall('tag')):raise Stop('原有元数据标记为 LTX，停止覆盖')
+            if not all((dest/name).is_file() and not (dest/name).is_symlink() for name in ART[1:]):return None
+            out=self.state/t['h']
+            out.mkdir(exist_ok=True)
+            if out.is_symlink():raise Stop('缓存目录异常')
+            shutil.copyfile(nfo,out/'movie.nfo')
+            for name in ART[1:]:
+                with Image.open(dest/name) as im:
+                    if name=='fanart.jpg':
+                        im.verify()
+                        shutil.copyfile(dest/name,out/name)
+                    else:badge(im.convert('RGB'),force=True).save(out/name,'JPEG',quality=96,subsampling=0)
+            self.note(t,'复用原有 NFO 和封面，仅添加 LTX 角标')
+            return out
+        except (OSError,ValueError,ElementTree.ParseError):
+            return None
+
+    def save_clips(self,t,plan):
+        if not plan:return
+        old=str(json.loads(plan['signature'])[0])
+        if not old.isdecimal():raise Stop('原影片 ID 异常')
+        try:
+            state=self.emby('SegmentLoop/State/'+old).json()
+        except Stop as exc:
+            if str(exc)!='接口 HTTP 404':raise
+            self.note(t,'未安装 SegmentLoop，跳过片段同步',level='warn')
+            return
+        records=state['Segments']
+        if not isinstance(records,list):raise Stop('片段快照格式异常')
+        self.db.execute('INSERT OR REPLACE INTO clips VALUES(?,?,?)',(t['h'],old,json.dumps(records)))
+        self.note(t,'已保存原版片段：'+str(len(records))+' 个')
+
+    def restore_clips(self,t,new):
+        row=self.db.execute('SELECT records FROM clips WHERE h=?',(t['h'],)).fetchone()
+        if not row:return
+        records=json.loads(row[0])
+        if not records:return
+        if not new.isdecimal():raise Stop('新版影片 ID 异常')
+        self.note(t,'同步 SegmentLoop 片段到新版')
+        state=self.emby('SegmentLoop/State/'+new).json()
+        merged=list(state['Segments'])
+        pending=[]
+        for rec in records:
+            if rec in merged:continue
+            if any(x['Id']==rec['Id'] or (x['StartMs'],x['EndMs'])==(rec['StartMs'],rec['EndMs']) for x in merged):
+                raise Stop('新版片段有冲突，已保留两版，请核对')
+            merged.append(rec)
+            pending.append(rec)
+        if pending:
+            info=self.emby('Items',params=dict(Ids=new,StartIndex=0,Limit=1)).json()['Items']
+            if len(info)!=1 or str(info[0]['Id'])!=new or max(x['EndMs'] for x in pending)*10000>int(info[0].get('RunTimeTicks') or 0):
+                raise Stop('新版时长未确认或片段越界，暂留旧版')
+            self.emby('SegmentLoop/Segments/'+new,data=json.dumps(dict(ItemId=new,Segments=merged,
+                ExpectedRevision=state['Revision'])),headers={'Content-Type':'application/json'})
+            actual=self.emby('SegmentLoop/State/'+new).json()['Segments']
+            if not all(x in actual for x in merged):raise Stop('片段回读不一致，暂留旧版')
+        self.note(t,'已核对新版片段：'+str(len(records))+' 个')
+
     def scrape(self,t):
         d=self.state/t['h']
         d.mkdir(exist_ok=True)
@@ -584,6 +658,7 @@ class Bridge:
         if plan:
             if self.ordinary(t['code'],self.matches(t['code']))!=tuple(plan)[1:]:
                 raise Stop('普通版在写入期间发生变化，未覆盖')
+            self.save_clips(t,plan)
             self.track_old(t,dest,temp/next(iter(files)))
             exchange(temp,dest)
             syncdir(temp.parent)
@@ -616,9 +691,11 @@ class Bridge:
         dest=self.target(t)
         mark=dest/'.bridge'
         if t['phase']=='indexing':
-            if not self.verify_item(t['h'])['indexed']:
+            checked=self.verify_item(t['h'])
+            if not checked['indexed']:
                 self.note(t,'等待 Emby 核对新版路径和大小',extra='暂留原版，上次核对 '+time.strftime('%H:%M:%S'))
                 return 'indexing'
+            self.restore_clips(t,str(checked['id']))
             self.note(t,'Emby 已确认新版，清理原版')
             self.retire(t,dest)
             return 'cleanup' if t['mode']!='inbox' and env.get('REMOVE_QB_AFTER_IMPORT')=='yes' else 'done'
@@ -645,7 +722,11 @@ class Bridge:
             if t['mode']=='inbox':self.note(t,'检查导入文件是否完整')
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
-            meta=self.scrape(t)
+            meta=None
+            if t['src']=='LTX' and (self.replacement(t['h']) or t['mode']=='upgrade'):
+                self.note(t,'检查原版元数据和封面')
+                meta=self.reuse(t)
+            if not meta:meta=self.scrape(t)
             self.note(t,'检查入库位置和重复影片')
             self.publish(t,video,meta)
             self.catalog_until=0
