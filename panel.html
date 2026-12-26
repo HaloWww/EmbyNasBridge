@@ -31,7 +31,7 @@ const groups=[
 const tips={
  WATCH_DIR:'在 NAS 上建一个单独的文件夹，填它的完整路径。不要和下载目录、媒体库重叠。放入已下完的影片即可，不需要经过 qB。',
  WATCH_INTERVAL:'默认每 60 秒看看有没有新片，范围 10–86400 秒。正在写入其他影片时会等它完成再检查。',
- LTX_REPLACE:'默认跳过。覆盖时只替换唯一匹配的单片目录，先写完新版再切换，旧目录保留在原库旁的 .bridge-backup-任务号。已有 LTX 不替换。',
+ LTX_REPLACE:'默认跳过。覆盖时只替换唯一匹配的单片目录，先写完新版再切换，Emby 核对新版路径和大小后永久删除旧目录。开启时重新检查跳过的 LTX 任务。已有 LTX 不替换。',
  WATCH_STABLE:'默认连续 120 秒大小和修改时间都没变才开始处理，至少检查两次。复制大文件较慢时可调高。',
  EMBY:'填 NAS 能访问的 Emby 服务地址，例如 http://127.0.0.1:8096/emby。换地址时要重新填密钥。',
  EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
@@ -44,7 +44,7 @@ const tips={
  QB_SSD:'告诉 qBittorrent 把下载好的文件放在哪。应与「服务看到的 SSD 下载目录」指向同一处。容器里用容器路径。',
  MAX_DOWNLOADS:'本服务最多同时下载几部影片，填 1–32。设为 1 就是排队下载；写入媒体盘仍然一次一部。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
- REMOVE_QB_AFTER_IMPORT:'开启后，通知 Emby 成功就删除本任务和下载副本，停止做种。媒体库里的成片保留，不会等到 Emby 确认收录。',
+ REMOVE_QB_AFTER_IMPORT:'开启后，通知 Emby 成功就删除本任务和下载副本，停止做种。媒体库里的成片保留，覆盖任务会等 Emby 确认收录。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
  STATE:'存放任务进度和去重记录。迁移要选空目录，权限设为 700。原目录仍存有面板设置，请勿删除。',
@@ -112,7 +112,7 @@ function show(){
   if(!state.tasks.length)el('log').append(make('p','暂无任务'));
   for(const t of state.tasks){
    const line=make('div','');
-   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({deferred:'等待刮削',local:'等待导入',skipped:'Emby 有同番号，已跳过（未比较文件内容）',done:'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:'等待 Emby 确认，暂留旧版',deferred:'等待刮削',local:'等待导入',skipped:'Emby 有同番号，已跳过（未比较文件内容）',done:'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
    if(t.phase==='done'){
     const verify=make('button','核对 Emby 收录');
     verify.onclick=async()=>{
@@ -123,12 +123,12 @@ function show(){
     line.append(verify);
    }
    if(t.phase==='deferred'&&t.reason)line.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
-   if((t.error||t.phase==='deferred')&&t.phase!=='cancelled'){
+   if((t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
     for(const action of ['retry','cancel']){
      if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
-     const btn=make('button',action==='retry'?'重试':'取消失败任务');
+     const btn=make('button',action==='retry'?(t.phase==='skipped'?'重新检查':'重试'):'取消失败任务');
      btn.onclick=async()=>{
-      if(!confirm(btn.textContent+' '+t.code+'？不会删除原文件或下载器任务。'))return;
+      if(!confirm(btn.textContent+' '+t.code+'？不会删除导入源文件。覆盖任务确认入库后会删除旧版。'))return;
       try{await api(action,{h:t.h});state=await api('read');show()}catch(e){msg(e.message,true)}
      };
      line.append(btn);
@@ -140,7 +140,7 @@ function show(){
  for(const [k,label] of Object.entries(fields)){
   const secret=!(k in state.values),l=make('div',''),x=document.createElement(flags.includes(k)?'select':'input');
   l.className='setting';addHelp(l,x,k,label);
-  if(k==='LTX_REPLACE')x.add(new Option('跳过','no')),x.add(new Option('覆盖普通版（保留备份）','yes'));
+  if(k==='LTX_REPLACE')x.add(new Option('跳过','no')),x.add(new Option('覆盖普通版（收录后删除旧版）','yes'));
   else if(flags.includes(k))x.add(new Option('关闭','no')),x.add(new Option('开启','yes'));
   else if(secret){x.type='password';x.autocomplete='new-password';x.placeholder=state.configured.includes(k)?'已设置 · 留空不修改':'未设置'}
   x.value=changes[k]??state.values[k]??'';
@@ -155,7 +155,7 @@ el('exit').onclick=()=>location.reload();
 el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
 el('save').onclick=async()=>{
  if(!Object.keys(changes).length)return msg('没有修改');
- if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？原目录在原盘保留备份，占用额外空间。'))return;
+ if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。Emby 确认收录后永久删除旧版及其配套文件。'))return;
  if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
  if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
  const move=changes.BIND||changes.PORT;

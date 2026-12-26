@@ -24,7 +24,7 @@ async function run(type){
   ctx.GM_openInTab=url=>{
     assert(url.includes('/movie/TEST-101#'));
     if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+code,hash:'#bridge='+id},
-      document:{addEventListener(){},removeEventListener(){},title:type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('copy-btn')?type.startsWith('copy')?[{title:code+'-LTX',innerText:'复制 磁力',click:()=>clipboard.writeText(row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
+      document:{addEventListener(){},removeEventListener(){},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('copy-btn')?type.startsWith('copy')?[{title:code+'-LTX',innerText:'复制 磁力',click:()=>clipboard.writeText(row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){}};
   };
   await vm.runInNewContext(source,ctx);
@@ -33,6 +33,9 @@ async function run(type){
   assert(calls[0].path.endsWith('/status'));
   const [library,ltx,actions]=bar.children;
   assert(library.textContent.includes(type==='hit'?'未入库':type==='existing'?'LTX':'普通版'));
+  if(type==='blocked')assert(ltx.textContent.includes('访问受限'));
+  if(type==='404')assert(ltx.textContent.includes('没有对应资源'));
+  if(type==='timeout')assert(ltx.textContent.includes('超时'));
   if(type==='existing'){
     assert.equal(actions.children.length,0);
     console.log('PASS LTX already in Emby');
@@ -56,4 +59,4 @@ async function run(type){
   assert(calls[1].body.magnet.includes((useLtx?'c':'b').repeat(40)));
   console.log('PASS auto lookup, no auto submit, selected row:',type);
 }
-(async()=>{for(const k of ['hit','404','wrong','timeout','copyauto','copywrong','existing'])await run(k)})();
+(async()=>{for(const k of ['hit','404','blocked','wrong','timeout','copyauto','copywrong','existing'])await run(k)})();

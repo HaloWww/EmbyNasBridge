@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.5.0
+// @version      0.6.3
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -64,12 +64,15 @@ if(location.hostname==='ltxlib.dpdns.org'){
   const key='lookup:'+id, req=GM_getValue(key);
   if(!req||req.expires<Date.now()||location.pathname!='/movie/'+req.code)return;
   let result={error:'LTX 页面未能确认，请检查登录、访问限制或手动选择'};
-  for(let i=0;i<30;i++){
-    await sleep(500);
+  for(let i=0;i<30&&Date.now()<req.expires;i++){
+    if(i)await sleep(100);
+    if(!GM_getValue(key))return;
     if(location.pathname!='/movie/'+req.code) return;
     const page=document.querySelector('main')||document.body;
     const title=[document.title,...Array.from(page.querySelectorAll('h1,h2'),x=>x.innerText)].join(' ').toUpperCase();
-    if(/404 NOT FOUND|影片不存在|未找到影片/.test(title)){result={error:'没有对应 LTX 影片'};break;}
+    const hint=title+' '+(page.innerText||'').slice(0,300);
+    if(/403 FORBIDDEN|ACCESS DENIED|JUST A MOMENT|访问受限|请先登录|请验证您是真人/i.test(hint)){result={error:'LTX：访问受限'};break;}
+    if(/404 NOT FOUND|影片不存在|未找到影片|找不到该影片|没有找到相关影片|暂无资源|未找到相关资源/i.test(hint)){result={missing:true,error:'LTX：没有对应资源'};break;}
     if(!new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])').test(title))continue;
     const codePattern=new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])','i');
     const copies=[...page.querySelectorAll('.resource-acts button.copy-btn[title]')]
@@ -107,7 +110,7 @@ GM_registerMenuCommand('设置 NAS 接口',()=>{
 function api(path,data){
   return new Promise((resolve,reject)=>GM_xmlhttpRequest({
     method:'POST',url:GM_getValue('url')+path,anonymous:true,redirect:'error',
-    timeout:90000,headers:{Authorization:'Bearer '+GM_getValue('token'),'Content-Type':'application/json'},
+    timeout:path==='/status'?5000:90000,headers:{Authorization:'Bearer '+GM_getValue('token'),'Content-Type':'application/json'},
     data:JSON.stringify(data),onload:r=>{
       try{const v=JSON.parse(r.responseText);if(v.error)reject(Error(v.error));else resolve(v)}
       catch{reject(Error('NAS HTTP '+r.status))}
@@ -121,16 +124,24 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(i&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h});
   }catch(e){alert(e.message)}
 });
-async function lookup(code){
+async function lookup(code,force=false){
+  const cache='ltx:'+code;
+  const prev=GM_getValue(cache);
+  if(!force&&prev?.expires>Date.now())return prev.hit;
   const id=crypto.randomUUID(),key='lookup:'+id;
-  GM_setValue(key,{code,expires:Date.now()+25000});
+  const expires=Date.now()+3000;
+  GM_setValue(key,{code,expires});
   let tab;
   try{
     tab=GM_openInTab('https://ltxlib.dpdns.org/movie/'+code+'#bridge='+id,{active:false,insert:true});
-    for(let i=0;i<100;i++){
-      await sleep(250);
+    for(let i=0;i<60&&Date.now()<expires;i++){
+      await sleep(50);
       const val=GM_getValue(key);
-      if(val?.result)return val.result;
+      if(val?.result){
+        const hit=val.result;
+        if(hit.rows?.length||hit.missing)GM_setValue(cache,{hit,expires:Date.now()+60000});
+        return hit;
+      }
     }
     return {error:'LTX 查询超时，未确认是否有版本'};
   }finally{GM_deleteValue(key);tab?.close()}
@@ -160,12 +171,12 @@ async function send(event,button,src,item){
     let r=await api('/add',p);
     if(r.conflict){
       const upgrade=r.upgrade&&src==='LTX';
-      const mode=prompt(code+' 已存在\n'+r.hits.map(x=>x.name).join('\n')+'\n输入 1 独立保留新版'+(upgrade?'，2 升级并备份旧版':'')+'，取消则跳过');
+      const mode=prompt(code+' 已存在\n'+r.hits.map(x=>x.name).join('\n')+'\n输入 1 独立保留新版'+(upgrade?'，2 升级，收录后删除旧版':'')+'，取消则跳过');
       if(mode!=='1'&&!(upgrade&&mode==='2'))return;
       r=await api('/add',{...p,mode:mode==='1'?'version':'upgrade'});
     }
     if(r.error||r.phase==='cancelled')throw Error(r.error||'任务已取消');
-    button.textContent=r.phase==='done'?'已入库':'已提交 · '+r.phase;
+    button.textContent=r.phase==='skipped'?'已有普通版，已跳过':r.phase==='done'?'已入库':'已提交 · '+r.phase;
   }catch(e){alert(e.message)}
   finally{
     if(button.textContent==='发送中…'){button.textContent=old;button.disabled=false}
@@ -211,8 +222,9 @@ async function inspect(force=false){
       library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
       return r;
     }).catch(e=>{library.textContent='Emby：'+e.message;return null});
-  const source=lookup(code).catch(()=>({error:'无法访问 LTX'})).then(hit=>{
+  const source=lookup(code,force).catch(()=>({error:'无法访问 LTX'})).then(hit=>{
     ltx.textContent=hit.rows?'LTX：有资源（'+hit.rows.length+'）':hit.error;
+    if(!hit.rows?.length)manual();
     return hit;
   });
   const [info,hit]=await Promise.all([emby,source]);
@@ -221,7 +233,7 @@ async function inspect(force=false){
       const b=action('LTX',item,'发送 LTX 版本到 NAS'+(hit.rows.length>1?' · '+(i+1):''));
       b.title=item.label;actions.append(b);
     });
-  }else manual();
+  }
   refresh.disabled=false;
 }
 refresh.onclick=e=>{if(e.isTrusted&&!busy&&!refresh.disabled)return inspect(true)};

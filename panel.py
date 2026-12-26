@@ -110,7 +110,7 @@ def update(server,p,env,Stop):
         app.login_at=0
         app.catalog_until=0
         app.check_after=0
-        app.check_after=0
+        if delta.get('LTX_REPLACE')=='yes':app.recheck()
         if 'JAVDB_COOKIE' in delta:
             app.db.execute('UPDATE deferred SET due=0,attempt=0')
             app.session_state='即将检测'

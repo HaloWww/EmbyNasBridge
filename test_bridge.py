@@ -112,16 +112,26 @@ with TemporaryDirectory() as d:
     env['REMOVE_QB_AFTER_IMPORT']='yes'
     finish(z)
     b.cycle()
-    assert post('tasks')[0]['phase']=='done',post('tasks')
-    assert z not in Fake.rows and a in Fake.rows
+    assert post('tasks')[0]['phase']=='indexing',post('tasks')
+    assert z in Fake.rows
     assert not video.exists()
     assert (dest/'TEST-101-LTX.mp4').read_bytes()==b'b'*4096
     assert not b.library_warning
     assert not b.verify_item(z)['indexed']
-    Fake.items.append(dict(Id='78',Name=c,Path='/movies/TEST-101/TEST-101-LTX.mp4'))
+    def indexed(item,code,path,size):
+        return dict(Id=item,Name=code,Path=str(path),MediaSources=[dict(Path=str(path),Size=size)])
+    backup=b.lib/('.bridge-backup-'+z)
+    Fake.items.append(indexed('78',c,'/movies/TEST-101/TEST-101-LTX.mp4',1))
+    b.cycle()
+    assert (backup/video.name).read_bytes()==b'a'*4096
+    Fake.items[-1]['MediaSources'][0]['Size']=4096
     assert b.verify_item(z)['id']=='78'
+    b.cycle()
+    assert not backup.exists()
+    b.cycle()
+    assert z not in Fake.rows and a in Fake.rows
+    assert post('tasks')[0]['phase']=='done'
     Fake.items.pop()
-    assert (b.lib/('.bridge-backup-'+z)/video.name).read_bytes()==b'a'*4096
     for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
         with Image.open(dest/file) as im:
             assert (im.getpixel((15,15))[0]<150)==(file!='fanart.jpg')
@@ -211,6 +221,10 @@ with TemporaryDirectory() as d:
     scan_now()
     b.cycle()
     assert post('tasks')[0]['phase']=='skipped' and ordinary.read_bytes()==b'ordinary'
+    retry=requests.post(base+'/settings/retry',json={'h':post('tasks')[0]['h']},headers={'Authorization':'Bearer '+env['PANEL_KEY']},timeout=5)
+    assert retry.json()['retried']==1 and post('tasks')[0]['phase']=='local'
+    b.cycle()
+    assert post('tasks')[0]['phase']=='skipped'
     assert panel.current(env)['LTX_REPLACE']=='no'
     panel.update(api,dict(revision=b.revision,changes={'LTX_REPLACE':'yes'}),env,Stop)
     Fake.items[0]['MediaSources'].append(dict(Path='other'))
@@ -218,17 +232,28 @@ with TemporaryDirectory() as d:
     except Stop:pass
     else:raise AssertionError('multi version')
     Fake.items[0]['MediaSources'].pop()
-    incoming.write_bytes(b'ltx-v2')
-    scan_now()
+    assert post('tasks')[0]['phase']=='local'
     with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('qB')):
         b.cycle()
     task=post('tasks')[0]
-    assert task['phase']=='done',task
+    assert task['phase']=='indexing',task
     assert (prior/'TEST-771-LTX.mkv').read_bytes()==incoming.read_bytes()
     assert (prior.parent.parent/('.bridge-backup-'+task['h'])/ordinary.name).read_bytes()==b'ordinary'
     assert not (b.lib/'TEST-771').exists()
     assert Fake.notifications[-1]['Updates']==[dict(Path=str(prior),UpdateType='Modified')]
-    print('PASS default skip, reject multiple versions, cross-library-root atomic overwrite and original backup')
+    backup=prior.parent.parent/('.bridge-backup-'+task['h'])
+    b.cycle()
+    assert backup.exists()
+    Fake.items=[indexed('771','TEST-771',prior/'TEST-771-LTX.mkv',3)]
+    unexpected=backup/'unexpected'
+    unexpected.touch()
+    b.cycle()
+    assert post('tasks')[0]['error'] and (backup/ordinary.name).exists()
+    unexpected.unlink()
+    post('retry',h=task['h'])
+    b.cycle()
+    assert not backup.exists() and incoming.exists() and post('tasks')[0]['phase']=='done'
+    print('PASS requeue skipped, stale Emby and unexpected file guard, verified retirement')
     qdir=prior.parent/'TEST-772'
     qdir.mkdir()
     qold=qdir/'TEST-772.mp4'
@@ -237,13 +262,14 @@ with TemporaryDirectory() as d:
     def send772():
         return b.enqueue(dict(code='TEST-772',src='LTX',magnet='magnet:?xt=urn:btih:'+'7'*40))
     env['LTX_REPLACE']='no'
-    try:send772()
-    except Stop:pass
-    else:raise AssertionError('default skip')
+    assert send772()['phase']=='skipped'
     assert '7'*40 not in Fake.rows
-    env['LTX_REPLACE']='yes'
+    panel.update(api,dict(revision=b.revision,changes={'LTX_REPLACE':'yes'}),env,Stop)
     assert send772()['phase']=='queued'
     finish('7'*40)
+    assert post('tasks')[0]['phase']=='indexing'
+    Fake.items=[indexed('772','TEST-772',qdir/'TEST-772-LTX.mp4',4096)]
+    b.cycle()
     assert post('tasks')[0]['phase']=='done',post('tasks')[0]
     assert (qdir/'TEST-772-LTX.mp4').read_bytes()==b'7'*4096
     assert not qold.exists()
