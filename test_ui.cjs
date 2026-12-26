@@ -13,10 +13,19 @@ async function run(type){
   ctx.GM_openInTab=url=>{
     assert(url.includes('/movie/TEST-101#'));
     if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+code,hash:'#bridge='+id},
-      document:{title:type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
+      document:{title:type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('copy-btn')?type==='copy'?[{title:code+'-LTX',innerText:'复制 磁力'}]:[]:q==='h1,h2'?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){}};
   };
   await vm.runInNewContext(source,ctx);
+  if(type==='copy'){
+    let summary='';
+    ctx.GM_xmlhttpRequest=r=>{assert(r.url.endsWith('/tasks'));r.onload({responseText:'[]'})};
+    ctx.alert=m=>{summary=m};
+    await button.onclick({isTrusted:true,shiftKey:true});
+    assert(summary.includes('LTX 复制按钮 1 个'),summary);
+    console.log('PASS copy-only dry run');
+    return;
+  }
   await button.onclick({isTrusted:true});
   assert.equal(calls.length,1);
   assert.equal(calls[0].src,type==='hit'?'LTX':'JavDB');
@@ -24,4 +33,4 @@ async function run(type){
   assert.equal(prompts.length,type==='hit'?0:1);
   console.log('PASS',type);
 }
-(async()=>{for(const k of ['hit','404','wrong','timeout'])await run(k)})();
+(async()=>{for(const k of ['hit','404','wrong','timeout','copy'])await run(k)})();

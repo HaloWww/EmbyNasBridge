@@ -1,4 +1,4 @@
-# Emby NAS Bridge 0.1（Linux，独立于 Emby 插件）
+# Emby NAS Bridge 0.2（Linux，独立于 Emby 插件）
 服务和油猴脚本采用 MIT。第三方 jav_scraper 需自行从原仓库取得，许可证不由本项目变更。仅对有权限的内容使用。当前接入 qBittorrent Web API v2，不含迅雷。
 
 ## 安装
@@ -36,7 +36,7 @@ journalctl -u nasbridge -n 40
 ```
 
 ## 操作与更新
-安装 nas.user.js，菜单设置接口。在 JavDB 详情页点“发送到 NAS”。浏览器后台打开同番号 LTX 页，标题及链接文本或 dn 匹配才自动发；多条则选择。403、超时、页面结构不识别或无匹配均不会自动下普通版，弹窗提示并从本页手选；取消不下载。LTX 真实页面尚待联调。刮削器只处理该番号，配置隔离，先裁剪再在 poster 和 thumb 左上角绘制 LTX，一次 JPEG 编码，fanart 不动。
+安装 nas.user.js，菜单设置接口。在 JavDB 详情页点“发送到 NAS”。浏览器后台打开同番号 LTX 页，标题及链接文本或 dn 匹配才自动发；多条则选择。403、超时、页面结构不识别或无匹配均不会自动下普通版，弹窗提示并从本页手选；取消不下载。LTX 仅提供复制按钮时会提示打开对应详情，复制后回到 JavDB 粘贴，不后台读取剪贴板。Shift + 点击发送按钮仅检测 NAS 和页面，不创建任务。刮削器只处理该番号，配置隔离，先裁剪再在 poster 和 thumb 左上角绘制 LTX，一次 JPEG 编码，fanart 不动。
  
 提交时分页核对 Emby 名称、路径文件名和 ProviderIds；不识别缺少番号的异名。重复种子返回原任务。已有影片默认取消，可选独立目录保留新版（不自动合并 Emby 版本）。仅本服务记录且有标记的普通版可显式升级为 LTX：Linux renameat2 原子交换整个目录，旧目录保留在 STAGE/新种子哈希，需自行确认后清理，附加字幕等也留在备份中。文件系统不支持交换则停止，不先删旧版。不要手工改托管目录。通知失败从 notify 重试，不重写媒体。油猴菜单可查看近期状态和重试；POST /tasks 请求 {} 返回最近 100 条；POST /retry 或 /cancel 请求 {"h":"40位哈希"}，带 Authorization: Bearer 服务令牌。取消仅解除失败的 queued/waiting 队列阻塞，不删除下载器任务、缓存或历史哈希。
  
@@ -44,3 +44,6 @@ journalctl -u nasbridge -n 40
 
 ## 停用及回退
 sudo systemctl disable --now nasbridge；禁用油猴。python3 rollback.py 将生成的 scrape_cli.py 还原为固定提交原件，python3 prepare.py 可重建补丁版本，两者不改上游。回退托管视频需停服务后核对 STAGE 备份和目标 .bridge，使用同卷原子交换恢复，重新扫描 Emby 并核对队列；脚本不自动回退实际媒体。保留 STATE 供审计。
+
+## 已部署 fnOS 实例
+fnos_boot.py 仅面向已部署的指定路径和账号，并非通用安装器。python3 -I app/fnos_boot.py 只验证挂载和 systemd 模板。核对脚本与发布版本哈希一致后，由管理员运行 sudo python3 -I app/fnos_boot.py --enable，按提示输入 Bridge 令牌和 Emby API Key。不会覆盖已有服务，不中断当前进程；重启后执行 systemctl is-active nasbridge 确认。仅取消自启：sudo systemctl disable nasbridge。

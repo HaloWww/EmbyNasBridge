@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.1.1
+// @version      0.2.0
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        GM_getValue
@@ -38,6 +38,13 @@ if(location.hostname==='ltxlib.dpdns.org'){
     const title=[document.title,...Array.from(page.querySelectorAll('h1,h2'),x=>x.innerText)].join(' ').toUpperCase();
     if(/404 NOT FOUND|影片不存在|未找到影片/.test(title)){result={error:'没有对应 LTX 影片'};break;}
     if(!new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])').test(title))continue;
+    const codePattern=new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])','i');
+    const copies=[...page.querySelectorAll('.resource-acts button.copy-btn[title]')]
+      .filter(b=>codePattern.test(b.title)&&/磁力|magnet/i.test(b.innerText));
+    if(copies.length){
+      result={copy:true,count:copies.length};
+      break;
+    }
     const rows=links(page);
     if(rows.length){
       const match=new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])','i');
@@ -90,6 +97,7 @@ const field=document.querySelector('.video-meta-panel .first-block .value');
 if(!field)return;
 const btn=document.createElement('button');
 btn.type='button';btn.textContent='发送到 NAS';btn.className='button is-small is-primary';
+btn.title='Shift + 点击：检查两站和 NAS，不下载';
 field.after(btn);
 btn.onclick=async event=>{
   if(!event.isTrusted||btn.disabled)return;
@@ -99,6 +107,37 @@ btn.onclick=async event=>{
     const code=field.innerText.trim().toUpperCase();
     if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(code))throw Error('无法识别番号');
     const hit=await lookup(code);
+    if(event.shiftKey){
+      const tasks=await api('/tasks',{});
+      if(!Array.isArray(tasks))throw Error('NAS 返回格式错误');
+      alert(code+' · NAS 在线 · JavDB '+links(document.querySelector('.magnet-links')||document).length+
+        ' 条 · '+(hit.copy?'LTX 复制按钮 '+hit.count+' 个':hit.rows?'LTX 直链 '+hit.rows.length+' 条':hit.error)+' · 未提交');
+      return;
+    }
+    if(hit.copy){
+      if(confirm(code+' 有 LTX 磁力，但站点仅提供复制按钮。确定：打开详情，复制后返回此页粘贴；取消：转到 JavDB 手选。')){
+        await new Promise(resolve=>{
+          let left=false;
+          const changed=()=>{
+            if(document.hidden)left=true;
+            else if(left)finish();
+          };
+          const timer=setTimeout(finish,90000);
+          function finish(){clearTimeout(timer);document.removeEventListener('visibilitychange',changed);resolve()}
+          document.addEventListener('visibilitychange',changed);
+          GM_openInTab('https://ltxlib.dpdns.org/movie/'+code,{active:true,insert:true});
+        });
+        const magnet=prompt('粘贴刚才复制的 '+code+' LTX 磁力。取消不提交。')?.trim();
+        if(!magnet)return;
+        if(!/^magnet:\?/i.test(magnet)||!/[?&]xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(&|$)/i.test(magnet))
+          throw Error('不是有效的 BTIH 磁力，未提交');
+        const dn=new URL(magnet).searchParams.get('dn');
+        if(dn&&!new RegExp('(^|[^A-Z0-9])'+code+'(?![A-Z0-9])','i').test(dn))
+          throw Error('磁力名称与番号不匹配，未提交');
+        if(!dn&&!confirm('链接缺少文件名，无法核对番号。确认是 '+code+' 的 LTX 版？'))return;
+        hit.rows=[{magnet,label:code}];
+      }else hit.error='已选择 JavDB';
+    }
     const src=hit.rows?'LTX':'JavDB', rows=hit.rows||links(document.querySelector('.magnet-links')||document);
     if(!rows.length)throw Error((hit.error||'')+'；本页无可选磁力');
     let item=rows[0];
