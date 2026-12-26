@@ -69,6 +69,7 @@ with TemporaryDirectory() as d:
         TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
     api,base=serve(API)
     b=api.app=Bridge()
+    b.next_probe=time.time()+3600
     def post(route,**p):
         r=requests.post(base+'/'+route,json=p,headers={'Authorization':'Bearer '+env['TOKEN']},timeout=5)
         assert r.ok,r.text
@@ -150,5 +151,37 @@ with TemporaryDirectory() as d:
     assert (b.lib/'TEST-605'/'TEST-605.mkv').read_bytes()==movie.read_bytes()
     assert not list(b.lib.glob('.bridge-new-*'))
     print('PASS watch stability, recursive scan, source preserved, LTX, partial/symlink/disc exclusion, dedup, no qB')
+    # Public first; a missing session must not consume a download slot.
+    env.pop('JAVDB_COOKIE',None)
+    env['REMOVE_QB_AFTER_IMPORT']='no'
+    env['PANEL_KEY']='local-panel-test'
+    env['QB_LOCAL']='no'
+    h='e'*40
+    post('add',code='TEST-602',src='JavDB',magnet='magnet:?xt=urn:btih:'+h)
+    b.cycle()
+    (b.ssd/h).mkdir()
+    (b.ssd/h/'movie.mp4').write_bytes(b'v'*4096)
+    def unavailable(cmd,**kw):
+        assert 'JAVDB_COOKIE' not in kw['env']
+        return subprocess.CompletedProcess(cmd,1,stderr=b'HTTP 401')
+    with patch.object(subprocess,'run',unavailable):b.cycle()
+    assert post('tasks')[0]['phase']=='deferred'
+    assert b.db.execute('select due from deferred').fetchone()[0]>time.time()
+    with patch.object(subprocess,'run',side_effect=AssertionError('early retry')):b.cycle()
+    env.update(BIND='127.0.0.1',PORT='8765')
+    metrics=panel.update(api,dict(revision=b.revision,changes={'JAVDB_COOKIE':'example=fake'}),env,Stop)
+    assert metrics['scrape']['waiting']==1 and 'example=fake' not in str(metrics)
+    calls=[]
+    def auth(cmd,**kw):
+        calls.append('JAVDB_COOKIE' in kw['env'])
+        return offline(cmd,**kw) if calls[-1] else unavailable(cmd,**kw)
+    b.next_probe=time.time()+3600
+    with patch.object(subprocess,'run',auth):b.cycle()
+    assert calls==[False,True] and post('tasks')[0]['phase']=='done',post('tasks')[0]
+    with patch.object(subprocess,'run',side_effect=AssertionError('cache miss')):
+        assert (b.scrape(dict(h='f'*40,code='TEST-602',src='JavDB'))/'movie.nfo').exists()
+    assert b.cache_hits==1
+    assert not b.db.execute('SELECT * FROM deferred').fetchall()
+    print('PASS public first, wait, backoff, cookie update, resume, no secret echo, cache hit')
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

@@ -27,7 +27,7 @@ def call(path='read',expected=200,key='panel-pass-123',**params):
 with tempfile.TemporaryDirectory() as tmp:
     client=requests.Session()
     client.trust_env=False
-    env=dict(os.environ,EMBY='http://127.0.0.1:8096/emby',EMBY_KEY='SECRET-EMBY',
+    env=dict(os.environ,JAVDB_COOKIE='',EMBY='http://127.0.0.1:8096/emby',EMBY_KEY='SECRET-EMBY',
              TOKEN='a'*64,PANEL_KEY='panel-pass-123',QB='http://127.0.0.1:8085',QB_LOCAL='yes',
              ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',QB_SSD='/downloads',
              BIND='127.0.0.1',PORT=str(free()))

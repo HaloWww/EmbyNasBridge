@@ -13,6 +13,8 @@ HOME = Path(__file__).resolve().parent
 env = os.environ
 gate = Lock()
 class Stop(Exception): pass
+class Deferred(Stop): pass
+ART=('movie.nfo','thumb.jpg','poster.jpg','fanart.jpg')
 
 def code_of(s):
     if not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9]{2,18}(?:-[A-Z0-9]{1,12}){1,3}',s):
@@ -57,6 +59,13 @@ class Bridge:
         self.db=sqlite3.connect(self.state/'tasks.db',check_same_thread=False,isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
+        self.last_check=0
+        self.session_state='尚未检测'
+        self.cache_hits=0
+        self.last_scrape='尚未刮削'
+        self.next_probe=0
+        self.next_prune=0
         self.catalog_lock=Lock()
         self.db.execute('CREATE INDEX IF NOT EXISTS tasks_code ON tasks(code)')
         self.db.execute('CREATE TABLE IF NOT EXISTS imports(h TEXT PRIMARY KEY,path TEXT,identity TEXT)')
@@ -231,22 +240,87 @@ class Bridge:
             raise Stop('下载文件大小或映射错误')
         return path
 
+    def probe(self):
+        self.last_check=int(time.time())
+        self.next_probe=self.last_check+int(env.get('PROBE_HOURS','6'))*3600
+        if not env.get('JAVDB_COOKIE'):
+            self.session_state='未设置，使用公开页面'
+            return
+        try:
+            with requests.Session() as session:
+                session.trust_env=False
+                res=session.get('https://javdb.com/',headers={'Cookie':env['JAVDB_COOKIE']},
+                                timeout=(4,8),allow_redirects=False)
+            if res.status_code!=200:
+                self.session_state=f'站点返回 HTTP {res.status_code}，登录状态未知'
+            elif re.search(r'href="(?:https://javdb.com)?/(?:logout|sign_out|users/sign_out)(?:[?"]|$)',res.text):
+                self.session_state='已登录'
+            elif 'href="/login"' in res.text:
+                self.session_state='页面提示登录，请检查 Cookie'
+            else:self.session_state='未识别登录状态'
+        except Exception:self.session_state='无法检测，稍后重试'
+
+    def prune_cache(self):
+        self.next_prune=time.time()+3600
+        root=self.state/'metadata'
+        if not root.is_dir() or root.is_symlink():return
+        days=int(env.get('CACHE_DAYS','30'))
+        entries=sorted((d for d in root.iterdir() if d.is_dir() and not d.is_symlink() and
+                       re.fullmatch('[0-9a-f]{64}',d.name)),key=lambda x:x.stat().st_mtime,reverse=True)
+        for i,d in enumerate(entries):
+            if not days or i>=256 or d.stat().st_mtime<time.time()-days*86400:
+                shutil.rmtree(d,ignore_errors=True)
+
     def scrape(self,t):
         d=self.state/t['h']
         d.mkdir(exist_ok=True)
-        if not (d/'ready').exists():
-            cfg=d/'empty.toml'
-            cfg.write_text('')
-            proc=subprocess.run([sys.executable,str(HOME/'scrape_cli.py'),t['code'],'--config',str(cfg),
-                '--flat','--overwrite','-o',str(d)],cwd=d,timeout=300,
-                env={k:env[k] for k in ('PATH','JAVDB_COOKIE','LANG','VIRTUAL_ENV') if k in env} |
-                dict(TMPDIR=str(self.tmp),HOME=str(d),BRIDGE_BADGE=t['src'],
-                     PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH','')),
-                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            if proc.returncode: raise Stop('刮削失败，请检查 Cookie、访问及封面')
-            if ElementTree.parse(d/'movie.nfo').findtext('id','').upper()!=t['code']:
-                raise Stop('元数据番号不符')
-            (d/'ready').touch()
+        code=code_of(t['code'])
+        root=self.state/'metadata'
+        cache=root/hashlib.sha256((code+':'+t['src']).encode()).hexdigest()
+        days=int(env.get('CACHE_DAYS','30'))
+        def valid(path):
+            try:
+                return (not path.is_symlink() and all((path/n).is_file() and (path/n).stat().st_size for n in ART)
+                        and ElementTree.parse(path/'movie.nfo').findtext('id','').upper()==code)
+            except (OSError,ElementTree.ParseError):return False
+        if (d/'ready').exists() and valid(d):return d
+        if days and valid(cache) and cache.stat().st_mtime>=time.time()-days*86400:
+            self.cache_hits+=1
+            self.last_scrape=code+' · 复用缓存'
+            return cache
+        cfg=d/'empty.toml'
+        cfg.write_text('')
+        child={k:env[k] for k in ('PATH','LANG','VIRTUAL_ENV') if k in env}
+        child.update(TMPDIR=str(self.tmp),HOME=str(d),BRIDGE_BADGE=t['src'],
+                     PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
+        for private in (False,True):
+            if private:
+                if not env.get('JAVDB_COOKIE'):raise Deferred('需要登录或页面不可用')
+                child['JAVDB_COOKIE']=env['JAVDB_COOKIE']
+            try:
+                proc=subprocess.run([sys.executable,str(HOME/'scrape_cli.py'),code,'--config',str(cfg),
+                    '--flat','--overwrite','--timeout','15','--retries','0','-o',str(d)],cwd=d,
+                    timeout=70,env=child,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            except subprocess.TimeoutExpired:raise Deferred('刮削超时')
+            if not proc.returncode:break
+            reason=(proc.stderr or b'').decode('utf8','replace')
+            if 'HTTP 429' in reason:raise Deferred('站点限流')
+            if any(x in reason for x in ('HTTP 50','timed out','ConnectionError','Failed to establish','NameResolutionError')):
+                raise Deferred('网络或站点暂时不可用')
+            if '番号不匹配' in reason:raise Stop('元数据番号不符')
+            if private:raise Deferred('登录或页面访问失败，请检查刮削设置')
+        if not valid(d):raise Stop('刮削结果不完整或番号不符')
+        (d/'ready').touch()
+        self.last_scrape=code+(' · 登录后成功' if private else ' · 公开页面成功')
+        if days:
+            try:
+                root.mkdir(exist_ok=True,mode=0o700)
+                cache.mkdir(exist_ok=True)
+                if not cache.is_symlink():
+                    for name in ART:shutil.copyfile(d/name,cache/name)
+                    os.utime(cache,None)
+            except OSError:
+                if cache.is_dir() and not cache.is_symlink():shutil.rmtree(cache,ignore_errors=True)
         return d
 
     def publish(self,t,video,meta):
@@ -399,13 +473,25 @@ class Bridge:
         self.watch_info=time.strftime('%H:%M:%S')+f' · 新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
 
     def cycle(self):
+        if time.time()>=self.next_probe:self.probe()
+        if time.time()>=self.next_prune:
+            try:self.prune_cache()
+            except OSError:pass
+        retry_used=False
         if env.get('WATCH_DIR') and time.monotonic()>=self.next_scan:
             self.next_scan=time.monotonic()+int(env.get('WATCH_INTERVAL','60'))
             try:self.scan()
             except Exception as exc:self.watch_info=str(exc) if isinstance(exc,Stop) else '扫描失败：'+type(exc).__name__
         local_busy=False
         active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error=''").fetchone()[0]
-        for t in self.db.execute("SELECT * FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') AND error='' ORDER BY mode='inbox',rowid").fetchall():
+        tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
+            WHERE tasks.phase NOT IN ('done','cancelled','skipped') AND tasks.error=''
+            AND (phase!='deferred' OR coalesce(due,0)<=?)
+            ORDER BY phase='deferred',mode='inbox',tasks.rowid''',(int(time.time()),)).fetchall()
+        for t in tasks:
+            if t['phase']=='deferred':
+                if retry_used:continue
+                retry_used=True
             if t['mode']=='inbox':
                 if local_busy:continue
                 local_busy=True
@@ -415,6 +501,14 @@ class Bridge:
             try:
                 phase=self.step(t)
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
+                if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
+            except Deferred as e:
+                prior=self.db.execute('SELECT attempt FROM deferred WHERE h=?',(t['h'],)).fetchone()
+                attempt=1+(prior[0] if prior else 0)
+                due=int(time.time())+min(21600,300*2**min(7,attempt-1))
+                self.db.execute('INSERT OR REPLACE INTO deferred VALUES(?,?,?,?)',(t['h'],attempt,due,str(e)))
+                self.db.execute("UPDATE tasks SET phase='deferred' WHERE h=?",(t['h'],))
+                self.last_scrape=t['code']+' · '+str(e)
             except Exception as e:
                 self.login_at=0
                 reason=str(e) if isinstance(e,Stop) else type(e).__name__
@@ -463,9 +557,11 @@ class API(BaseHTTPRequestHandler):
             elif self.path=='/add': result=app.enqueue(p)
             elif self.path=='/tasks': result=[dict(x) for x in app.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path in ('/cancel','/settings/cancel'):
-                result={'cancelled':app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND error!='' AND phase IN ('queued','waiting','local')",(p['h'],)).rowcount}
+                if app.apply_lock.locked():raise Stop('任务正在处理，请稍后取消')
+                result={'cancelled':app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND ((error!='' AND phase IN ('queued','waiting','local')) OR phase='deferred')",(p['h'],)).rowcount}
             elif self.path in ('/retry','/settings/retry'):
-                result={'retried':app.db.execute("UPDATE tasks SET error='' WHERE h=? AND error!='' AND phase!='cancelled'",(p['h'],)).rowcount}
+                app.db.execute("UPDATE deferred SET due=0 WHERE h=?",(p['h'],))
+                result={'retried':app.db.execute("UPDATE tasks SET error='' WHERE h=? AND (error!='' OR phase='deferred') AND phase!='cancelled'",(p['h'],)).rowcount}
             else: return self.send_error(404)
             if self.path.endswith('/retry'):app.wake.set()
             status=200

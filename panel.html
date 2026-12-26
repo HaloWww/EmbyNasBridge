@@ -25,7 +25,7 @@ const groups=[
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录，保留原文件，不覆盖旧片。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
-['刮削','默认使用公开页面。密钥留空保持不变。',{JAVDB_COOKIE:'JavDB Cookie'}],
+['刮削','NAS 独立运行，先查公开页面。需要登录时使用已保存的 Cookie，更新后自动重试积压任务。',{JAVDB_COOKIE:'JavDB Cookie',PROBE_HOURS:'登录检查间隔（小时）',CACHE_DAYS:'元数据缓存（天）'}],
 ['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
 const tips={
  WATCH_DIR:'在 NAS 上建一个单独的文件夹，填它的完整路径。不要和下载目录、媒体库重叠。放入已下完的影片即可，不需要经过 qB。',
@@ -50,6 +50,8 @@ const tips={
  SSD_RESERVE_GIB:'SSD 剩余空间低于这个数就不再启动新下载。只在开始前检查，不会中途停下，也不保证下载后还剩这么多。',
  RESERVE_GIB:'写入新片前，先算写完还能剩多少空间。不够这个数就暂停入库，腾出空间后重试。',
  ALLOW_SHARED_DEVICE:'允许下载缓存和媒体库放在同一分区。使用叠瓦盘建议关闭，让下载和临时写入留在 SSD。',
+ PROBE_HOURS:'每隔多久检查一次登录状态。默认 6 小时，范围 1–168。站点临时不可用不代表登录失效。',
+ CACHE_DAYS:'按番号和版本在 SSD 保存简介和封面，默认 30 天，最多 256 份。填 0 关闭；缓存不会保存视频。',
  JAVDB_COOKIE:'公开页面能正常刮削就不用填。需要登录时再填 JavDB 的登录凭据，不要分享给别人。',
  BIND:'决定从哪个 IP 访问面板和接口。填 NAS 局域网地址可供其他设备访问；127.0.0.1 只能在 NAS 本机访问。',
  PORT:'面板和油猴共用的端口，默认 8765。可填 1024–65535 中未占用的端口，改后记得更新油猴地址。',
@@ -97,16 +99,22 @@ function show(){
  const [name,help,fields]=groups[tab];el('title').textContent=name;el('help').textContent=help;
  el('tabs').replaceChildren();el('grid').replaceChildren();el('log').replaceChildren();
  groups.forEach(([label],i)=>{const b=make('button',label);if(i===tab)b.className='on';b.onclick=()=>{tab=i;show()};el('tabs').append(b)});
+ if(state.scrape&&(name==='刮削'||!tab)){
+  const s=state.scrape;
+  el('log').append(make('p','待刮削重试：'+s.waiting+' 部　·　本次运行复用缓存：'+s.hits+' 次　·　'+s.last));
+  if(tab)el('log').append(make('p','登录检测：'+s.status+'　'+(s.checked?new Date(s.checked*1000).toLocaleString():'')));
+ }
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入'||!tab)el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab){
   if(!state.tasks.length)el('log').append(make('p','暂无任务'));
   for(const t of state.tasks){
    const line=make('div','');
-   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({local:'等待导入',skipped:'Emby 已有，跳过',done:'已完成',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
-   if(t.error&&t.phase!=='cancelled'){
+   line.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({deferred:'等待刮削',local:'等待导入',skipped:'Emby 已有，跳过',done:'已完成',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   if(t.phase==='deferred'&&t.reason)line.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
+   if((t.error||t.phase==='deferred')&&t.phase!=='cancelled'){
     for(const action of ['retry','cancel']){
-     if(action==='cancel'&&!['local','queued','waiting'].includes(t.phase))continue;
+     if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
      const btn=make('button',action==='retry'?'重试':'取消失败任务');
      btn.onclick=async()=>{
       if(!confirm(btn.textContent+' '+t.code+'？不会删除原文件或下载器任务。'))return;

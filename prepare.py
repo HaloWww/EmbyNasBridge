@@ -27,6 +27,14 @@ def badge(image):
 '''
 out = src.replace("def make_artwork(",hook+"def make_artwork(")
 out = out.replace('    if not cookie:\n        parser.error("请设置 JAVDB_COOKIE，或使用 --cookie-file/--cookie")','    # Public pages may be available without a session.')
+# Never attach the JavDB session to third-party artwork servers.
+out=out.replace('self.session.headers["Cookie"] = cookie','self._bridge_cookie = cookie')
+out=out.replace('                response = self.session.get(', """                from urllib.parse import urlsplit
+                request_headers = {}
+                if urlsplit(url).netloc == 'javdb.com' and urlsplit(url).scheme == 'https' and getattr(self,'_bridge_cookie',None):
+                    request_headers['Cookie'] = self._bridge_cookie
+                response = self.session.get(""").replace('url, timeout=self.timeout, allow_redirects=True, stream=stream','url, headers=request_headers, timeout=self.timeout, allow_redirects=True, stream=stream')
+assert 'headers=request_headers' in out and 'self.session.headers["Cookie"]' not in out
 for name,var in [('thumb','image'),('poster','poster')]:
     key = f'{var}.save(folder / "{name}.jpg"'
     assert out.count(key)==1

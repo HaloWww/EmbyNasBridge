@@ -3,10 +3,10 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
 hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
-limits=dict(WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
-defaults=dict(WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
+limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
+defaults=dict(PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE QB_SSD EMBY_LIBRARY".split())
 
 def load(env):
@@ -27,9 +27,11 @@ def view(app,env):
     data=current(env)
     target=Path(data['EMBY_LIBRARY'])
     mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
-    return dict(pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else '',watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
+    metrics=dict(status=app.session_state,checked=app.last_check,hits=app.cache_hits,last=app.last_scrape,
+        waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
+    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else '',watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
-                tasks=[dict(x) for x in app.db.execute('SELECT h,code,mode,src,phase,error FROM tasks ORDER BY rowid DESC LIMIT 20')])
+                tasks=[dict(x) for x in app.db.execute('SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY tasks.rowid DESC LIMIT 20')])
 
 def validate(c,delta,Stop):
     for k,(lo,hi) in limits.items():
@@ -107,6 +109,12 @@ def update(server,p,env,Stop):
         app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
         app.login_at=0
         app.catalog_until=0
+        if 'JAVDB_COOKIE' in delta:
+            app.db.execute('UPDATE deferred SET due=0,attempt=0')
+            app.session_state='即将检测'
+            app.last_check=0
+        if {'JAVDB_COOKIE','PROBE_HOURS'} & delta.keys():app.next_probe=0
+        if 'CACHE_DAYS' in delta:app.next_prune=0
         if {'WATCH_DIR','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
             app.observed={}
             app.next_scan=0
