@@ -9,7 +9,7 @@ def readback(p):
     return f'{p.name} | {p.absolute()} | {len(b)} | {hashlib.sha256(b).hexdigest()} | {first}'
 def log(s):
     with record.open('a',encoding='utf8') as stream:print(s,file=stream)
-record.write_text('Emby NAS Bridge 0.2 | Linux WSL | OpenAI assistant | Python + Node | offline integration\n')
+record.write_text('Emby NAS Bridge 0.3 | Linux WSL | OpenAI assistant | Python + Node | offline integration\n')
 log('PARENT_PATH PARENT_SHA256 NEXT_REVISION CANDIDATE_PATH = <未提供> (new project)')
 log('Verification environment: '+sys.version)
 def run(*cmd):
