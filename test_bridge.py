@@ -16,7 +16,7 @@ class Fake(BaseHTTPRequestHandler):
         p=urlsplit(self.path)
         q=parse_qs(p.query)
         data=self.rfile.read(int(self.headers.get('Content-Length',0)))
-        if p.path=='/Library/VirtualFolders':result=[{'Locations':['/movies']}]
+        if p.path=='/Library/VirtualFolders':result=[{'Locations':getattr(self,'roots',['/movies'])}]
         elif p.path=='/Items':
             assert self.headers['X-Emby-Token']=='fake'
             i=int(q.get('StartIndex',['0'])[0])
@@ -196,5 +196,57 @@ with TemporaryDirectory() as d:
     assert b.cache_hits==1
     assert not b.db.execute('SELECT * FROM deferred').fetchall()
     print('PASS public first, wait, backoff, cookie update, resume, no secret echo, cache hit')
+    prior=Path(d)/'disk1'/'JAV'/'TEST-771 [中文字幕]'
+    prior.mkdir(parents=True)
+    ordinary=prior/'TEST-771 [中文字幕].mp4'
+    ordinary.write_bytes(b'ordinary')
+    Fake.roots=[str(b.lib),str(prior.parent)]
+    Fake.items=[dict(Id='771',Name='TEST-771',Path=str(ordinary),MediaSources=[dict(Path=str(ordinary))])]
+    incoming=folder/'TEST-771-LTX.mkv'
+    incoming.write_bytes(b'ltx')
+    def scan_now():
+        b.scan()
+        b.observed={k:v-20 for k,v in b.observed.items()}
+        b.scan()
+    scan_now()
+    b.cycle()
+    assert post('tasks')[0]['phase']=='skipped' and ordinary.read_bytes()==b'ordinary'
+    assert panel.current(env)['LTX_REPLACE']=='no'
+    panel.update(api,dict(revision=b.revision,changes={'LTX_REPLACE':'yes'}),env,Stop)
+    Fake.items[0]['MediaSources'].append(dict(Path='other'))
+    try:b.ordinary('TEST-771',b.matches('TEST-771'))
+    except Stop:pass
+    else:raise AssertionError('multi version')
+    Fake.items[0]['MediaSources'].pop()
+    incoming.write_bytes(b'ltx-v2')
+    scan_now()
+    with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('qB')):
+        b.cycle()
+    task=post('tasks')[0]
+    assert task['phase']=='done',task
+    assert (prior/'TEST-771-LTX.mkv').read_bytes()==incoming.read_bytes()
+    assert (prior.parent.parent/('.bridge-backup-'+task['h'])/ordinary.name).read_bytes()==b'ordinary'
+    assert not (b.lib/'TEST-771').exists()
+    assert Fake.notifications[-1]['Updates']==[dict(Path=str(prior),UpdateType='Modified')]
+    print('PASS default skip, reject multiple versions, cross-library-root atomic overwrite and original backup')
+    qdir=prior.parent/'TEST-772'
+    qdir.mkdir()
+    qold=qdir/'TEST-772.mp4'
+    qold.write_bytes(b'normal')
+    Fake.items=[dict(Id='772',Name='TEST-772',Path=str(qold),MediaSources=[dict(Path=str(qold))])]
+    def send772():
+        return b.enqueue(dict(code='TEST-772',src='LTX',magnet='magnet:?xt=urn:btih:'+'7'*40))
+    env['LTX_REPLACE']='no'
+    try:send772()
+    except Stop:pass
+    else:raise AssertionError('default skip')
+    assert '7'*40 not in Fake.rows
+    env['LTX_REPLACE']='yes'
+    assert send772()['phase']=='queued'
+    finish('7'*40)
+    assert post('tasks')[0]['phase']=='done',post('tasks')[0]
+    assert (qdir/'TEST-772-LTX.mp4').read_bytes()==b'7'*4096
+    assert not qold.exists()
+    print('PASS qB default skip before submission and LTX overwrite')
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

@@ -24,12 +24,14 @@ const groups=[
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
-['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录，保留原文件，不覆盖旧片。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
+['版本管理','适用于目录导入和发送到 NAS 的 LTX 任务。',{LTX_REPLACE:'Emby 已有普通版时'}],
+['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录，保留导入源文件，旧片按版本设置处理。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
 ['刮削','NAS 独立运行，先查公开页面。需要登录时使用已保存的 Cookie，更新后自动重试积压任务。',{JAVDB_COOKIE:'JavDB Cookie',PROBE_HOURS:'登录检查间隔（小时）',CACHE_DAYS:'元数据缓存（天）'}],
 ['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
 const tips={
  WATCH_DIR:'在 NAS 上建一个单独的文件夹，填它的完整路径。不要和下载目录、媒体库重叠。放入已下完的影片即可，不需要经过 qB。',
  WATCH_INTERVAL:'默认每 60 秒看看有没有新片，范围 10–86400 秒。正在写入其他影片时会等它完成再检查。',
+ LTX_REPLACE:'默认跳过。覆盖时只替换唯一匹配的单片目录，先写完新版再切换，旧目录保留在原库旁的 .bridge-backup-任务号。已有 LTX 不替换。',
  WATCH_STABLE:'默认连续 120 秒大小和修改时间都没变才开始处理，至少检查两次。复制大文件较慢时可调高。',
  EMBY:'填 NAS 能访问的 Emby 服务地址，例如 http://127.0.0.1:8096/emby。换地址时要重新填密钥。',
  EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
@@ -85,7 +87,7 @@ function addHelp(box,input,k,label){
  btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
  line.append(name,btn);box.append(line,tip);
 }
-const flags=['ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','QB_LOCAL'];
+const flags=['LTX_REPLACE','ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','QB_LOCAL'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
@@ -138,7 +140,8 @@ function show(){
  for(const [k,label] of Object.entries(fields)){
   const secret=!(k in state.values),l=make('div',''),x=document.createElement(flags.includes(k)?'select':'input');
   l.className='setting';addHelp(l,x,k,label);
-  if(flags.includes(k))x.add(new Option('关闭','no')),x.add(new Option('开启','yes'));
+  if(k==='LTX_REPLACE')x.add(new Option('跳过','no')),x.add(new Option('覆盖普通版（保留备份）','yes'));
+  else if(flags.includes(k))x.add(new Option('关闭','no')),x.add(new Option('开启','yes'));
   else if(secret){x.type='password';x.autocomplete='new-password';x.placeholder=state.configured.includes(k)?'已设置 · 留空不修改':'未设置'}
   x.value=changes[k]??state.values[k]??'';
   x.oninput=()=>{if(x.value===(state.values[k]??''))delete changes[k];else changes[k]=x.value;msg('待保存：'+Object.keys(changes).length+' 项')};
@@ -152,6 +155,7 @@ el('exit').onclick=()=>location.reload();
 el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
 el('save').onclick=async()=>{
  if(!Object.keys(changes).length)return msg('没有修改');
+ if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？原目录在原盘保留备份，占用额外空间。'))return;
  if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
  if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
  const move=changes.BIND||changes.PORT;

@@ -77,6 +77,7 @@ class Bridge:
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.last_check=0
         self.session_state='尚未检测'
         self.cache_hits=0
@@ -137,7 +138,8 @@ class Bridge:
         dest=self.target(task)
         mark=dest/'.bridge'
         if not mark.is_file() or mark.read_text()!=h:raise Stop('目标文件夹已变更或影片已升级')
-        expected=Path(env['EMBY_LIBRARY'])/dest.name
+        plan=self.replacement(h)
+        expected=Path(plan['alias']) if plan else Path(env['EMBY_LIBRARY'])/dest.name
         result=self.emby('Items',params=dict(SearchTerm=task['code'],Recursive='true',Fields='Path,MediaSources',
                         IncludeItemTypes='Movie,Video',Limit=100)).json()
         for row in result['Items']:
@@ -204,7 +206,47 @@ class Bridge:
                 versions.add('LTX')
         return dict(count=len(hits),versions=sorted(versions),ltx='LTX' in versions)
 
+    def replacement(self,h):
+        return self.db.execute('SELECT * FROM replacements WHERE h=?',(h,)).fetchone()
+
+    def ordinary(self,code,hits):
+        if env.get('LTX_REPLACE')!='yes' or len(hits)!=1 or hits[0]['ltx']:
+            raise Stop('已跳过：策略关闭、已有 LTX 或匹配不唯一')
+        item=str(hits[0]['id'])
+        rows=self.emby('Items',params=dict(Ids=item,StartIndex=0,Limit=2,Fields='Path,MediaSources,Tags')).json()['Items']
+        if len(rows)!=1 or str(rows[0]['Id'])!=item:raise Stop('Emby 条目已变更')
+        row=rows[0]
+        sources=row.get('MediaSources') or []
+        raw=Path(row.get('Path') or '')
+        if len(sources)!=1 or sources[0].get('Path')!=str(raw) or not raw.is_absolute():
+            raise Stop('不覆盖多版本或无法核对路径的影片')
+        if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',str([row.get('Name'),row.get('Tags'),sources[0].get('Name'),str(raw)])):
+            raise Stop('已有 LTX，不覆盖')
+        roots=[]
+        for group in self.emby('Library/VirtualFolders').json():
+            paths=[Path(x).resolve() for x in group.get('Locations') or [] if x]
+            if self.lib in paths:roots.extend(paths)
+        dest=raw.parent.resolve(strict=True)
+        pattern=re.escape(code)+r'(?: *\[[^\[\]]{1,32}\])?'
+        if (dest.parent not in roots or raw.is_symlink() or raw.parent.is_symlink()
+            or not re.fullmatch(pattern,dest.name,re.I) or not re.fullmatch(pattern,raw.stem,re.I)
+            or raw.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
+            or not raw.is_file() or not os.access(dest.parent,7)
+            or (dest!=self.lib/code and (self.lib/code).exists())):
+            raise Stop('普通版不是当前媒体库中可安全替换的独立目录')
+        marker=dest/'.bridge'
+        if marker.exists() and not self.upgradable(dest,code):raise Stop('原目录不是已完成的普通版')
+        entries=[]
+        for x in sorted(dest.iterdir()):
+            if (x.is_symlink() or not x.is_file() or (x.name not in (raw.name,'.bridge') and
+                x.suffix.lower() not in ('.jpg','.jpeg','.png','.webp','.nfo','.srt','.ass','.vtt','.sub','.idx'))):
+                raise Stop('原目录有其他视频或未知内容，不覆盖')
+            entries.append((x.name,self.identity(x)))
+        return str(dest),str(raw.parent),json.dumps([item,self.identity(dest),entries])
+
     def target(self,t):
+        plan=self.replacement(t['h'])
+        if plan:return Path(plan['path'])
         return self.lib/(t['code']+(' - '+t['src']+'-'+t['h'][:10] if t['mode']=='version' else ''))
 
     def enqueue(self,p):
@@ -219,6 +261,7 @@ class Bridge:
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
             if old and old['phase']=='cancelled' and old['code']==c:
                 self.db.execute("DELETE FROM tasks WHERE h=? AND phase='cancelled'",(h,))
+                self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
                 old=None
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
@@ -226,7 +269,10 @@ class Bridge:
             if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','cancelled','skipped')",(c,)).fetchone():
                 raise Stop('同番号任务未结束，请检查任务列表')
             owned=self.lib/c
-            if mode=='new' and (hits or owned.exists() or self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done'",(c,)).fetchone()):
+            if mode in ('new','upgrade') and hits and p['src']=='LTX':
+                self.ordinary(c,hits)
+                mode='new'
+            elif mode=='new' and (hits or owned.exists() or self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done'",(c,)).fetchone()):
                 return dict(conflict=True,hits=hits[:5],upgrade=self.upgradable(owned,c))
             if mode=='upgrade' and not self.upgradable(owned,c): raise Stop('不可替换非托管目录')
             self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,'queued','')",(h,c,p['src'],mode))
@@ -235,7 +281,7 @@ class Bridge:
     def upgradable(self,path,code):
         marker=path/'.bridge'
         if path.is_symlink() or not marker.is_file() or marker.is_symlink(): return False
-        return bool(self.db.execute("SELECT 1 FROM tasks WHERE code=? AND src='JavDB' AND mode='new' AND phase='done' AND h=?",
+        return bool(self.db.execute("SELECT 1 FROM tasks WHERE code=? AND src='JavDB' AND mode IN ('new','inbox') AND phase='done' AND h=?",
                         (code,marker.read_text())).fetchone())
 
     def qb(self,path,data=None,**kwargs):
@@ -369,12 +415,19 @@ class Bridge:
 
     def publish(self,t,video,meta):
         dest=self.target(t)
+        plan=self.replacement(t['h'])
         temp=self.lib/('.bridge-'+('backup-' if t['mode']=='upgrade' else 'new-')+t['h'])
+        if plan:
+            temp=dest.parent.parent/('.bridge-backup-'+t['h'])
+            if env.get('LTX_REPLACE')!='yes':raise Stop('已关闭覆盖，保留原版')
+            if temp.exists() and (temp/'.bridge').exists() and (temp/'.bridge').read_text()!=t['h']:
+                raise Stop('备份目录已存在')
+            if temp.parent.stat().st_dev!=dest.stat().st_dev:raise Stop('旧版备份必须与原片同盘')
         if temp.is_symlink() or dest.is_symlink(): raise Stop('路径不可为符号链接')
-        if t['mode'] in ('new','inbox') and self.matches(t['code']): raise Stop('下载期间已入库，停止写入')
+        if not plan and t['mode'] in ('new','inbox') and self.matches(t['code']): raise Stop('下载期间已入库，停止写入')
         if t['mode']=='upgrade':
             if not self.upgradable(dest,t['code']): raise Stop('原目录已变更')
-        elif dest.exists(): raise Stop('目标已存在')
+        elif not plan and dest.exists(): raise Stop('目标已存在')
         temp.mkdir(exist_ok=True)
         stem=t['code']+('-LTX' if t['src']=='LTX' else '')
         files={stem+video.suffix.lower():video}
@@ -419,9 +472,14 @@ class Bridge:
             mark.flush()
             os.fsync(mark.fileno())
         syncdir(temp)
-        if t['mode']=='upgrade': exchange(temp,dest)
+        if plan:
+            if self.ordinary(t['code'],self.matches(t['code']))!=tuple(plan)[1:]:
+                raise Stop('普通版在写入期间发生变化，未覆盖')
+            exchange(temp,dest)
+            syncdir(temp.parent)
+        elif t['mode']=='upgrade': exchange(temp,dest)
         else: exchange(temp,dest,1)  # RENAME_NOREPLACE
-        syncdir(self.lib)
+        syncdir(dest.parent)
 
     def step(self,t):
         dest=self.target(t)
@@ -436,7 +494,14 @@ class Bridge:
             return 'done'
         if not (mark.is_file() and mark.read_text()==t['h']):
             if t['phase']=='notify': raise Stop('已发布目录丢失')
-            if t['mode']=='inbox' and self.matches(t['code'],True):
+            if t['mode'] in ('inbox','new') and t['src']=='LTX' and t['phase'] in ('local','queued') and not self.replacement(t['h']):
+                hits=self.matches(t['code'])
+                if hits:
+                    if any(x['ltx'] for x in hits) or env.get('LTX_REPLACE')!='yes':return 'skipped'
+                    details=self.ordinary(t['code'],hits)
+                    self.db.execute('INSERT INTO replacements VALUES(?,?,?,?)',(t['h'],*details))
+                    dest=Path(details[0])
+            elif t['mode']=='inbox' and t['src']!='LTX' and self.matches(t['code'],True):
                 return 'skipped'
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
@@ -444,9 +509,10 @@ class Bridge:
             self.catalog_until=0
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
+        plan=self.replacement(t['h'])
         self.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
-            'Path':env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,
-            'UpdateType':'Modified' if t['mode']=='upgrade' else 'Created'}]}),
+            'Path':plan['alias'] if plan else env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,
+            'UpdateType':'Modified' if plan or t['mode']=='upgrade' else 'Created'}]}),
             headers={'Content-Type':'application/json'})
         folder_id=env.get('EMBY_FOLDER_ID','')
         if folder_id:
@@ -512,7 +578,9 @@ class Bridge:
                     continue
                 source='LTX' if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
                 with gate:
-                    if self.db.execute("SELECT 1 FROM tasks WHERE h=? OR (code=? AND phase!='cancelled') LIMIT 1",(h,code)).fetchone() or (self.lib/code).exists():
+                    busy=self.db.execute("SELECT 1 FROM tasks WHERE h=? OR (code=? AND phase NOT IN ('done','skipped','cancelled')) LIMIT 1",(h,code)).fetchone()
+                    prior=self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done' AND (src='LTX' OR ?!='LTX')",(code,source)).fetchone()
+                    if busy or prior or ((self.lib/code).exists() and source!='LTX'):
                         duplicates+=1
                         continue
                     self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
