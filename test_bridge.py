@@ -10,6 +10,7 @@ class Fake(BaseHTTPRequestHandler):
     notifications=[]
     items=[]
     fail=False
+    refresh=[]
     def log_message(self,*a): pass
     def do_GET(self):
         p=urlsplit(self.path)
@@ -30,6 +31,10 @@ class Fake(BaseHTTPRequestHandler):
             result='Ok.'
         elif p.path.endswith('/files'):
             result=[dict(name='movie.mp4',size=4096,progress=1)]
+        elif p.path=='/Items/1234/Refresh':
+            assert q['Recursive']==['false'] and q['ReplaceAllMetadata']==['false']
+            self.refresh.append(True)
+            result=''
         elif p.path.endswith('/Updated'):
             if self.fail:return self.send_error(503)
             self.notifications.append(json.loads(data))
@@ -59,7 +64,7 @@ with TemporaryDirectory() as d:
         path.mkdir()
         env[k]=str(path)
     mock,url=serve(Fake)
-    env.update(EMBY=url,QB=url,EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='fake',
+    env.update(EMBY=url,QB=url,EMBY_FOLDER_ID='1234',EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='fake',
         ALLOW_SHARED_DEVICE='yes',SSD_RESERVE_GIB='0',RESERVE_GIB='0',QB_SSD='/download',EMBY_LIBRARY='/movies',
         TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
     api,base=serve(API)
@@ -108,7 +113,7 @@ with TemporaryDirectory() as d:
     for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
         with Image.open(dest/file) as im:
             assert (im.getpixel((15,15))[0]<150)==(file!='fanart.jpg')
-    assert len(Fake.notifications)==2
+    assert len(Fake.notifications)==len(Fake.refresh)==2
     assert not b.upgradable(dest,c)
     assert infohash('magnet:?xt=urn:btih:'+'A'*32)=='0'*40
     for bad in ['../TEST-101','TEST/101','TEST-1;id']:

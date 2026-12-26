@@ -1,7 +1,7 @@
 """Run from the development checkout with the Linux dependencies on PYTHONPATH."""
 import hashlib, pathlib,sys,subprocess,tempfile,zipfile,os,shlex
 P=pathlib.Path
-files='README.md LICENSE bridge.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service test_bridge.py test_ui.cjs verify.py'.split()
+files='.gitignore README.md LICENSE bridge.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service test_bridge.py test_ui.cjs verify.py'.split()
 record=P('verification.txt')
 def readback(p):
     b=p.read_bytes()
@@ -11,8 +11,7 @@ def log(s):
     with record.open('a',encoding='utf8') as stream:print(s,file=stream)
 record.write_text('Emby NAS Bridge 0.1 | Linux WSL | OpenAI assistant | Python + Node | offline integration\n')
 log('PARENT_PATH PARENT_SHA256 NEXT_REVISION CANDIDATE_PATH = <未提供> (new project)')
-log('Development host: T:\\EmbyNasBridge; command: wsl -- env NODE=node.exe PYTHONPATH=.linuxpk:.upstream python3 verify.py')
-log('Initial tooling: python3 on PowerShell unavailable, used python; bs4 missing, installed isolated deps. WSL venv/pip missing, used Linux wheels. 403 LTX; JavDB CAWD-876 16 links. Syntax error before one inspection; no shell command ran. Unit verify initially failed (not installed); shell temp path expansion failed; verify disposable copy with host interpreter below.')
+log('Verification environment: '+sys.version)
 def run(*cmd):
     r=subprocess.run(cmd,capture_output=True,text=True)
     log(f'$ {shlex.join(cmd)}\nstdout: {r.stdout}\nstderr: {r.stderr}\nexit={r.returncode}')

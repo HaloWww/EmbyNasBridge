@@ -17,7 +17,7 @@ sudo install -m 600 bridge.env.example /etc/nasbridge.env
 openssl rand -hex 32
 sudoedit /etc/nasbridge.env
 ```
-把随机值填入 TOKEN。EMBY_KEY 需可读全库并通知刷新，QB 填 Web UI 根地址，JAVDB_COOKIE 填有效 Cookie（systemd 中含空格用引号）。密钥仅放服务端，油猴只填独立 TOKEN。默认回环监听，推荐通过内网 HTTPS 反代或 SSH 隧道（本地 localhost:8765 转发 NAS 的 127.0.0.1:8765），不要暴露到公网。更换主机请改油猴 @connect 并重新安装。
+把随机值填入 TOKEN。EMBY_KEY 需可读全库并通知刷新，QB 填 Web UI 根地址（仅在回环地址已允许本机访问时可用 QB_LOCAL=yes 省略账号密码），若站点公开访问受限，JAVDB_COOKIE 填有效 Cookie（systemd 中含空格用引号）。密钥仅放服务端，油猴只填独立 TOKEN。默认回环监听，推荐通过内网 HTTPS 反代或 SSH 隧道（本地 localhost:8765 转发 NAS 的 127.0.0.1:8765），不要暴露到公网。更换主机请改油猴 @connect 并重新安装。
 
 ## 路径和磁盘
 - 先挂载、创建配置内五个本机目录，均为绝对路径且相互独立。SSD 和 QB_SSD 指向同一 SSD 下载目录，后者是 qB 容器内路径；LIBRARY 和 EMBY_LIBRARY 同理，后者在 Emby 电影库内。STAGE 必须位于同一 SMR 文件系统、同一可重命名子卷，并在整个 Emby 扫描范围外。仅使用专用空目录。LIBRARY 与 STATE/SSD/SCRATCH 不能同文件系统。示例：
@@ -25,7 +25,7 @@ sudoedit /etc/nasbridge.env
 sudo install -d -o nasbridge -g media -m 2700 /mnt/ssd/bridge-state /mnt/ssd/bridge-scratch
 sudo install -d -o nasbridge -g media -m 2770 /mnt/ssd/bridge-downloads /mnt/smr/movies/bridge /mnt/smr/.bridge-stage
 ```
-- qB 未完成文件、临时目录和分类路径也要设在 SSD，关掉自动迁移，启用 Web UI。服务只发送 BTIH（不透传任意 tracker、网页地址），依赖 DHT 或下载器已有 tracker；私有或纯 v2 种子不适合。支持单一主视频，多分卷停下待确认。SSD_RESERVE_GIB 是启动门槛而非容量配额，另设 qB 空间限制。默认保留做种，需管理 SSD；REMOVE_QB_AFTER_IMPORT=yes 才会在通知成功后对本服务路径和标签匹配的任务调用 qB 删除任务和下载文件，不影响媒体副本。通知成功不等于 Emby 已完成索引。
+- qB 未完成文件、临时目录和分类路径也要设在 SSD，关掉自动迁移，启用 Web UI。服务只发送 BTIH（不透传任意 tracker、网页地址），依赖 DHT 或下载器已有 tracker；私有或纯 v2 种子不适合。支持单一主视频，多分卷停下待确认。SSD_RESERVE_GIB 是启动门槛而非容量配额，另设 qB 空间限制。默认保留做种，需管理 SSD；REMOVE_QB_AFTER_IMPORT=yes 才会在通知成功后对本服务路径和标签匹配的任务调用 qB 删除任务和下载文件，不影响媒体副本。通知成功不等于 Emby 已完成索引。可用 EMBY_FOLDER_ID 指定导入目录在 Emby 中的数字 ID，导入后额外触发一次非递归刷新，不替换已有图片或元数据。首次建目录时请先让 Emby 识别该目录。
 - STATE 放 SSD，存任务队列和临时元数据；SCRATCH 可改为已创建、容量受限的 tmpfs 子目录（如 /dev/shm/bridge，需确保服务启动前存在），仅放刮削临时文件。不把整部视频放内存。服务单实例、默认一次一项下载、单写入线程按 4 MiB 顺序复制并 fsync，最后同卷改名；不保证底层物理落盘顺序。中断的单个文件重拷，已完成文件按长度复用。源目录必须可信且导入时不可修改。不要启动其他写入同盘的任务。
 - 对照实际挂载点修改 nasbridge.service 的 RequiresMountsFor 和账号。按实际路径与组授权，确认后：
 ```sh

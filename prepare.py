@@ -26,6 +26,7 @@ def badge(image):
 
 '''
 out = src.replace("def make_artwork(",hook+"def make_artwork(")
+out = out.replace('    if not cookie:\n        parser.error("请设置 JAVDB_COOKIE，或使用 --cookie-file/--cookie")','    # Public pages may be available without a session.')
 for name,var in [('thumb','image'),('poster','poster')]:
     key = f'{var}.save(folder / "{name}.jpg"'
     assert out.count(key)==1

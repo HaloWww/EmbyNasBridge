@@ -41,3 +41,13 @@
  
  
  def collect_codes(args: argparse.Namespace) -> list[str]:
+@@ -655,8 +672,7 @@
+         cookie = read_cookie(config_cookie, None)
+     else:
+         cookie = read_cookie(None, config_cookie_file)
+-    if not cookie:
+-        parser.error("请设置 JAVDB_COOKIE，或使用 --cookie-file/--cookie")
++    # Public pages may be available without a session.
+ 
+     client = JavDBClient(
+         base_url, cookie, args.timeout, max(0, args.retries), max(0, args.delay)

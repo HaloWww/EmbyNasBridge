@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.1.0
+// @version      0.1.1
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        GM_getValue
@@ -50,7 +50,7 @@ if(location.hostname==='ltxlib.dpdns.org'){
   return;
 }
 GM_registerMenuCommand('设置 NAS 接口',()=>{
-  const url=prompt('服务地址（换域名时同步修改 @connect）',GM_getValue('url','http://localhost:8765'));
+  const url=prompt('服务地址（换域名时同步修改 @connect）',GM_getValue('url','http://192.168.8.10:8765'));
   if(!url||!/^https?:\/\/[\w.-]+(:\d+)?\/?$/.test(url))return;
   const token=prompt('独立服务令牌，不是 Emby 密钥');
   if(token?.length>=32){GM_setValue('url',url.replace(/\/$/,''));GM_setValue('token',token)}

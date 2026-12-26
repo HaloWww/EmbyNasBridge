@@ -65,6 +65,8 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
         self.q=requests.Session()
         self.e=requests.Session()
+        self.e.trust_env=False
+        self.q.trust_env=False
         self.e.headers.update({'X-Emby-Token':env['EMBY_KEY']})
 
     def emby(self,path,**kw):
@@ -123,7 +125,11 @@ class Bridge:
 
     def login(self):
         if getattr(self,'login_at',0)>time.monotonic(): return
-        if self.qb('auth/login',dict(username=env['QB_USER'],password=env['QB_PASSWORD'])).text.strip()!='Ok.':
+        if env.get('QB_LOCAL')=='yes':
+            if urlsplit(env['QB']).hostname not in ('127.0.0.1','::1'):
+                raise Stop('QB_LOCAL requires loopback')
+            if not self.qb('app/version').text.startswith('v'): raise Stop('qB API unavailable')
+        elif self.qb('auth/login',dict(username=env['QB_USER'],password=env['QB_PASSWORD'])).text.strip()!='Ok.':
             raise Stop('qB 登录失败')
         self.login_at=time.monotonic()+120
 
@@ -237,6 +243,12 @@ class Bridge:
             'Path':env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,
             'UpdateType':'Modified' if t['mode']=='upgrade' else 'Created'}]}),
             headers={'Content-Type':'application/json'})
+        folder_id=env.get('EMBY_FOLDER_ID','')
+        if folder_id:
+            if not folder_id.isdecimal(): raise Stop('Invalid Emby folder ID')
+            self.emby('Items/'+folder_id+'/Refresh',data={},params=dict(
+                Recursive='false',MetadataRefreshMode='Default',ImageRefreshMode='Default',
+                ReplaceAllMetadata='false',ReplaceAllImages='false'))
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
         if env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
@@ -294,8 +306,10 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 if __name__=='__main__':
-    if len(env['TOKEN'])<32 or not all(env[k] for k in ('QB','QB_USER','QB_PASSWORD','EMBY','EMBY_KEY','JAVDB_COOKIE','QB_SSD','EMBY_LIBRARY')):
+    if len(env['TOKEN'])<32 or not all(env[k] for k in ('QB','EMBY','EMBY_KEY','QB_SSD','EMBY_LIBRARY')):
         sys.exit('请填写独立密钥和配置')
+    if env.get('QB_LOCAL')!='yes' and not (env.get('QB_USER') and env.get('QB_PASSWORD')):
+        sys.exit('qB credentials missing')
     server=HTTPServer((env.get('BIND','127.0.0.1'),int(env.get('PORT','8765'))),API)
     server.app=Bridge()
     Thread(target=server.app.run,daemon=True).start()
