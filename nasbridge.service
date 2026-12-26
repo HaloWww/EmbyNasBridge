@@ -1,0 +1,23 @@
+[Unit]
+Description=Emby NAS Bridge
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/ssd /mnt/smr
+
+[Service]
+Type=simple
+User=nasbridge
+Group=media
+WorkingDirectory=/opt/nasbridge
+EnvironmentFile=/etc/nasbridge.env
+ExecStart=/opt/nasbridge/.venv/bin/python -B /opt/nasbridge/bridge.py
+Restart=on-failure
+RestartSec=15
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

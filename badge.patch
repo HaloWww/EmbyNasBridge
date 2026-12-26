@@ -1,0 +1,43 @@
+--- a/javdb_emby_scraper.py
++++ b/javdb_emby_scraper.py
+@@ -515,6 +515,23 @@
+     destination.write_text(text + "\n", encoding="utf-8", newline="\n")
+ 
+ 
++
++def badge(image):
++    if os.getenv("BRIDGE_BADGE") != "LTX":
++        return image
++    from PIL import ImageDraw, ImageFont
++    out = image.copy()
++    size = max(10, min(out.width, out.height) // 12)
++    font = ImageFont.load_default(size=size)
++    draw = ImageDraw.Draw(out)
++    pad = size // 3
++    w, h = draw.textbbox((0,0), "LTX", font=font, anchor="lt")[2:]
++    draw.rounded_rectangle((pad,pad,w+3*pad,h+3*pad), radius=pad,
++                           fill="#006957", outline="white")
++    draw.text((2*pad,2*pad),"LTX",font=font,fill="white",anchor="lt")
++    return out
++
++
+ def make_artwork(
+     source: Path, folder: Path, poster_ratio: float = 0.70, jpeg_quality: int = 95
+ ) -> None:
+@@ -528,14 +545,14 @@
+     with Image.open(source) as image:
+         image = ImageOps.exif_transpose(image).convert("RGB")
+         image.save(folder / "fanart.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
+-        image.save(folder / "thumb.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
++        badge(image).save(folder / "thumb.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
+         if image.width / image.height > 1.05:
+             # Supplied example uses the right-hand front cover at ~0.70:1.
+             poster_width = min(image.width, round(image.height * poster_ratio))
+             poster = image.crop((image.width - poster_width, 0, image.width, image.height))
+         else:
+             poster = image.copy()
+-        poster.save(folder / "poster.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
++        badge(poster).save(folder / "poster.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
+ 
+ 
+ def collect_codes(args: argparse.Namespace) -> list[str]:

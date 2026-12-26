@@ -1,0 +1,119 @@
+"""Linux integration test: no NAS, torrents, or real media."""
+from bridge import *
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from PIL import Image
+import scrape_cli as cli
+
+class Fake(BaseHTTPRequestHandler):
+    rows={}
+    notifications=[]
+    items=[]
+    fail=False
+    def log_message(self,*a): pass
+    def do_GET(self):
+        p=urlsplit(self.path)
+        q=parse_qs(p.query)
+        data=self.rfile.read(int(self.headers.get('Content-Length',0)))
+        if p.path=='/Items':
+            assert self.headers['X-Emby-Token']=='fake'
+            i=int(q['StartIndex'][0])
+            result=dict(Items=self.items[i:i+1],TotalRecordCount=len(self.items))
+        elif p.path.endswith('/login'): result='Ok.'
+        elif p.path.endswith('/info'):
+            row=self.rows.get(q['hashes'][0])
+            result=[row] if row else []
+        elif p.path.endswith('/add'):
+            h=re.search(rb'btih:([a-f0-9]{40})',data)[1].decode()
+            assert ('/download/'+h).encode() in data
+            self.rows[h]=dict(hash=h,save_path='/download/'+h,tags='nasbridge',progress=1,state='stalledUP')
+            result='Ok.'
+        elif p.path.endswith('/files'):
+            result=[dict(name='movie.mp4',size=4096,progress=1)]
+        elif p.path.endswith('/Updated'):
+            if self.fail:return self.send_error(503)
+            self.notifications.append(json.loads(data))
+            result=''
+        elif p.path.endswith('/delete'):
+            self.rows.pop(parse_qs(data.decode())['hashes'][0]);result=''
+        else:return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write((result if isinstance(result,str) else json.dumps(result)).encode())
+    do_POST=do_GET
+
+def serve(handler):
+    s=HTTPServer(('127.0.0.1',0),handler)
+    Thread(target=s.serve_forever,daemon=True).start()
+    return s,'http://127.0.0.1:'+str(s.server_port)
+
+def offline(cmd,**kw):
+    with patch.object(sys,'argv',cmd[1:]),patch.dict(env,kw['env']), \
+         patch.object(cli.JavDBClient,'scrape',lambda s,c:cli.Movie(code=c,title='Test')), \
+         patch.object(cli.JavDBClient,'download',lambda s,u,p:Image.new('RGB',(600,400),'white').save(p,'JPEG')):
+        return subprocess.CompletedProcess(cmd,cli.main())
+
+with TemporaryDirectory() as d:
+    for k in ('STATE','SSD','STAGE','LIBRARY','SCRATCH'):
+        path=Path(d)/k
+        path.mkdir()
+        env[k]=str(path)
+    mock,url=serve(Fake)
+    env.update(EMBY=url,QB=url,EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='fake',
+        ALLOW_SHARED_DEVICE='yes',SSD_RESERVE_GIB='0',RESERVE_GIB='0',QB_SSD='/download',EMBY_LIBRARY='/movies',
+        TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
+    api,base=serve(API)
+    b=api.app=Bridge()
+    def post(route,**p):
+        r=requests.post(base+'/'+route,json=p,headers={'Authorization':'Bearer '+env['TOKEN']},timeout=5)
+        assert r.ok,r.text
+        return r.json()
+    assert requests.post(base+'/tasks',json={}).status_code==401
+    c='TEST-101'
+    a,z='a'*40,'b'*40
+    Fake.items=[dict(Id='1',Name='TEST-1010'),dict(Id='2',Name='test_101')]
+    assert [i['id'] for i in b.matches(c)]==['2']
+    Fake.items.pop()
+    def job(h,src='JavDB',mode='new'):
+        return post('add',code=c,src=src,mode=mode,magnet='magnet:?xt=urn:btih:'+h)
+    assert job(a)==job(a) or len(post('tasks'))==1
+    def finish(h):
+        b.cycle()
+        assert h in Fake.rows,post('tasks')
+        folder=b.ssd/h
+        folder.mkdir()
+        (folder/'movie.mp4').write_bytes(h[0].encode()*4096)
+        with patch.object(subprocess,'run',offline):
+            b.cycle()
+    Fake.fail=True
+    finish(a)
+    t=post('tasks')[0]
+    assert t['phase']=='notify' and '503' in t['error'],t
+    dest=b.lib/c
+    video=dest/(c+'.mp4')
+    m=video.stat().st_mtime_ns
+    Fake.fail=False
+    post('retry',h=a)
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done' and video.stat().st_mtime_ns==m
+    assert job(z,'LTX')['upgrade']
+    job(z,'LTX','upgrade')
+    env['REMOVE_QB_AFTER_IMPORT']='yes'
+    finish(z)
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done',post('tasks')
+    assert z not in Fake.rows and a in Fake.rows
+    assert video.read_bytes()==b'b'*4096
+    assert (b.stage/z/video.name).read_bytes()==b'a'*4096
+    for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
+        with Image.open(dest/file) as im:
+            assert (im.getpixel((15,15))[0]<150)==(file!='fanart.jpg')
+    assert len(Fake.notifications)==2
+    assert not b.upgradable(dest,c)
+    assert infohash('magnet:?xt=urn:btih:'+'A'*32)=='0'*40
+    for bad in ['../TEST-101','TEST/101','TEST-1;id']:
+        try:code_of(bad)
+        except Stop:continue
+        raise AssertionError(bad)
+    api.shutdown();mock.shutdown()
+    print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')
