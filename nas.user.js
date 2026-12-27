@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.6
+// @version      0.6.8
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -20,13 +20,31 @@
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function ed2k(raw,match){
   if(typeof raw!=='string'||raw.length>4096)return;
-  const m=raw.trim().match(/^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d{0,15})\|([a-f0-9]{32})\|\/$/i);
-  if(!m)return;
   try{
-    const name=decodeURIComponent(m[1]);
-    if(!match.test(name)||/[\u0000-\u001f"<>|\/\\]/.test(name)||!/\.(mp4|mkv|mov|avi|m4v|wmv|ts|webm)$/i.test(name))return;
+    // A whole encoded URI and an encoded filename are separate layers.
+    let uri=raw.trim();
+    if(/^ed2k(?:%3a%2f%2f|:\/\/)%7cfile%7c/i.test(uri))uri=decodeURIComponent(uri);
+    const m=uri.match(/^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d{0,15})\|([a-f0-9]{32})\|\/$/i);
+    if(!m)return;
+    let name=decodeURIComponent(m[1]);
+    if(/[\u0000-\u001f\u007f"<>|:*/?\\]|%[a-f0-9]{2}/i.test(name)||!match.test(name))return;
+    // Move only a standalone trailing label; never truncate arbitrary suffixes.
+    const video=name.match(/^(.+?)(\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm))([ \u00a0\u3000]+LTX)?$/i);
+    if(!video)return;
+    if(video[3])name=video[1]+(/(?:^|[-_. ])LTX$/i.test(video[1])?'':'-LTX')+video[2];
     return 'ed2k://|file|'+encodeURIComponent(name)+'|'+m[2]+'|'+m[3]+'|/';
   }catch{return}
+}
+function codeMatch(code){
+  return new RegExp('(^|[^A-Z0-9])'+code.replace(/-/g,'[-_ ]?')+'(?![A-Z0-9])','i');
+}
+function namedMagnet(raw,match,label){
+  if(!/^magnet:\?/i.test(raw))return;
+  const params=new URL(raw).searchParams;
+  const ids=params.getAll('xt').filter(v=>/^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i.test(v));
+  const names=params.getAll('dn').filter(Boolean);
+  if(ids.length!==1||!(names.length?names.every(n=>match.test(n)):match.test(label||'')))return;
+  return 'magnet:?xt='+ids[0];
 }
 function links(root) {
   const seen=new Map();
@@ -40,17 +58,11 @@ function links(root) {
 // Only observe the selected button's synchronous output. Never read the OS clipboard.
 function buttonMagnet(button, match){
   let value;
-  const clip=unsafeWindow.navigator.clipboard;
-  if(!clip||typeof clip.writeText!=='function')return;
-  const old=Object.getOwnPropertyDescriptor(clip,'writeText');
-  const write=clip.writeText.bind(clip);
+  let clip,old,patched=false;
   function receive(text){
-    if(typeof text==='string'&&/^ed2k:/i.test(text.trim())){value=ed2k(text,match);return true}
+    if(typeof text==='string'&&/^ed2k(?::|%3a)/i.test(text.trim())){value=ed2k(text,match);return true}
     if(typeof text!=='string'||!/^magnet:\?/i.test(text))return false;
-    const parsed=new URL(text);
-    const hash=parsed.searchParams.getAll('xt').find(v=>/^urn:btih:([a-f0-9]{40}|[a-z2-7]{32})$/i.test(v));
-    const dn=parsed.searchParams.get('dn');
-    if(hash&&(!dn||match.test(dn)))value='magnet:?xt='+hash;
+    value=namedMagnet(text,match,button.title);
     return true;
   }
   const onCopy=e=>{
@@ -58,14 +70,24 @@ function buttonMagnet(button, match){
     if(el?.tagName==='TEXTAREA'&&receive(el.value))e.preventDefault();
   };
   try{
-    Object.defineProperty(clip,'writeText',{configurable:true,value:text=>
-      receive(text)?Promise.resolve():write(text)});
+    try{
+      clip=unsafeWindow.navigator.clipboard;
+      if(typeof clip?.writeText==='function'){
+        old=Object.getOwnPropertyDescriptor(clip,'writeText');
+        const write=clip.writeText.bind(clip);
+        Object.defineProperty(clip,'writeText',{configurable:true,value:text=>
+          receive(text)?Promise.resolve():write(text)});
+        patched=true;
+      }
+    }catch{ /* A missing or read-only Clipboard API must not disable textarea copy. */ }
     document.addEventListener('copy',onCopy,true);
     button.click();
   }finally{
     document.removeEventListener('copy',onCopy,true);
-    if(old)Object.defineProperty(clip,'writeText',old);
-    else delete clip.writeText;
+    if(patched){
+      if(old)Object.defineProperty(clip,'writeText',old);
+      else delete clip.writeText;
+    }
   }
   return value;
 }
@@ -74,7 +96,7 @@ if(location.hostname==='ltxlib.dpdns.org'){
   if(!id) return;
   const key='lookup:'+id, req=GM_getValue(key);
   if(!req||req.expires<Date.now()||location.pathname!='/movie/'+req.code)return;
-  let result={error:'LTX 页面未能确认，请检查登录、访问限制或手动选择'};
+  let result={error:'页面未能确认，请检查登录、访问限制或手动选择'};
   for(let i=0;i<30&&Date.now()<req.expires;i++){
     if(i)await sleep(100);
     if(!GM_getValue(key))return;
@@ -90,15 +112,23 @@ if(location.hostname==='ltxlib.dpdns.org'){
     if(/403 FORBIDDEN|ACCESS DENIED|JUST A MOMENT|访问受限|请先登录|请验证您是真人/i.test(hint)){result={error:'LTX：访问受限'};break;}
     if(/404 NOT FOUND|影片不存在|未找到影片|找不到该影片|没有找到相关影片|暂无资源|未找到相关资源/i.test(hint)){result={missing:true,error:'LTX：没有对应资源'};break;}
 
-    const codePattern=new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])','i');
+    const codePattern=codeMatch(req.code);
     const files=new Map();
-    for(const node of page.querySelectorAll('a[href^="ed2k:" i],[data-ed2k],[data-clipboard-text^="ed2k:" i]')){
+    for(const node of page.querySelectorAll('a[href^="ed2k:" i],a[href^="ed2k%3a" i],[data-ed2k],[data-clipboard-text^="ed2k:" i],[data-clipboard-text^="ed2k%3a" i]')){
       const uri=ed2k(node.dataset.ed2k||node.dataset.clipboardText||node.getAttribute?.('href'),codePattern);
       if(uri)files.set(uri,{uri,label:decodeURIComponent(uri.split('|')[2])});
     }
-    const copies=[...page.querySelectorAll('.resource-acts button.copy-btn,button.copy-btn[title],.resource-acts button')]
-      .filter(b=>/磁力|magnet|ed2k|电驴|電驢/i.test(b.innerText+' '+b.title)&&
-        (codePattern.test(b.title)||(/ed2k|电驴|電驢/i.test(b.innerText+' '+b.title)&&codePattern.test(title))||(!b.title&&codePattern.test(title))));
+    const copies=[...page.querySelectorAll('.resource-acts button.copy-btn,button.copy-btn[title]')]
+      .filter(b=>{
+        const caption=[b.innerText,b.title,b.getAttribute?.('aria-label')].filter(Boolean).join(' ');
+        // Only a dedicated copy control, never a protocol/download or form action.
+        if(b.disabled||b.form||b.closest?.('a[href]')||/下载|下載|迅雷|download|打开|開啟|open\b/i.test(caption))return false;
+        if(!/复制|複製|copy/i.test(caption))return false;
+        const named=codePattern.test(caption);
+        const link=/磁力|magnet|ed2k|电驴|電驢/i.test(caption);
+        return (named&&(link||/\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm)\b/i.test(caption)))||
+          (link&&codePattern.test(title)&&!/[a-z]{2,18}[-_ ]?\d{2,}/i.test(caption));
+      });
     if(!copies.length&&!files.size&&!codePattern.test(title))continue;
     if(copies.length){
       const found=new Map();
@@ -114,8 +144,7 @@ if(location.hostname==='ltxlib.dpdns.org'){
     }
     const rows=links(page);
     if(rows.length){
-      const match=new RegExp('(^|[^A-Z0-9])'+req.code+'(?![A-Z0-9])','i');
-      const exact=rows.filter(x=>match.test(x.label)||match.test(new URL(x.magnet).searchParams.get('dn')||''));
+      const exact=rows.filter(x=>namedMagnet(x.magnet,codePattern,x.label));
       if(exact.length){result={rows:exact};break;}
     }
     if(files.size){result={rows:[...files.values()]};break;}
@@ -147,10 +176,11 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(i&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h});
   }catch(e){alert(e.message)}
 });
-async function lookup(code,force=false){
-  const cache='ltx:066:'+code;
+const cacheKey=code=>'ltxlib:068:'+code;
+async function lookup(code){
+  const cache=cacheKey(code);
   const prev=GM_getValue(cache);
-  if(!force&&prev?.expires>Date.now())return prev.hit;
+  if(prev?.expires>Date.now())return prev.hit;
   const id=crypto.randomUUID(),key='lookup:'+id;
   const expires=Date.now()+3000;
   GM_setValue(key,{code,expires});
@@ -181,33 +211,32 @@ bar.setAttribute('aria-live','polite');
 refresh.type='button';refresh.className='button is-small is-light';
 bar.append(library,ltx,actions,refresh);
 (field.closest?.('.panel-block')||field).after(bar);
-let busy=false,observer,watch;
+let busy=false,observer;
 const buttons=new Set();
+const matchesCode=codeMatch(code);
 async function send(event,button,src,item){
-  if(!event.isTrusted||busy||field.innerText.trim().toUpperCase()!==code)return;
+  if(!event.isTrusted||busy||!button.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+  if(src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))return;
 
   busy=true;
   const old=button.textContent;
   button.disabled=true;button.textContent='发送中…';
   try{
-    if(src==='LTX'&&!item){
-      const hit=await lookup(code);
-      if(!hit.rows?.length){
-        ltx.textContent=hit.error||'LTX：没有可用链接';
-        manual();return;
-      }
+    if(src==='LTX'){
+      // The only LTX candidates are those returned by the matching LTXLib lookup.
+      const hit=item;
       const index=hit.rows.length===1?0:Number(prompt('选择资源序号\n'+hit.rows.map((x,i)=>(i+1)+' '+x.label).join('\n')))-1;
       item=hit.rows[index];
       if(!item)return;
     }
     if(item?.uri){
-      const uri=ed2k(item.uri,new RegExp('(^|[^A-Z0-9])'+code+'(?![A-Z0-9])','i'));
+      const uri=ed2k(item.uri,matchesCode);
       if(!uri)throw Error('ED2K 文件名与番号不匹配');
       const a=make('a','用本机迅雷下载（ED2K）');
       a.className=button.className;a.href=uri;a.title=item.label;
       actions.append(a);buttons.add(a);
       button.remove();buttons.delete(button);
-      ltx.textContent='LTX：ED2K · 本机迅雷';
+      ltx.textContent='LTXLib：ED2K · 本机迅雷';
       a.click();return;
     }
     if(field.innerText.trim().toUpperCase()!==code)return;
@@ -236,17 +265,20 @@ function action(src,item,label){
   buttons.add(b);
   return b;
 }
+const added=new Map();
 function manual(){
   observer?.disconnect();
-  const added=new WeakMap();
   function sync(){
+    for(const [row,{btn,magnet}] of added){
+      if(row.isConnected===false||row.href!==magnet||!btn.isConnected){
+        btn.remove();buttons.delete(btn);added.delete(row);
+      }
+    }
     for(const a of document.querySelectorAll('.magnet-links a[href^="magnet:"]')){
       const magnet=a.href;
       if(!/[?&]xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:&|$)/i.test(magnet))continue;
-      const prev=added.get(a);
-      if(prev?.magnet===magnet&&prev.btn.isConnected)continue;
-      if(prev){prev.btn.remove();buttons.delete(prev.btn)}
-      const btn=action('JavDB',{magnet},'发送到 NAS');
+      if(added.has(a))continue;
+      const btn=action('JavDB',{magnet,row:a},'发送到 NAS');
       btn.title='仅发送本行磁力';
       const host=a.closest('.magnet-name')||a;
       host.after(btn);
@@ -259,34 +291,32 @@ function manual(){
 }
 async function inspect(force=false){
   refresh.disabled=true;
-  observer?.disconnect();watch?.disconnect();
+  if(force)GM_deleteValue(cacheKey(code));
+  observer?.disconnect();
   for(const b of buttons)b.remove();
-  buttons.clear();
-  library.textContent='Emby：查询中…';ltx.textContent='LTX：查询中…';
+  buttons.clear();added.clear();
+  library.textContent='Emby：查询中…';ltx.textContent='LTXLib：查询中…';
   const emby=(GM_getValue('token')?api('/status',{code,refresh:force}):Promise.reject(Error('未配对')))
     .then(r=>{
       library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
       return r;
     }).catch(e=>{library.textContent='Emby：'+e.message;return null});
-  let info,prior=null;
-  function render(){
-    const has=[...document.querySelectorAll('a,button,[role="button"],input[type="button"]')].some(x=>
-      !bar.contains(x)&&!x.hidden&&/想看破解版/.test((x.innerText||x.value||x.textContent||'').replace(/\s/g,'')));
-    if(has===prior)return;
-    prior=has;
-    observer?.disconnect();
-    for(const b of buttons)b.remove();
-    buttons.clear();
-    ltx.textContent=has?'LTX：有资源':'LTX：未检测到版本';
-    if(has){
-      if(info!==undefined&&!info?.ltx)actions.append(action('LTX',null,'发送 LTX 版本到 NAS'));
+  // Never infer availability from JavDB categories, wish buttons or download rows.
+  const hit=await lookup(code).catch(()=>({error:'无法打开 LTXLib，未确认是否有版本'}));
+  if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+  const rows=hit.rows||[];
+  const local=!!rows[0]?.uri;
+  ltx.textContent='LTXLib：'+(rows.length?(local?'ED2K':'磁力')+'（'+rows.length+'）':
+    (hit.error||'未能确认').replace(/^LTX[:： ]*/,''));
+  const info=await emby;
+  if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+  if(!info?.ltx){
+    if(rows.length){
+      const btn=action('LTX',hit,local?'用本机迅雷下载（ED2K）':'发送 LTX 版本到 NAS');
+      btn.title=rows.map(row=>row.label).join('\n');
+      actions.append(btn);
     }else manual();
   }
-  render();
-  watch=new MutationObserver(render);
-  watch.observe(document.body,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['hidden','value']});
-  info=await emby;
-  if(prior&&!info?.ltx)actions.append(action('LTX',null,'发送 LTX 版本到 NAS'));
   refresh.disabled=false;
 }
 refresh.onclick=e=>{if(e.isTrusted&&!busy&&!refresh.disabled)return inspect(true)};
