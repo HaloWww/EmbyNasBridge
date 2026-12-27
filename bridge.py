@@ -156,10 +156,12 @@ class Bridge:
                for x in (obj.state,obj.ssd,obj.tmp)):
             raise Stop('媒体库需独立目录')
         roots=(obj.state,obj.ssd,obj.tmp)
-        if cfg.get('WATCH_DIR'):
-            watch=Path(cfg['WATCH_DIR']).resolve(strict=True)
+        roots+=obj.lib,
+        for key in ('WATCH_DIR','WATCH_NORMAL_DIR'):
+            if not cfg.get(key):continue
+            watch=Path(cfg[key]).resolve(strict=True)
             if not watch.is_dir() or not os.access(watch,os.R_OK|os.X_OK):raise Stop('导入目录不可读')
-            roots+=watch,obj.lib
+            roots+=watch,
         if any(a==b or a in b.parents or b in a.parents for i,a in enumerate(roots) for b in roots[i+1:]):
             raise Stop('导入、媒体库、缓存和下载目录不能相同或互相包含')
         if cfg.get('ALLOW_SHARED_DEVICE')!='yes' and any(x.stat().st_dev==obj.lib.stat().st_dev
@@ -632,6 +634,7 @@ class Bridge:
             query="SELECT * FROM tasks WHERE phase='skipped' AND "+("(src='LTX' OR mode='inbox')" if h is None and as_ltx else "src='LTX'" if h is None else "h=?")
             for row in self.db.execute(query,() if h is None else (h,)).fetchall():
                 if row['mode']=='inbox':
+                    if as_ltx and self.normal_inbox(row['h']):continue
                     try:self.local_file(row)
                     except (Stop,OSError):
                         if h is not None:raise Stop('源文件已变化，请重新扫描')
@@ -686,7 +689,7 @@ class Bridge:
         if not os.path.lexists(stage):return
         if (stage.is_symlink() or stage.parent.is_symlink() or not stage.is_file()
             or stage.parent.name not in ('.bridge-backup-'+t['h'],'.bridge-new-'+t['h'])
-            or not source.is_relative_to(Path(env['WATCH_DIR']).resolve()) or source.parent.resolve()!=source.parent
+            or self.inbox_root(source) is None or source.parent.resolve()!=source.parent
             or self.identity(stage).rsplit(':',1)[0]!=row['identity'].rsplit(':',1)[0]):
             raise Stop('同盘移动中断，暂存文件异常，需人工核对')
         if os.path.lexists(source):raise Stop('源路径已被占用，保留移动暂存文件，请核对')
@@ -960,14 +963,14 @@ class Bridge:
             self.note(t,'Emby 已确认同盘移动，不再操作原路径')
             return
         record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(h,)).fetchone()
-        if not record or not env.get('WATCH_DIR') or not re.fullmatch('[0-9a-f]{64}',h):
+        if not record or not re.fullmatch('[0-9a-f]{64}',h):
             raise Stop('导入记录缺失，未删除源文件')
         path=Path(record['path'])
         expected=record['identity']
         if hashlib.sha256(('watch:'+str(path)+':'+expected).encode('utf8','surrogateescape')).hexdigest()!=h:
             raise Stop('导入记录不匹配，未删除源文件')
-        root=Path(env['WATCH_DIR']).resolve(strict=True)
-        if (not path.is_absolute() or not path.parent.is_relative_to(root) or path.parent.resolve()!=path.parent
+        root=self.inbox_root(path)
+        if (root is None or not path.is_absolute() or not path.parent.is_relative_to(root) or path.parent.resolve()!=path.parent
                 or dest.is_relative_to(root) or root.is_relative_to(dest)):
             self.note(t,'导入路径已变化，未删除源文件',level='warn')
             return
@@ -1017,21 +1020,46 @@ class Bridge:
             raise Stop('已入库，清理导入源文件失败，请检查目录权限后重试：'+type(exc).__name__) from exc
         self.note(t,'已删除导入源视频')
 
+    @staticmethod
+    def inbox_root(path):
+        for key in ('WATCH_DIR','WATCH_NORMAL_DIR'):
+            if env.get(key):
+                root=Path(env[key]).resolve()
+                if path.parent.is_relative_to(root):return root
+        return None
+
+    def normal_inbox(self,h):
+        if not env.get('WATCH_NORMAL_DIR'):return False
+        row=self.db.execute('SELECT path FROM imports WHERE h=?',(h,)).fetchone()
+        return bool(row and Path(row[0]).is_relative_to(Path(env['WATCH_NORMAL_DIR']).resolve()))
+
     def local_file(self,t):
         record=self.db.execute('SELECT path,coalesce(restored,identity) AS identity FROM imports LEFT JOIN moves USING(h) WHERE h=?',(t['h'],)).fetchone()
-        if not record or not env.get('WATCH_DIR'):raise Stop('未启用导入目录')
+        if not record:raise Stop('未启用导入目录')
         path=Path(record['path'])
         if (not path.is_file() or path.resolve()!=path or
-            not path.is_relative_to(Path(env['WATCH_DIR']).resolve()) or
+            self.inbox_root(path) is None or
             self.identity(path)!=record['identity']):raise Stop('源文件已移动或变化，请取消旧任务后重新扫描')
         return path
 
     def scan(self):
-        root=Path(env['WATCH_DIR']).resolve(strict=True)
+        seen={}
+        reports=[]
+        for key,label in [('WATCH_DIR','原目录'),('WATCH_NORMAL_DIR','普通版')]:
+            if not env.get(key):continue
+            try:
+                report=self.scan_one(Path(env[key]).resolve(strict=True),key=='WATCH_NORMAL_DIR',seen)
+            except (OSError,Stop) as exc:
+                report=str(exc) if isinstance(exc,Stop) else '无法读取目录'
+                self.note(dict(h='',code='目录扫描'),label+'：'+report,level='error')
+            reports.append(label+'：'+report)
+        self.observed=seen
+        self.watch_info=time.strftime('%H:%M:%S')+' · '+' ｜ '.join(reports)
+
+    def scan_one(self,root,normal,seen):
         if not root.is_dir() or not os.access(root,os.R_OK|os.X_OK):raise Stop('导入目录不可读')
         if any(root==x or root in x.parents or x in root.parents for x in (self.lib,self.state,self.ssd,self.tmp)):
             raise Stop('导入目录与工作目录重叠')
-        seen={}
         pending=ignored=added=duplicates=errors=0
         now=time.monotonic()
         delay=int(env.get('WATCH_STABLE','120'))
@@ -1061,19 +1089,22 @@ class Bridge:
                 if first==now or now-first<delay:
                     pending+=1
                     continue
-                source='LTX' if env.get('WATCH_LTX')=='yes' or re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
+                source='JavDB' if normal else 'LTX' if env.get('WATCH_LTX')=='yes' or re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
                 with gate:
                     busy=self.db.execute("SELECT 1 FROM tasks WHERE h=? OR (code=? AND phase NOT IN ('done','skipped','cancelled')) LIMIT 1",(h,code)).fetchone()
                     prior=self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done' AND (src='LTX' OR ?!='LTX')",(code,source)).fetchone()
-                    if busy or prior or ((self.lib/code).exists() and source!='LTX'):
+                    # Restoring a staged move changes ctime but does not create a new input.
+                    restored=self.db.execute(
+                        "SELECT 1 FROM moves JOIN imports USING(h) WHERE path=? AND restored=? LIMIT 1",
+                        (str(path),signature)).fetchone()
+                    if busy or restored or prior or ((self.lib/code).exists() and source!='LTX'):
                         duplicates+=1
                         continue
                     self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
                     self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox','local','')",(h,code,source))
                     self.note(dict(h=h,code=code),'文件已稳定，按 '+source+' 排队')
                     added+=1
-        self.observed=seen
-        self.watch_info=time.strftime('%H:%M:%S')+f' · 新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
+        return f'新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
 
     def cycle(self):
         if time.monotonic()>=getattr(self,'check_after',0):self.check_library()
@@ -1082,7 +1113,7 @@ class Bridge:
             try:self.prune_cache()
             except OSError:pass
         retry_used=False
-        if env.get('WATCH_DIR') and time.monotonic()>=self.next_scan:
+        if (env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR')) and time.monotonic()>=self.next_scan:
             self.next_scan=time.monotonic()+int(env.get('WATCH_INTERVAL','60'))
             try:self.scan()
             except Exception as exc:
@@ -1137,7 +1168,7 @@ class Bridge:
                 try:self.cycle()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
             wait=int(env.get('POLL','15'))
-            if env.get('WATCH_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))
+            if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))
             self.wake.wait(wait)
             self.wake.clear()
 
@@ -1178,6 +1209,7 @@ class API(BaseHTTPRequestHandler):
                     for h in ids:
                         row=app.db.execute("SELECT * FROM tasks WHERE h=? AND mode='inbox' AND phase='skipped'",(h,)).fetchone()
                         if not row:raise Stop('只允许重新处理已跳过的目录任务')
+                        if app.normal_inbox(h):raise Stop('普通版目录不能按 LTX 导入')
                         app.local_file(row)
                     result=dict(retried=sum(app.recheck(h,True) for h in ids))
                     if not result['retried']:raise Stop('同番号任务正在处理')

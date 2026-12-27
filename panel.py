@@ -3,7 +3,7 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_NORMAL_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
 hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
@@ -29,12 +29,13 @@ def live(app,env,h=None):
     tasks=[]
     for row in app.db.execute(query):
         task=dict(row)
+        if task['phase']=='skipped' and task['mode']=='inbox':task['normalOnly']=app.normal_inbox(task['h'])
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
         tasks.append(task)
     sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if h else '')+'ORDER BY id DESC LIMIT 100'
     return dict(tasks=tasks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
-                now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') else '未启用')
+                now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):
     data=current(env)
@@ -42,7 +43,7 @@ def view(app,env):
     mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
     metrics=dict(status=app.session_state,checked=app.last_check,hits=app.cache_hits,last=app.last_scrape,
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
-    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
+    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env)['tasks'])
 
@@ -56,7 +57,7 @@ def validate(c,changes,Stop):
     except ValueError:raise Stop('监听地址应为本机 IPv4')
     if not (ip.is_private and not ip.is_unspecified) and 'BIND' in changes:
         raise Stop('仅支持本机回环或内网地址')
-    for k in paths|({'WATCH_DIR'} if c['WATCH_DIR'] else set()):
+    for k in paths|{k for k in ('WATCH_DIR','WATCH_NORMAL_DIR') if c[k]}:
         if not c[k].startswith('/') or '..' in Path(c[k]).parts or c[k].strip('/')=='':
             raise Stop(k+' 需要专用绝对路径')
     for k,secret in [('QB','QB_PASSWORD'),('EMBY','EMBY_KEY')]:
@@ -93,7 +94,7 @@ def update(server,p,env,Stop):
         if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
             if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
                 raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
-        if 'WATCH_DIR' in delta and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
+        if {'WATCH_DIR','WATCH_NORMAL_DIR'} & delta.keys() and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
             raise Stop('请先完成或取消未结束的目录导入任务')
         dirs=app.check_paths(candidate)
         if any(not os.access(x,os.W_OK|os.X_OK) for x in dirs):raise Stop('目录没有写入权限')
@@ -134,7 +135,7 @@ def update(server,p,env,Stop):
             app.last_check=0
         if {'JAVDB_COOKIE','PROBE_HOURS'} & delta.keys():app.next_probe=0
         if 'CACHE_DAYS' in delta:app.next_prune=0
-        if {'WATCH_DIR','WATCH_LTX','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
+        if {'WATCH_DIR','WATCH_NORMAL_DIR','WATCH_LTX','WATCH_INTERVAL','WATCH_STABLE'} & delta.keys():
             app.observed={}
             app.next_scan=0
             app.watch_info='等待检查'

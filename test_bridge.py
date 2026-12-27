@@ -643,6 +643,35 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert (folder/'TEST-826.mp4').read_bytes()==b'file' and post('tasks')[0]['phase']=='skipped'
     print('PASS recover moved source before duplicate skip')
+    normal=Path(d)/'ordinary'
+    (normal/'sub').mkdir(parents=True)
+    env.update(WATCH_NORMAL_DIR=str(normal),WATCH_LTX='yes')
+    f=normal/'sub'/'TEST-827-LTX.mp4'
+    f.write_bytes(b'file')
+    st=f.stat()
+    Fake.items=[]
+    scan_now()
+    assert post('tasks')[0]['src']=='JavDB'
+    assert sum(t['code']=='TEST-826' for t in post('tasks'))==1
+    assert '普通版' in b.watch_info and '原目录' in b.watch_info
+    with patch.object(subprocess,'run',offline):b.cycle()
+    out=b.lib/'TEST-827/TEST-827.mp4'
+    assert not f.exists() and os.path.samestat(st,out.stat()),post('tasks')[:2]
+    assert 'LTX' not in (out.parent/'movie.nfo').read_text()
+    Fake.items=[indexed('827','TEST-827',out,4)]
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done'
+    env['WATCH_DIR']=''
+    f=normal/'TEST-828.mp4'
+    f.write_bytes(b'file')
+    Fake.items=[indexed('828','TEST-828','/movies/TEST-828/TEST-828.mp4',4)]
+    scan_now()
+    b.cycle()
+    task=post('tasks')[0]
+    assert task['phase']=='skipped' and f.exists()
+    assert not b.recheck(task['h'],True)
+    assert post('tasks')[0]['src']=='JavDB'
+    print('PASS dual inbox, normal-only, same-device move, duplicate and LTX recheck isolation')
     probe.stop()
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

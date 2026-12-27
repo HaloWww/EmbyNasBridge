@@ -57,6 +57,13 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         call('save',400,revision=rev,changes={'EMBY':unavailable+'/next'})
         rev=call('save',revision=rev,changes={'EMBY':unavailable+'/next','EMBY_KEY':'SECRET-EMBY'})['revision']
         print('PASS changed endpoint requires explicit secret and accepts the same value')
+        normal=Path(tmp)/'normal'
+        normal.mkdir()
+        (normal/'sub').mkdir()
+        for path in (normal,normal/'sub'):
+            call('save',400,revision=rev,changes={'WATCH_DIR':str(normal),'WATCH_NORMAL_DIR':str(path)})
+        rev=call('save',revision=rev,changes={'WATCH_NORMAL_DIR':str(normal)})['revision']
+        assert call()['values']['WATCH_NORMAL_DIR']==str(normal)
         dest=Path(tmp)/'migrated'
         dest.mkdir(mode=0o700)
         port=free()
@@ -68,6 +75,6 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert (Path(env['STATE'])/'panel.json').stat().st_mode&0o077==0
     finally:p.terminate();p.wait()
     p=launch()
-    try:assert call()['values']['POLL']=='3'
+    try:assert call()['values']['POLL']=='3' and call()['values']['WATCH_NORMAL_DIR']==str(normal)
     finally:p.terminate();p.wait()
     print('PASS auth isolation, redaction, rejected updates, port rebind, DB migration, stale edits, single port, persistence')

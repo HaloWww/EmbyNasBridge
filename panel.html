@@ -29,14 +29,15 @@ const groups=[
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
-['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_LTX:'整个目录都是 LTX',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
+['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
 ['刮削','NAS 独立运行，先查公开页面。需要登录时使用已保存的 Cookie，更新后自动重试积压任务。',{JAVDB_COOKIE:'JavDB Cookie',PROBE_HOURS:'登录检查间隔（小时）',CACHE_DAYS:'元数据缓存（天）'}],
 ['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
 const tips={
  WATCH_DIR:'填 NAS 上独立文件夹的完整路径，不能和下载目录、媒体库重叠。服务需要读写权限。同盘直接移动视频，无需额外空间存放视频副本。不会移动字幕、图片或文件夹。',
+ WATCH_NORMAL_DIR:'填一个已建好的独立 NAS 目录，含子目录。这里始终按普通版处理，即使文件名带 LTX。已有同番号则跳过并保留源文件。两个目录共用下方时间设置。',
  WATCH_INTERVAL:'默认每 60 秒看看有没有新片，范围 10–86400 秒。正在写入其他影片时会等它完成再检查。',
  LTX_REPLACE:'默认跳过。开启后只替换确认低于 4K 的唯一普通版。4K 及以上或分辨率不明时单独存放 LTX。先写完新版再切换，Emby 核对新版路径和大小后永久删除旧目录。开启时重新检查跳过的 LTX 任务。已有 LTX 不替换。',
- WATCH_LTX:'开启后，此目录及子目录的影片即使没有 -LTX 后缀也按 LTX 导入，重新检查之前跳过的文件。关闭则按文件名识别。',
+ WATCH_LTX:'只影响原导入目录。开启后，此目录及子目录的影片即使没有 -LTX 后缀也按 LTX 导入，重新检查之前跳过的文件。关闭则按文件名识别。',
  WATCH_STABLE:'默认连续 120 秒大小和修改时间都没变才开始处理，至少检查两次。复制大文件较慢时可调高。',
  EMBY:'填 NAS 能访问的 Emby 服务地址，例如 http://127.0.0.1:8096/emby。换地址时要重新填密钥。',
  EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
@@ -144,7 +145,7 @@ function show(){
    const log=make('button','查看日志');
    log.onclick=()=>{filter=t.h;filterName=t.code;events.textContent='读取中…';trace.open=true;trace.scrollIntoView({block:'nearest'})};
    line.append(log);
-   if(t.phase==='skipped'&&t.mode==='inbox'&&t.src!=='LTX'){
+   if(t.phase==='skipped'&&t.mode==='inbox'&&!t.normalOnly&&t.src!=='LTX'){
     const redo=make('button','按 LTX 重新导入');
     redo.onclick=async()=>{
      if(!confirm('确认 '+t.code+' 是 LTX？收录成功后删除导入源视频，开启覆盖时会删除低于 4K 的旧普通版。'))return;
@@ -217,8 +218,8 @@ el('exit').onclick=()=>location.reload();
 el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
 el('save').onclick=async()=>{
  if(!Object.keys(changes).length)return msg('没有修改');
- if(changes.WATCH_DIR&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
- if(changes.WATCH_LTX==='yes'&&!confirm('把整个导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
+ if((changes.WATCH_DIR||changes.WATCH_NORMAL_DIR)&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
+ if(changes.WATCH_LTX==='yes'&&!confirm('仅把原导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
  if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。4K 和清晰度不明的原版与 LTX 并存。其他被替换的原版及配套文件在收录后永久删除。'))return;
  if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
  if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
