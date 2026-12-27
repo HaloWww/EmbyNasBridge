@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.8
+// @version      0.6.9
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -106,6 +106,9 @@ if(location.hostname==='ltxlib.dpdns.org'){
     const text=(page.innerText||'')+' '+(document.body?.innerText||'');
     const hint=title+' '+text.slice(0,300);
     const missing=(title+' '+text).normalize('NFKC').replace(/\s+/g,'').toUpperCase();
+    if(/Backend\.max_conn reached|\b(?:Error |HTTP )?503\b.*(?:Service Unavailable|Backend)/i.test(hint)){
+      result={error:'LTXLib 暂时不可用（503），请稍后重试'};break;
+    }
     if(missing.includes('未找到与「'+req.code+'」匹配的作品')){
       result={missing:true,error:'LTX：没有对应资源'};break;
     }
@@ -176,7 +179,7 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(i&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h});
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:068:'+code;
+const cacheKey=code=>'ltxlib:069:'+code;
 async function lookup(code){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
@@ -211,33 +214,81 @@ bar.setAttribute('aria-live','polite');
 refresh.type='button';refresh.className='button is-small is-light';
 bar.append(library,ltx,actions,refresh);
 (field.closest?.('.panel-block')||field).after(bar);
-let busy=false,observer;
+const panel=field.closest?.('.video-meta-panel')||document.querySelector('.video-meta-panel');
+function availability(){
+  // A request for a release (possibly followed by a vote count) means it is not available.
+  const requests=panel?.querySelectorAll('.review-buttons a,.review-buttons button')||[];
+  if([...requests].some(b=>/^想看破解版(?:\d+)?$/.test(b.textContent.replace(/\s/g,''))))return 'unavailable';
+  // Only this video's category is a positive marker. The ordinary 想看 button is unrelated.
+  for(const a of panel?.querySelectorAll('.panel-block .value a[href*="/tags?"]')||[]){
+    let url;
+    try{url=new URL(a.getAttribute('href'),location.origin)}catch{continue}
+    if(url.origin!==location.origin||url.pathname!=='/tags')continue;
+    if(url.searchParams.get('c7')==='390'||/^LTX破解(?:版)?$/i.test(a.textContent.replace(/\s/g,'')))return 'available';
+  }
+  return 'unknown';
+}
+let busy=false,observer,watch;
 const buttons=new Set();
 const matchesCode=codeMatch(code);
+function showThunder(rows){
+  // ed2k://|file|... is not a valid browser host. Preserve its ASCII, encoded filename
+  // and hash inside a Thunder URI. Navigation must come from a real, separate click.
+  const files=rows.map(row=>ed2k(row.uri,matchesCode));
+  if(!files.length||files.some(uri=>!uri))throw Error('ED2K 文件名与番号不匹配');
+  clearActions();
+  ltx.textContent='LTX：有版本 · ED2K（'+files.length+'）';
+  files.forEach((uri,i)=>{
+    const suffix=files.length===1?'':' '+(i+1);
+    const link=make('a','用本机迅雷下载'+suffix);
+    const fallback=make('button','查看 ED2K'+suffix);
+    const href='thunder://'+btoa('AA'+uri+'ZZ');
+    link.href=href;
+    link.title=decodeURIComponent(uri.split('|')[2]);
+    link.className='button is-small is-primary';
+    fallback.type='button';fallback.className='button is-small is-light';
+    fallback.title='迅雷没打开？查看原始 ED2K 地址并手动复制。';
+    const current=e=>e.isTrusted&&link.isConnected&&link.href===href&&
+      field.innerText.trim().toUpperCase()===code&&availability()==='available';
+    link.onclick=e=>{
+      e.stopPropagation();
+      if(!current(e))e.preventDefault();
+    };
+    fallback.onclick=e=>{
+      e.stopPropagation();e.preventDefault();
+      if(current(e))prompt('按 Ctrl+C 复制，再粘贴到迅雷新建任务：',uri);
+    };
+    for(const b of [link,fallback]){
+      b.style.cssText='margin:3px 5px;flex-shrink:0';
+      buttons.add(b);actions.append(b);
+    }
+  });
+}
 async function send(event,button,src,item){
   if(!event.isTrusted||busy||!button.isConnected||field.innerText.trim().toUpperCase()!==code)return;
   if(src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))return;
+  if(src==='LTX'&&availability()!=='available')return;
 
   busy=true;
   const old=button.textContent;
   button.disabled=true;button.textContent='发送中…';
   try{
     if(src==='LTX'){
-      // The only LTX candidates are those returned by the matching LTXLib lookup.
-      const hit=item;
+      // Resolve the actual resource only on a user click, never while displaying availability.
+      button.textContent='获取链接中…';
+      const hit=await lookup(code).catch(()=>({error:'无法打开 LTXLib，请重试'}));
+      if(!button.isConnected||field.innerText.trim().toUpperCase()!==code||availability()!=='available')return;
+      if(!hit.rows?.length){
+        ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
+        manual();return;
+      }
+      if(hit.rows[0].uri){showThunder(hit.rows);return}
+      clearActions(button);
+      button.textContent='发送中…';
+      ltx.textContent='LTX：有版本 · LTXLib 磁力（'+hit.rows.length+'）';
       const index=hit.rows.length===1?0:Number(prompt('选择资源序号\n'+hit.rows.map((x,i)=>(i+1)+' '+x.label).join('\n')))-1;
       item=hit.rows[index];
       if(!item)return;
-    }
-    if(item?.uri){
-      const uri=ed2k(item.uri,matchesCode);
-      if(!uri)throw Error('ED2K 文件名与番号不匹配');
-      const a=make('a','用本机迅雷下载（ED2K）');
-      a.className=button.className;a.href=uri;a.title=item.label;
-      actions.append(a);buttons.add(a);
-      button.remove();buttons.delete(button);
-      ltx.textContent='LTXLib：ED2K · 本机迅雷';
-      a.click();return;
     }
     if(field.innerText.trim().toUpperCase()!==code)return;
     if(!GM_getValue('token'))throw Error('请先在油猴菜单中设置 NAS 接口');
@@ -253,7 +304,7 @@ async function send(event,button,src,item){
     button.textContent=r.phase==='skipped'?'已有普通版，已跳过':r.phase==='done'?'已入库':'已提交 · '+r.phase;
   }catch(e){alert(e.message)}
   finally{
-    if(button.textContent==='发送中…'){button.textContent=old;button.disabled=false}
+    if(button.textContent==='发送中…'||button.textContent==='获取链接中…'){button.textContent=old;button.disabled=false}
     busy=false;
   }
 }
@@ -289,34 +340,44 @@ function manual(){
   observer=new MutationObserver(sync);
   observer.observe(document.querySelector('.video-detail')||document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['href']});
 }
+function clearActions(keep=null){
+  observer?.disconnect();
+  for(const b of buttons)if(b!==keep){b.remove();buttons.delete(b)}
+  added.clear();
+}
 async function inspect(force=false){
   refresh.disabled=true;
   if(force)GM_deleteValue(cacheKey(code));
-  observer?.disconnect();
-  for(const b of buttons)b.remove();
-  buttons.clear();added.clear();
-  library.textContent='Emby：查询中…';ltx.textContent='LTXLib：查询中…';
-  const emby=(GM_getValue('token')?api('/status',{code,refresh:force}):Promise.reject(Error('未配对')))
-    .then(r=>{
-      library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
-      return r;
-    }).catch(e=>{library.textContent='Emby：'+e.message;return null});
-  // Never infer availability from JavDB categories, wish buttons or download rows.
-  const hit=await lookup(code).catch(()=>({error:'无法打开 LTXLib，未确认是否有版本'}));
-  if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
-  const rows=hit.rows||[];
-  const local=!!rows[0]?.uri;
-  ltx.textContent='LTXLib：'+(rows.length?(local?'ED2K':'磁力')+'（'+rows.length+'）':
-    (hit.error||'未能确认').replace(/^LTX[:： ]*/,''));
-  const info=await emby;
-  if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
-  if(!info?.ltx){
-    if(rows.length){
-      const btn=action('LTX',hit,local?'用本机迅雷下载（ED2K）':'发送 LTX 版本到 NAS');
-      btn.title=rows.map(row=>row.label).join('\n');
-      actions.append(btn);
+  watch?.disconnect();clearActions();
+  library.textContent='Emby：查询中…';
+  let info,previous;
+  function render(){
+    if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+    const state=availability();
+    if(state===previous)return;
+    previous=state;
+    clearActions();
+    ltx.textContent='LTX：'+(state==='available'?'有版本':state==='unavailable'?'无破解版':'未标记');
+    if(info===undefined||info?.ltx)return;
+    if(state==='available'){
+      const b=action('LTX',null,'发送 LTX 版本到 NAS');
+      b.title='点击后才从 LTXLib 获取链接；仅有 ED2K 时需另点按钮打开本机迅雷。';
+      actions.append(b);
     }else manual();
   }
+  render();
+  if(panel){
+    watch=new MutationObserver(render);
+    watch.observe(panel,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['href','class']});
+  }
+  try{
+    if(!GM_getValue('token'))throw Error('未配对');
+    const r=await api('/status',{code,refresh:force});
+    library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
+    info=r;
+  }catch(e){library.textContent='Emby：'+e.message;info=null}
+  previous=undefined;
+  render();
   refresh.disabled=false;
 }
 refresh.onclick=e=>{if(e.isTrusted&&!busy&&!refresh.disabled)return inspect(true)};
