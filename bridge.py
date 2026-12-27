@@ -48,9 +48,9 @@ def infohash(url):
             if re.fullmatch('[A-F0-9]{40}',v): return v.lower()
     raise Stop('仅支持 BTIH 或混合种子')
 
-def exchange(a,b,flag=2):
+def exchange(a,b,flag=2,dir_fd=-100):
     fn=ctypes.CDLL(None,use_errno=True).renameat2
-    if fn(-100,os.fsencode(a),-100,os.fsencode(b),flag):
+    if fn(dir_fd,os.fsencode(a),dir_fd,os.fsencode(b),flag):
         raise OSError(ctypes.get_errno(),'renameat2')
 
 def syncdir(p):
@@ -91,6 +91,7 @@ class Bridge:
         self.catalog_lock=Lock()
         self.db.execute('CREATE INDEX IF NOT EXISTS tasks_code ON tasks(code)')
         self.db.execute('CREATE TABLE IF NOT EXISTS imports(h TEXT PRIMARY KEY,path TEXT,identity TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS inbox_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT)')
         self.observed={}
         self.next_scan=0
         self.watch_info='等待首次检查'
@@ -143,6 +144,7 @@ class Bridge:
         mark=dest/'.bridge'
         if dest.is_symlink() or mark.is_symlink() or not mark.is_file() or mark.read_text()!=h:raise Stop('目标文件夹已变更或影片已升级')
         plan=self.replacement(h)
+        copy=self.inbox_copy(h,dest) if task['mode']=='inbox' and task['phase']=='indexing' else None
         expected=Path(plan['alias']) if plan else Path(env['EMBY_LIBRARY'])/dest.name
         result=self.emby('Items',params=dict(SearchTerm=task['code'],Recursive='true',Fields='Path,MediaSources',
                         IncludeItemTypes='Movie,Video',Limit=100)).json()
@@ -150,6 +152,7 @@ class Bridge:
             for src in row.get('MediaSources') or []:
                 path=Path(src.get('Path') or '')
                 file=dest/path.name
+                if copy and file!=copy:continue
                 stem=task['code']+('-LTX' if task['src']=='LTX' else '')
                 if (path.is_absolute() and (path.parent==expected or path.parent.resolve()==dest.resolve())
                     and path.stem==stem and file.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
@@ -615,9 +618,14 @@ class Bridge:
         if shutil.disk_usage(temp).free<reserve+sidecars: raise Stop('目标盘空间不足')
         for name,source in files.items():
             out=temp/name
-            if out.exists() and out.stat().st_size==source.stat().st_size: continue
+            inbox_video=t['mode']=='inbox' and source==video
+            if out.exists() and out.stat().st_size==source.stat().st_size:
+                # A leftover file of the same length is not proof that we copied this source.
+                if not inbox_video or self.inbox_copy(t['h'],temp)==out:continue
             part=temp/'.part'
             with source.open('rb') as a,part.open('xb') as b:
+                if inbox_video and self.stat_identity(os.fstat(a.fileno()))!=original:
+                    raise Stop('读取时导入源视频已变化，停止写入')
                 size=source.stat().st_size
                 if source==video:self.note(t,'写入视频',0)
                 else:self.note(t,'写入元数据及图片')
@@ -645,6 +653,9 @@ class Bridge:
                 os.fsync(b.fileno())
             if part.stat().st_size!=source.stat().st_size: raise Stop('写入长度异常')
             part.replace(out)
+            if inbox_video:
+                self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',
+                                (t['h'],name,self.identity(out)))
         if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
         if self.identity(video)!=original:
             (temp/next(iter(files))).unlink(missing_ok=True)
@@ -693,12 +704,16 @@ class Bridge:
         if t['phase']=='indexing':
             checked=self.verify_item(t['h'])
             if not checked['indexed']:
-                self.note(t,'等待 Emby 核对新版路径和大小',extra='暂留原版，上次核对 '+time.strftime('%H:%M:%S'))
+                self.note(t,'等待 Emby 核对影片路径和大小',extra='上次核对 '+time.strftime('%H:%M:%S'))
                 return 'indexing'
-            self.restore_clips(t,str(checked['id']))
-            self.note(t,'Emby 已确认新版，清理原版')
-            self.retire(t,dest)
-            return 'cleanup' if t['mode']!='inbox' and env.get('REMOVE_QB_AFTER_IMPORT')=='yes' else 'done'
+            if t['mode']=='upgrade' or self.replacement(t['h']):
+                self.restore_clips(t,str(checked['id']))
+                self.note(t,'Emby 已确认新版，清理原版')
+                self.retire(t,dest)
+            if t['mode']=='inbox':
+                self.remove_import_source(t,dest)
+                return 'done'
+            return 'cleanup' if env.get('REMOVE_QB_AFTER_IMPORT')=='yes' else 'done'
         if t['phase']=='cleanup':
             if not mark.is_file() or mark.read_text()!=t['h']: raise Stop('发布结果异常')
             self.login()
@@ -748,15 +763,87 @@ class Bridge:
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
         self.catalog_until=0
-        if plan or t['mode']=='upgrade':return 'indexing'
-        if t['mode']!='inbox' and env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
+        if plan or t['mode'] in ('upgrade','inbox'):return 'indexing'
+        if env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
             return 'cleanup'
         return 'done'
 
     @staticmethod
-    def identity(path):
-        st=path.stat()
+    def stat_identity(st):
         return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}'
+
+    @staticmethod
+    def identity(path):
+        return Bridge.stat_identity(path.stat())
+
+    def inbox_copy(self,h,dest):
+        row=self.db.execute('SELECT name,identity FROM inbox_copies WHERE h=?',(h,)).fetchone()
+        if not row:return None  # Published by an older release: never infer permission to delete.
+        file=dest/row['name']
+        if (file.parent!=dest or dest.is_symlink() or file.is_symlink() or not file.is_file()
+                or self.identity(file)!=row['identity']):
+            raise Stop('入库视频已变化，不清理导入源文件')
+        return file
+
+    def remove_import_source(self,t,dest):
+        h=t['h']
+        record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(h,)).fetchone()
+        if not record or not env.get('WATCH_DIR') or not re.fullmatch('[0-9a-f]{64}',h):
+            raise Stop('导入记录缺失，未删除源文件')
+        path=Path(record['path'])
+        expected=record['identity']
+        if hashlib.sha256(('watch:'+str(path)+':'+expected).encode('utf8','surrogateescape')).hexdigest()!=h:
+            raise Stop('导入记录不匹配，未删除源文件')
+        root=Path(env['WATCH_DIR']).resolve(strict=True)
+        if (not path.is_absolute() or not path.parent.is_relative_to(root) or path.parent.resolve()!=path.parent
+                or dest.is_relative_to(root) or root.is_relative_to(dest)):
+            self.note(t,'导入路径已变化，未删除源文件',level='warn')
+            return
+        copy=self.inbox_copy(h,dest)
+        if not copy:
+            self.note(t,'旧任务没有写入记录，保留导入源文件',level='warn')
+            return
+        if copy.stat().st_size!=int(expected.split(':')[2]) or (dest/'.bridge').read_text()!=h:
+            raise Stop('入库记录不匹配，未删除源文件')
+        # Claim the directory entry without overwriting another file. A retry after a
+        # crash finishes only the claimed inode, never a new arrival at the old name.
+        pending='.bridge-clean-'+h
+        self.note(t,'Emby 已确认收录，清理导入源视频')
+        try:
+            try:fd=os.open(path.parent,os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY)
+            except FileNotFoundError:
+                self.note(t,'导入子目录已移走，无需清理')
+                return
+            try:
+                def signature(name):
+                    try:return self.stat_identity(os.stat(name,dir_fd=fd,follow_symlinks=False))
+                    except FileNotFoundError:return None
+                claimed=False
+                if signature(pending) is None:
+                    current=signature(path.name)
+                    if current is None:
+                        self.note(t,'导入源文件已移走，无需清理')
+                        return
+                    if current!=expected or os.path.samestat(os.fstat(fd),dest.stat()):
+                        self.note(t,'导入源文件已变化，保留当前文件',level='warn')
+                        return
+                    exchange(path.name,pending,1,fd)
+                    claimed=True
+                # rename changes ctime; device, inode, size and mtime must remain identical.
+                moved=signature(pending)
+                if not moved or moved.rsplit(':',1)[0]!=expected.rsplit(':',1)[0]:
+                    if claimed and moved:
+                        exchange(pending,path.name,1,fd)
+                        self.note(t,'清理时源文件发生变化，已还原文件名，未删除',level='warn')
+                        return
+                    raise Stop('清理时源文件发生变化，未删除，请核对 '+pending)
+                if self.inbox_copy(h,dest)!=copy:raise Stop('入库记录已变化，暂停清理')
+                os.unlink(pending,dir_fd=fd)
+                os.fsync(fd)
+            finally:os.close(fd)
+        except OSError as exc:
+            raise Stop('已入库，清理导入源文件失败，请检查目录权限后重试：'+type(exc).__name__) from exc
+        self.note(t,'已删除导入源视频')
 
     def local_file(self,t):
         record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(t['h'],)).fetchone()
@@ -854,7 +941,7 @@ class Bridge:
                 if phase=='skipped':
                     self.note(t,'已有同番号普通版，普通文件不自动覆盖' if t['src']!='LTX' else '已有 LTX 或未开启覆盖，已跳过',level='skip')
                 elif phase=='done':self.note(t,'处理完成',100)
-                elif phase=='indexing' and t['phase']!='indexing':self.note(t,'等待 Emby 核对新版路径和大小')
+                elif phase=='indexing' and t['phase']!='indexing':self.note(t,'等待 Emby 核对影片路径和大小')
                 elif phase=='cleanup':self.note(t,'等待清理 qB 下载副本')
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)

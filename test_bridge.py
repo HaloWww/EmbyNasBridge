@@ -183,8 +183,28 @@ with TemporaryDirectory() as d:
         b.scan()
     assert len(post('tasks'))==3,post('tasks')
     t=post('tasks')[0]
-    assert (t['phase'],t['mode'],t['src'])==('done','inbox','LTX'),t
-    assert (b.lib/'TEST-605'/'TEST-605-LTX.mkv').read_bytes()==movie.read_bytes()
+    assert (t['phase'],t['mode'],t['src'])==('indexing','inbox','LTX'),t
+    published=b.lib/'TEST-605'/'TEST-605-LTX.mkv'
+    assert published.read_bytes()==movie.read_bytes()
+    subtitle=movie.with_suffix('.srt')
+    subtitle.write_text('keep')
+    b.cycle()
+    assert movie.exists() and post('tasks')[0]['phase']=='indexing'
+    Fake.items=[indexed('605','TEST-605','/movies/TEST-605/TEST-605-LTX.mkv',1)]
+    b.cycle()
+    assert movie.exists() and post('tasks')[0]['phase']=='indexing'
+    media=Fake.items[0]['MediaSources'][0]
+    media['Size']=movie.stat().st_size
+    media['Path']='/movies/OTHER/TEST-605-LTX.mkv'
+    b.cycle()
+    assert movie.exists() and post('tasks')[0]['phase']=='indexing'
+    media['Path']='/movies/TEST-605/TEST-605-LTX.mkv'
+    with patch.object(b,'download',side_effect=AssertionError('qB')):
+        b.cycle()
+    assert not movie.exists() and published.read_bytes()==b'longer-video'
+    assert post('tasks')[0]['phase']=='done' and subtitle.read_text()=='keep'
+    assert (folder/'TEST-690.mp4').is_symlink() and (folder/'TEST-610-CD1.mp4').exists()
+    Fake.items=[]
     nfo=b.lib/'TEST-605'/'movie.nfo'
     mark_ltx(nfo)
     tree=ElementTree.parse(nfo)
@@ -192,7 +212,7 @@ with TemporaryDirectory() as d:
     assert tree.findtext('id')=='TEST-605' and len(tree.findall("tag[.='LTX']"))==1
     print('PASS LTX suffix MP4/MKV, title, tag, ID preservation, index verification')
     assert not list(b.lib.glob('.bridge-new-*'))
-    print('PASS watch stability, recursive scan, source preserved, LTX, partial/symlink/disc exclusion, dedup, no qB')
+    print('PASS watch stability, recursive scan, only verified source removed, LTX, partial/symlink/disc exclusion, dedup, no qB')
     # Public first; a missing session must not consume a download slot.
     env.pop('JAVDB_COOKIE',None)
     env['REMOVE_QB_AFTER_IMPORT']='no'
@@ -239,7 +259,7 @@ with TemporaryDirectory() as d:
         b.scan()
     scan_now()
     b.cycle()
-    assert post('tasks')[0]['phase']=='skipped' and ordinary.read_bytes()==b'ordinary'
+    assert post('tasks')[0]['phase']=='skipped' and ordinary.read_bytes()==b'ordinary' and incoming.exists()
     retry=requests.post(base+'/settings/retry',json={'h':post('tasks')[0]['h']},headers={'Authorization':'Bearer '+env['PANEL_KEY']},timeout=5)
     assert retry.json()['retried']==1 and post('tasks')[0]['phase']=='local'
     assert post('tasks')[0]['src']=='JavDB'
@@ -296,12 +316,13 @@ with TemporaryDirectory() as d:
     unexpected=backup/'unexpected'
     unexpected.touch()
     b.cycle()
-    assert post('tasks')[0]['error'] and (backup/ordinary.name).exists()
+    assert post('tasks')[0]['error'] and (backup/ordinary.name).exists() and incoming.exists()
     assert Fake.segments['871']==Fake.segments['771']
     unexpected.unlink()
     post('retry',h=task['h'])
     b.cycle()
-    assert not backup.exists() and incoming.exists() and post('tasks')[0]['phase']=='done'
+    assert not backup.exists() and not incoming.exists() and post('tasks')[0]['phase']=='done'
+    assert (prior/'TEST-771-LTX.mkv').read_bytes()==b'ltx'
     assert len(Fake.segments['871'])==1
     print('PASS revision guarded segment migration and idempotent retry')
     print('PASS requeue skipped, stale Emby and unexpected file guard, verified retirement')
@@ -332,6 +353,88 @@ with TemporaryDirectory() as d:
     assert (qdir/'TEST-772-LTX.mp4').read_bytes()==b'7'*4096
     assert not qold.exists()
     print('PASS qB default skip before submission and LTX overwrite')
+    # New ordinary imports must also wait for an exact Emby match, independent of qB settings.
+    env.update(WATCH_LTX='no',REMOVE_QB_AFTER_IMPORT='no')
+    def publish_ordinary(code,fail=False):
+        Fake.items=[]
+        source=folder/(code+'.MP4')
+        source.write_bytes(b'input')
+        scan_now()
+        Fake.fail=fail
+        with patch.object(subprocess,'run',offline):b.cycle()
+        Fake.fail=False
+        task=post('tasks')[0]
+        assert task['code']==code and source.exists(),task
+        if fail:
+            assert task['phase']=='notify' and '503' in task['error']
+            post('retry',h=task['h'])
+            with patch.object(b,'publish',side_effect=AssertionError('copied twice')):b.cycle()
+        assert post('tasks')[0]['phase']=='indexing',post('tasks')[0]
+        target=b.lib/code/(code+'.mp4')
+        Fake.items=[indexed('901',code,'/movies/'+code+'/'+target.name,5)]
+        return source,target,task['h']
+
+    src,dst,jobid=publish_ordinary('TEST-801',True)
+    with patch.object(os,'unlink',side_effect=PermissionError(13,'denied')):b.cycle()
+    assert post('tasks')[0]['error'] and dst.read_bytes()==b'input'
+    assert (folder/('.bridge-clean-'+jobid)).read_bytes()==b'input'
+    src.write_bytes(b'new arrival')
+    post('retry',h=jobid)
+    with patch.object(b,'publish',side_effect=AssertionError('copied twice')):b.cycle()
+    assert post('tasks')[0]['phase']=='done' and src.read_bytes()==b'new arrival' and dst.read_bytes()==b'input'
+    assert not list(folder.glob('.bridge-clean-*'))
+    print('PASS ordinary inbox, notification failure and cleanup retry without a second copy')
+
+    src,dst,jobid=publish_ordinary('TEST-802')
+    changed=folder/'replacement.part'
+    changed.write_bytes(b'other')
+    changed.replace(src)
+    b.cycle()
+    assert src.read_bytes()==b'other' and dst.read_bytes()==b'input'
+    assert post('tasks')[0]['phase']=='done'
+    src,dst,jobid=publish_ordinary('TEST-803')
+    src.unlink()
+    src.symlink_to(dst)
+    b.cycle()
+    assert src.is_symlink() and dst.read_bytes()==b'input'
+    src,dst,jobid=publish_ordinary('TEST-804')
+    src.unlink()
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done' and dst.read_bytes()==b'input'
+    src,dst,jobid=publish_ordinary('TEST-806')
+    with patch('bridge.exchange',side_effect=PermissionError(13,'read-only')):b.cycle()
+    assert src.read_bytes()==b'input' and '清理导入源文件失败' in post('tasks')[0]['error']
+    post('retry',h=jobid)
+    b.cycle()
+    assert not src.exists() and dst.read_bytes()==b'input'
+    src,dst,jobid=publish_ordinary('TEST-807')
+    b.db.execute('DELETE FROM inbox_copies WHERE h=?',(jobid,))
+    b.cycle()
+    assert src.exists() and post('tasks')[0]['phase']=='done'
+    src,dst,jobid=publish_ordinary('TEST-808')
+    changed.write_bytes(b'other')
+    def swap_at_claim(*args):
+        if changed.exists():changed.replace(src)
+        return exchange(*args)
+    with patch('bridge.exchange',side_effect=swap_at_claim):
+        b.cycle()
+    assert src.read_bytes()==b'other' and dst.read_bytes()==b'input'
+    print('PASS read-only directory, legacy task, rename race and replacement during cleanup retry')
+    src,dst,jobid=publish_ordinary('TEST-809')
+    blocker=folder/('.bridge-clean-'+jobid)
+    blocker.write_bytes(b'unrelated')
+    b.cycle()
+    assert post('tasks')[0]['error'] and src.exists() and blocker.read_bytes()==b'unrelated'
+    blocker.unlink()
+    post('retry',h=jobid)
+    b.cycle()
+    assert not src.exists() and dst.read_bytes()==b'input'
+    print('PASS cleanup collision preserves the unrelated file and source')
+    src,dst,jobid=publish_ordinary('TEST-805')
+    dst.write_bytes(b'other')
+    b.cycle()
+    assert src.read_bytes()==b'input' and post('tasks')[0]['error']
+    print('PASS same-size replacement, symlink, missing source and changed library copy')
     env['WATCH_LTX']='yes'
     (folder/'TEST-773.mp4').write_bytes(b'no suffix')
     scan_now()

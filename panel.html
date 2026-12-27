@@ -29,11 +29,11 @@ const groups=[
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','适用于目录导入和发送到 NAS 的 LTX 任务。',{LTX_REPLACE:'Emby 已有普通版时'}],
-['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录，保留导入源文件，旧片按版本设置处理。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_LTX:'整个目录都是 LTX',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
+['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。Emby 确认收录后自动删除导入源视频；跳过或导入失败时保留。',{WATCH_DIR:'待导入目录（留空关闭）',WATCH_LTX:'整个目录都是 LTX',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
 ['刮削','NAS 独立运行，先查公开页面。需要登录时使用已保存的 Cookie，更新后自动重试积压任务。',{JAVDB_COOKIE:'JavDB Cookie',PROBE_HOURS:'登录检查间隔（小时）',CACHE_DAYS:'元数据缓存（天）'}],
 ['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
 const tips={
- WATCH_DIR:'在 NAS 上建一个单独的文件夹，填它的完整路径。不要和下载目录、媒体库重叠。放入已下完的影片即可，不需要经过 qB。',
+ WATCH_DIR:'填 NAS 上独立文件夹的完整路径，不能和下载目录、媒体库重叠。服务需要读写权限。收录成功只删原视频，不删字幕、图片或文件夹。',
  WATCH_INTERVAL:'默认每 60 秒看看有没有新片，范围 10–86400 秒。正在写入其他影片时会等它完成再检查。',
  LTX_REPLACE:'默认跳过。覆盖时只替换唯一匹配的单片目录，先写完新版再切换，Emby 核对新版路径和大小后永久删除旧目录。开启时重新检查跳过的 LTX 任务。已有 LTX 不替换。',
  WATCH_LTX:'开启后，此目录及子目录的影片即使没有 -LTX 后缀也按 LTX 导入，重新检查之前跳过的文件。关闭则按文件名识别。',
@@ -140,14 +140,14 @@ function show(){
   if(!data.tasks.length)list.append(make('p','暂无任务'));
   for(const t of data.tasks){
    const line=make('div','');
-   line.append(make('b',t.code+'　'),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:'等待 Emby 确认，暂留旧版',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：普通版不自动覆盖同番号影片',done:'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   line.append(make('b',t.code+'　'),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:t.mode==='inbox'?(t.error?'导入待处理':'等待 Emby 确认，暂留源视频'):'等待 Emby 确认，暂留旧版',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：普通版不自动覆盖同番号影片',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
    const log=make('button','查看日志');
    log.onclick=()=>{filter=t.h;filterName=t.code;events.textContent='读取中…';trace.open=true;trace.scrollIntoView({block:'nearest'})};
    line.append(log);
    if(t.phase==='skipped'&&t.mode==='inbox'&&t.src!=='LTX'){
     const redo=make('button','按 LTX 重新导入');
     redo.onclick=async()=>{
-     if(!confirm('确认 '+t.code+' 是 LTX？如果启用覆盖，Emby 确认收录后将删除普通版。'))return;
+     if(!confirm('确认 '+t.code+' 是 LTX？收录成功后删除导入源视频，启用覆盖时还会删除旧普通版。'))return;
      redo.disabled=true;
      try{await api('import-ltx',{h:t.h});msg('已提交后台重新导入')}catch(e){msg(e.message,true);redo.disabled=false}
     };
@@ -178,7 +178,8 @@ function show(){
      if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
      const btn=make('button',action==='retry'?(t.phase==='skipped'?'重新检查':'重试'):'取消失败任务');
      btn.onclick=async()=>{
-      if(!confirm(btn.textContent+' '+t.code+'？不会删除导入源文件。覆盖任务确认入库后会删除旧版。'))return;
+      const hint=action==='cancel'?'保留源文件。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
+      if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
       try{await api(action,{h:t.h});state=await api('read');show()}catch(e){msg(e.message,true)}
      };
      line.append(btn);
@@ -211,7 +212,8 @@ el('exit').onclick=()=>location.reload();
 el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
 el('save').onclick=async()=>{
  if(!Object.keys(changes).length)return msg('没有修改');
- if(changes.WATCH_LTX==='yes'&&!confirm('把整个导入目录（含子目录）作为 LTX 并重查已跳过文件？开启覆盖时，确认收录后删除旧普通版。'))return;
+ if(changes.WATCH_DIR&&!confirm('启用这个待导入目录？Emby 确认收录后会永久删除此目录及子目录中对应的源视频。'))return;
+ if(changes.WATCH_LTX==='yes'&&!confirm('把整个导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除旧普通版。'))return;
  if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。Emby 确认收录后永久删除旧版及其配套文件。'))return;
  if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
  if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
