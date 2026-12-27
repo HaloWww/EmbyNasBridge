@@ -49,7 +49,7 @@ const tips={
  QB_SSD:'告诉 qBittorrent 把下载好的文件放在哪。应与「服务看到的 SSD 下载目录」指向同一处。容器里用容器路径。',
  MAX_DOWNLOADS:'本服务最多同时下载几部影片，填 1–32。设为 1 就是排队下载；写入媒体盘仍然一次一部。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
- REMOVE_QB_AFTER_IMPORT:'开启后，通知 Emby 成功就删除本任务和下载副本，停止做种。媒体库里的成片保留，覆盖任务会等 Emby 确认收录。',
+ REMOVE_QB_AFTER_IMPORT:'开启后，等 Emby 收录并复核成片和下载文件后，再删除 qB 任务及下载副本、停止做种。核对失败时保留副本。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
  STATE:'存放任务进度和去重记录。迁移要选空目录，权限设为 700。原目录仍存有面板设置，请勿删除。',
@@ -140,7 +140,7 @@ function show(){
   if(!data.tasks.length)list.append(make('p','暂无任务'));
   for(const t of data.tasks){
    const line=make('div','');
-   line.append(make('b',t.code+'　'),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:t.mode==='inbox'?(t.error?'导入待处理':'已写入，等待 Emby 核对'):'等待 Emby 确认，暂留旧版',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：普通版不自动覆盖同番号影片',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
+   line.append(make('b',t.code+'　'),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：普通版不自动覆盖同番号影片',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
    const log=make('button','查看日志');
    log.onclick=()=>{filter=t.h;filterName=t.code;events.textContent='读取中…';trace.open=true;trace.scrollIntoView({block:'nearest'})};
    line.append(log);
@@ -180,7 +180,12 @@ function show(){
      btn.onclick=async()=>{
       const hint=action==='cancel'?'保留源文件。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
       if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
-      try{await api(action,{h:t.h});state=await api('read');show()}catch(e){msg(e.message,true)}
+      btn.disabled=true;
+      try{
+       const r=await api(action,{h:t.h});
+       if(!(action==='cancel'?r.cancelled:r.retried))throw Error('任务状态已变化，请刷新后再试');
+       state=await api('read');show()
+      }catch(e){msg(e.message,true);btn.disabled=false}
      };
      line.append(btn);
     }

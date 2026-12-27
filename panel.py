@@ -46,7 +46,7 @@ def view(app,env):
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env)['tasks'])
 
-def validate(c,delta,Stop):
+def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
@@ -54,7 +54,7 @@ def validate(c,delta,Stop):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')
-    if not (ip.is_private and not ip.is_unspecified) and 'BIND' in delta:
+    if not (ip.is_private and not ip.is_unspecified) and 'BIND' in changes:
         raise Stop('仅支持本机回环或内网地址')
     for k in paths|({'WATCH_DIR'} if c['WATCH_DIR'] else set()):
         if not c[k].startswith('/') or '..' in Path(c[k]).parts or c[k].strip('/')=='':
@@ -63,7 +63,10 @@ def validate(c,delta,Stop):
         u=urlsplit(c[k])
         if u.scheme not in ('http','https') or not u.hostname or u.username or u.query or u.fragment:
             raise Stop(k+' URL 无效')
-        if k in delta and secret not in delta and c[secret]:
+        try:
+            if u.port==0 or u.netloc.endswith(':'):raise ValueError
+        except ValueError:raise Stop(k+' 端口无效')
+        if k in changes and secret not in changes and c[secret]:
             raise Stop('修改服务地址须重新输入对应密钥或密码')
     if c['QB_LOCAL']=='yes':
         if urlsplit(c['QB']).hostname not in ('127.0.0.1','::1'):raise Stop('本地免登录只允许回环地址')
@@ -83,15 +86,15 @@ def update(server,p,env,Stop):
     delta={k:v for k,v in changes.items() if v!=before[k]}
     if not delta:return view(app,env)
     candidate=before|delta
-    validate(candidate,delta,Stop)
-    if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
-        if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
-            raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
-    if 'WATCH_DIR' in delta and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
-        raise Stop('请先完成或取消未结束的目录导入任务')
+    validate(candidate,{k:v for k,v in changes.items() if k in delta or k in hidden},Stop)
     if not app.apply_lock.acquire(False):raise Stop('正在处理文件，请稍后保存')
     newserver=db=lock=None
     try:
+        if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
+            if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
+                raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
+        if 'WATCH_DIR' in delta and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
+            raise Stop('请先完成或取消未结束的目录导入任务')
         dirs=app.check_paths(candidate)
         if any(not os.access(x,os.W_OK|os.X_OK) for x in dirs):raise Stop('目录没有写入权限')
         if 'STATE' in delta and dirs[0]!=app.state:

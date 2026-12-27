@@ -25,7 +25,7 @@ sudoedit /etc/nasbridge.env
 sudo install -d -o nasbridge -g media -m 2700 /mnt/ssd/bridge-state /mnt/ssd/bridge-scratch
 sudo install -d -o nasbridge -g media -m 2770 /mnt/ssd/bridge-downloads /mnt/smr/movies/bridge
 ```
-- qB 未完成文件、临时目录和分类路径也要设在 SSD，关掉自动迁移，启用 Web UI。服务只发送 BTIH（不透传任意 tracker、网页地址），依赖 DHT 或下载器已有 tracker；私有或纯 v2 种子不适合。支持单一主视频，多分卷停下待确认。SSD_RESERVE_GIB 是启动门槛而非容量配额，另设 qB 空间限制。默认保留做种，需管理 SSD；REMOVE_QB_AFTER_IMPORT=yes 才会在通知成功后对本服务路径和标签匹配的任务调用 qB 删除任务和下载文件，不影响媒体副本。通知成功不等于 Emby 已完成索引。可用 EMBY_FOLDER_ID 指定导入目录在 Emby 中的数字 ID，导入后额外触发一次非递归刷新，不替换已有图片或元数据。首次建目录时请先让 Emby 识别该目录。
+- qB 未完成文件、临时目录和分类路径也要设在 SSD，关掉自动迁移，启用 Web UI。服务只发送 BTIH（不透传任意 tracker、网页地址），依赖 DHT 或下载器已有 tracker；私有或纯 v2 种子不适合。支持单一主视频，多分卷停下待确认。SSD_RESERVE_GIB 是启动门槛而非容量配额，另设 qB 空间限制。默认保留做种，需管理 SSD；REMOVE_QB_AFTER_IMPORT=yes 仅在 Emby 确认收录目标路径和大小、且源文件与入库文件身份均通过复核后，才会对本服务路径和标签匹配的任务调用 qB 删除任务和下载文件，不影响媒体副本。通知成功不等于 Emby 已完成索引。可用 EMBY_FOLDER_ID 指定导入目录在 Emby 中的数字 ID，导入后额外触发一次非递归刷新，不替换已有图片或元数据。首次建目录时请先让 Emby 识别该目录。
 - STATE 放 SSD，存任务队列和临时元数据；SCRATCH 可改为已创建、容量受限的 tmpfs 子目录（如 /dev/shm/bridge，需确保服务启动前存在），仅放刮削临时文件。不把整部视频放内存。服务单实例、默认一次一项下载、单写入线程按 4 MiB 顺序复制并 fsync，最后同卷改名；不保证底层物理落盘顺序。中断的单个文件重拷，已完成文件按长度复用。源目录必须可信且导入时不可修改。不要启动其他写入同盘的任务。
 - 对照实际挂载点修改 nasbridge.service 的 RequiresMountsFor 和账号。按实际路径与组授权，确认后：
 ```sh

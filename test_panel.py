@@ -24,11 +24,14 @@ def call(path='read',expected=200,key='panel-pass-123',**params):
     assert 'panel-pass-123' not in r.text and env['TOKEN'] not in r.text
     return r.json() if expected!=401 else None
 
-with tempfile.TemporaryDirectory() as tmp:
+with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
+    # Reserve a non-listening loopback port so probes cannot reach real services.
+    guard.bind(('127.0.0.1',0))
+    unavailable='http://127.0.0.1:'+str(guard.getsockname()[1])
     client=requests.Session()
     client.trust_env=False
-    env=dict(os.environ,JAVDB_COOKIE='',EMBY='http://127.0.0.1:8096/emby',EMBY_KEY='SECRET-EMBY',
-             TOKEN='a'*64,PANEL_KEY='panel-pass-123',QB='http://127.0.0.1:8085',QB_LOCAL='yes',
+    env=dict(PATH=os.environ.get('PATH',''),JAVDB_COOKIE='',EMBY=unavailable+'/emby',EMBY_KEY='SECRET-EMBY',
+             TOKEN='a'*64,PANEL_KEY='panel-pass-123',QB=unavailable,QB_LOCAL='yes',
              ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',QB_SSD='/downloads',
              BIND='127.0.0.1',PORT=str(free()))
     for k in ('SSD','STATE','LIBRARY','STAGE','SCRATCH'):
@@ -49,6 +52,11 @@ with tempfile.TemporaryDirectory() as tmp:
             sock.bind(('127.0.0.1',0));sock.listen()
             call('save',400,revision=rev,changes={'PORT':str(sock.getsockname()[1])})
         assert call()['revision']==rev
+        # Re-entering the original key must count as explicit confirmation.
+        call('save',400,revision=rev,changes={'EMBY':unavailable+':bad','EMBY_KEY':'SECRET-EMBY'})
+        call('save',400,revision=rev,changes={'EMBY':unavailable+'/next'})
+        rev=call('save',revision=rev,changes={'EMBY':unavailable+'/next','EMBY_KEY':'SECRET-EMBY'})['revision']
+        print('PASS changed endpoint requires explicit secret and accepts the same value')
         dest=Path(tmp)/'migrated'
         dest.mkdir(mode=0o700)
         port=free()

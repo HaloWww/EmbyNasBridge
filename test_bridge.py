@@ -12,7 +12,8 @@ class Fake(BaseHTTPRequestHandler):
     fail=False
     refresh=[]
     scoped=[]
-    segments={'771':[dict(Id='a',Name='scene',StartMs=1000,EndMs=2300,Order=1)]}
+    segments={'771':[dict(Id='a',Name='scene',StartMs=1000,EndMs=2300,Order=1),
+                     dict(Id='b',Name='copy',StartMs=1000,EndMs=2300,Order=2)]}
     def log_message(self,*a): pass
     def do_GET(self):
         p=urlsplit(self.path)
@@ -90,6 +91,13 @@ with TemporaryDirectory() as d:
     pixels=probe.start()
     real_move=b.try_move
     b.try_move=lambda *args:False
+    first=Fake.segments['771'][0]
+    for snapshot in [dict(Segments=[]),dict(Revision='v'),dict(Revision='v',Segments=[first,first]),
+                     dict(Revision='v',Segments=[dict(first,EndMs=0)])]:
+        try:b.checked_clips(snapshot)
+        except Stop:pass
+        else:raise AssertionError('invalid snapshot accepted')
+    print('PASS invalid revision, duplicate ID and invalid time rejected')
     b.next_probe=time.time()+3600
     def post(route,**p):
         r=requests.post(base+'/'+route,json=p,headers={'Authorization':'Bearer '+env['TOKEN']},timeout=5)
@@ -105,6 +113,18 @@ with TemporaryDirectory() as d:
         assert post('status',code=c,refresh=True)['count']==1
         assert not post('status',code='YMDD-504')['count']
     print('PASS status and refresh bypass catalog; dedup search hits and reject longer codes')
+    # The scraper mirrors genre names to tags even for an ordinary release.
+    Fake.items[1].update(Genres=['LTX破解'],Tags=['LTX破解'])
+    assert post('status',code=c)==dict(count=1,versions=['普通版'],ltx=False)
+    assert b.matches(c)[0]['ltx'] is False
+    Fake.items[1]['Tags'].append('LTX')
+    assert post('status',code=c)['ltx']
+    Fake.items[1].update(Tags=['LTX破解'],Genres=[])
+    assert post('status',code=c)['ltx']  # unconfirmed tag: keep the overwrite guard
+    Fake.items[1].update(Tags=[],MediaSources=[dict(Name='普通版'),dict(Name='TEST-101-LTX')])
+    assert set(post('status',code=c)['versions'])=={'普通版','LTX'}
+    Fake.items[1]['MediaSources']=[]
+    print('PASS metadata availability genre vs explicit LTX version and mixed sources')
     Fake.items[1]['Path']='/films/TEST-101-LTX/movie.mp4'
     assert post('status',code=c,refresh=True)['ltx']
     Fake.items.pop()
@@ -152,6 +172,11 @@ with TemporaryDirectory() as d:
     assert b.verify_item(z)['id']=='78'
     b.cycle()
     assert not backup.exists()
+    # Losing the index after the first check must still preserve the download.
+    saved=Fake.items.pop()
+    b.cycle()
+    assert z in Fake.rows and post('tasks')[0]['phase']=='cleanup'
+    Fake.items.append(saved)
     b.cycle()
     assert z not in Fake.rows and a in Fake.rows
     assert post('tasks')[0]['phase']=='done'
@@ -318,6 +343,13 @@ with TemporaryDirectory() as d:
     assert backup.exists()
     Fake.items=[indexed('871','TEST-771',prior/'TEST-771-LTX.mkv',3)]
     Fake.items[0]['RunTimeTicks']=50000000
+    # A target edit is a real conflict. The source itself may have repeated time ranges.
+    Fake.segments['871']=[dict(Fake.segments['771'][0],Id='local')]
+    b.cycle()
+    assert '片段有冲突' in post('tasks')[0]['error'] and (backup/ordinary.name).exists()
+    assert Fake.segments['871'][0]['Id']=='local'
+    Fake.segments['871']=Fake.segments['771'][:1]
+    post('retry',h=task['h'])
     unexpected=backup/'unexpected'
     unexpected.touch()
     b.cycle()
@@ -328,7 +360,7 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert not backup.exists() and not incoming.exists() and post('tasks')[0]['phase']=='done'
     assert (prior/'TEST-771-LTX.mkv').read_bytes()==b'ltx'
-    assert len(Fake.segments['871'])==1
+    assert len(Fake.segments['871'])==2
     print('PASS revision guarded segment migration and idempotent retry')
     print('PASS requeue skipped, stale Emby and unexpected file guard, verified retirement')
     qdir=prior.parent/'TEST-772'
@@ -575,6 +607,34 @@ with TemporaryDirectory() as d:
         cli.best_cover(client,cli.Movie(code='TEST-888',originals=['https://sample/hd','https://sample/wrong']),art)
     with Image.open(art) as selected:assert selected.size==(1500,1000)
     print('PASS prefer higher resolution, reject different image')
+    Fake.items=[]
+    env['REMOVE_QB_AFTER_IMPORT']='yes'
+    h='9'*40
+    post('add',code='TEST-990',src='JavDB',magnet='magnet:?xt=urn:btih:'+h)
+    finish(h)
+    b.cycle()
+    assert h in Fake.rows and post('tasks')[0]['phase']=='indexing'
+    movie=b.lib/'TEST-990/TEST-990.mp4'
+    Fake.items=[indexed('990','TEST-990',movie,4096)]
+    b.cycle()
+    assert post('tasks')[0]['phase']=='cleanup'
+    movie.write_bytes(b'X'*4096)
+    b.cycle()
+    assert h in Fake.rows and post('tasks')[0]['error']
+    print('PASS qB ordinary cleanup waits for Emby; same-length changed library file blocks deletion')
+    folder=Path(d)/'recover-inbox'
+    folder.mkdir()
+    env.update(WATCH_DIR=str(folder),WATCH_LTX='yes')
+    b.try_move=real_move
+    Fake.items=[]
+    with patch('bridge.exchange',side_effect=crash_before_publish):
+        try:run_local('TEST-826')
+        except KeyboardInterrupt:pass
+        else:raise AssertionError('expected simulated crash')
+    Fake.items=[indexed('826','TEST-826','/movies/TEST-826/TEST-826-LTX.mp4',4)]
+    b.cycle()
+    assert (folder/'TEST-826.mp4').read_bytes()==b'file' and post('tasks')[0]['phase']=='skipped'
+    print('PASS recover moved source before duplicate skip')
     probe.stop()
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')
