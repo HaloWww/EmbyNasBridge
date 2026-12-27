@@ -14,8 +14,9 @@ class Thunder:
         self.app=app
         self.env=env
         self.lock=threading.Lock()
+        self.committed=threading.Condition(self.lock)
         self.writer=threading.Lock()
-        self.inflight=threading.BoundedSemaphore(2)
+        self.inflight=threading.BoundedSemaphore(3)
         self.last=None
         key=app.state/'thunder.key'
         self.key=key.read_text().strip() if key.exists() else ''
@@ -136,7 +137,7 @@ class Thunder:
             folder.rmdir()
         return 'done'
 
-    def dispatch(self,p,data):
+    def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
         self.last=time.monotonic()
         if p['op']=='verify':
@@ -245,7 +246,7 @@ class Thunder:
             if data:
                 require(p['op']=='chunk' and i==p['index'] and offset==p['offset'])
                 require(len(data)==min(limit,f['size']-offset))
-                require(hashlib.sha256(data).hexdigest()==p['digest'])
+                require((received_digest or hashlib.sha256(data).hexdigest())==p['digest'])
                 if shutil.disk_usage(folder).free<=len(data)+reserve:
                     db.execute("UPDATE thunder_jobs SET detail='错误：接收盘空间不足，已暂停写入' WHERE h=?",(h,))
                     raise ValueError('space')
@@ -265,7 +266,8 @@ class Thunder:
                 if pct!=row['pct']:db.execute('UPDATE thunder_jobs SET pct=? WHERE h=?',(pct,h))
             if offset<f['size']:
                 response=dict(index=i,offset=offset,size=min(MAX,f['size']-offset))
-                if limit==BATCH:response['batchSize']=min(BATCH,f['size']-offset)
+                if limit==BATCH:
+                    response.update(batchSize=min(BATCH,f['size']-offset),window=3)
                 return response
             os.rename(temp,dest)
             pos+=offset
@@ -283,6 +285,21 @@ class Thunder:
         self.app.wake.set()
         return dict(done=True)
 
+    def wait_for_previous(self,p):
+        # Only the next two batches of the same file may arrive early. Re-read
+        # state after waking; dispatch verifies the original claim and file identity.
+        if p.get('window') not in (2,3) or not p.get('offset'):return
+        require(p.get('batch') is True and type(p['offset'])==int and type(p['index'])==int)
+        row=self.row(p['h'])
+        require(row and row['nonce']==p['nonce'] and not row['ready'] and row['tid']==p['tid'])
+        files=json.loads(row['files'])
+        require(0<=p['index']<len(files) and 0<p['offset']<files[p['index']]['size'])
+        part=self.folder(p['h'])/('.part-'+str(p['index']))
+        def position():
+            return part.lstat().st_size if part.exists() else 0
+        if p['offset']-position() in range(BATCH,p['window']*BATCH,BATCH):
+            require(self.committed.wait_for(lambda:position()==p['offset'],timeout=10))
+
     def handle(self,api):
         status=400
         guarded=False
@@ -297,24 +314,42 @@ class Thunder:
             require(len(self.key)==64 and hmac.compare_digest(self.key,p.pop('key','')))
             limit=BATCH if p.get('op')=='chunk' and p.get('batch') is True else MAX
             require(n-len(header)<=limit)
-            if n>MAX:
+            if n>MAX or p.get('op')=='chunk':
                 guarded=self.inflight.acquire(timeout=1)
                 require(guarded)
-            data=api.rfile.read(n-len(header))
-            require(len(data)==n-len(header))
-            with self.lock:
+            # Hash as bytes arrive; do not touch the disk until the full
+            # authenticated request and its checksum have been validated.
+            data=bytearray(n-len(header))
+            view=memoryview(data)
+            digest=hashlib.sha256()
+            while view:
+                count=api.rfile.readinto(view[:262144])
+                require(count)
+                digest.update(view[:count])
+                view=view[count:]
+            with self.committed:
                 if p.get('op')=='chunk':
+                    self.wait_for_previous(p)
                     if not self.writer.acquire(timeout=1):raise ValueError('writer busy')
-                    try:out=self.dispatch(p,data)
+                    try:out=self.dispatch(p,data,received_digest=digest.hexdigest())
                     finally:self.writer.release()
+                    self.committed.notify_all()
                 else:out=self.dispatch(p,data)
             status=200
         except (ValueError,KeyError,TypeError,IndexError,OSError,AttributeError):pass
         finally:
             if guarded:self.inflight.release()
         body=json.dumps(out).encode()
+        # Keep only successful transfer connections alive. Other endpoints
+        # retain their original close semantics, as do malformed requests.
+        reuse=(status==200 and p.get('op')=='chunk' and api.request_version=='HTTP/1.1'
+               and api.headers.get('Connection','').lower()!='close' and not out.get('done'))
+        if reuse:
+            api.protocol_version='HTTP/1.1'
+            api.close_connection=False
         api.send_response(status)
         api.send_header('Content-Type','application/json')
         api.send_header('Content-Length',str(len(body)))
         api.end_headers()
         api.wfile.write(body)
+        if reuse:del api.protocol_version

@@ -35,3 +35,22 @@ sandbox.api=async p=>{
  assert.equal(deleted,1);
  console.log('PASS ED2K alias, ownership, changed files and duplicate cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1});
+
+const multi=[
+ {name:'a.mp4',size:13890047,status:'done',i:0},
+ {name:'other.mkv',size:15089082,status:'done',i:1},
+ {name:'main.MP4',size:1523074778,status:'done',i:2},
+ {name:'main.srt',size:414,status:'done',i:3}
+];
+assert.equal(sandbox.chooseFiles(multi,null)[0].i,2);
+assert.equal(sandbox.chooseFiles(multi,null).length,1);
+assert.equal(sandbox.chooseFiles(multi.slice(2),null).length,2);
+assert.equal(sandbox.chooseFiles(multi,ed2k).length,4);
+assert.equal(sandbox.chooseFiles([...multi,multi[2]],null).length,0);
+assert.equal(sandbox.chooseFiles([...multi,{...multi[2],size:2e9,download:false}],null).length,0);
+const root='T:\\Downloads\\'+h;
+assert(sandbox.inTaskFolder(root+'\\BT',root,true));
+for(const suffix of ['a','\\..','\\a\\b','\\a:stream','\\foo.'])
+ assert(!sandbox.inTaskFolder(root+suffix,root,true));
+assert(!sandbox.inTaskFolder(root+'\\BT',root,false));
+console.log('PASS largest video, original index, tie, unselected, ED2K and folder boundaries');

@@ -35,6 +35,26 @@ async function pull(id,i,offset,size){
   return bytes;
   }finally{clearTimeout(timer)}
 }
+function inTaskFolder(actual,root,bt){
+  if(typeof actual!=='string')return false;
+  const dir=actual.replace(/[\\/]+$/,'').replace(/\//g,'\\').toLowerCase();
+  root=root.toLowerCase();
+  if(dir===root)return true;
+  // Multi-file torrents may report the BT folder under our dedicated hash.
+  const child=dir.slice(root.length+1);
+  return bt&&dir.startsWith(root+'\\')&&!!child&&!/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(child);
+}
+function chooseFiles(list,expected){
+  const video=/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i;
+  const videos=list.filter(f=>video.test(f.name));
+  if(expected||videos.length<2)return list;
+  // Keep the original Thunder index. Never substitute a completed trailer
+  // for an unfinished main file or guess between equal-sized candidates.
+  if(videos.some(f=>!Number.isSafeInteger(f.size)||f.size<=0))return [];
+  videos.sort((a,b)=>b.size-a.size);
+  if(videos[0].size===videos[1].size||videos[0].download===false)return [];
+  return [videos[0]];
+}
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
   const slot='claim-'+p.nonce;
@@ -70,7 +90,7 @@ async function job(p){
   }
   const d=await xunlei.tasks.detail({id:p.tid});
   if(!d.meta?.opts?.path && d.status!=='error' && d.status!=='done')return api({...p,op:'progress',pct:0});
-  if(!d.meta?.opts?.path || d.meta.opts.path.replace(/[\\/]+$/,'').toLowerCase()!==path.toLowerCase()||d.status==='error'){
+  if(!d.meta?.opts?.path || !inTaskFolder(d.meta.opts.path,path,!p.ed2k)||d.status==='error'){
     return api({...p,op:'error'});
   }
   if(d.status!=='done'){
@@ -79,21 +99,22 @@ async function job(p){
     return api({...p,op:'progress',pct});
   }
   const expected=p.ed2k?decodeURIComponent(p.ed2k.split('|')[2]):null;
-  const files=d.meta.res.files.map((f,i)=>{
+  const candidates=d.meta.res.files.map((f,i)=>{
     const alias=expected&&d.meta.res.files.length===1&&f.name==='index.html'&&
       Number(p.ed2k.split('|')[3])===f.size;
-    return {name:alias?expected:f.name,original:f.name,size:f.size,i,status:f.status};
+    return {name:alias?expected:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download};
   })
       .filter(f=>/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm|srt|ass|ssa|vtt|sub|idx)$/i.test(f.name));
+  const files=chooseFiles(candidates,expected);
   if(files.filter(f=>/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i.test(f.name)).length!==1||
      files.length>32||files.some(f=>f.status!=='done'||!f.size||/[\\/]/.test(f.name))){
-    log('Unexpected files '+JSON.stringify(d.meta.res.files).slice(0,230));
+    log('Unexpected files '+String(d.meta.res.files.length));
     return api({...p,op:'error'});
   }
   await api({...p,op:'plan',files});
   let q=await api({...p,op:'next',batch:true});
-  // The NAS is the only authority for the next offset. Keep uploads serial;
-  // overlap local reads with the preceding window, never two NAS writes.
+  // A v2 NAS can receive adjacent ranges while committing the previous
+  // one. Never speculate across files or retry from a client-side position.
   const block=4194304;
   const started=Date.now();
   let sent=0;
@@ -107,29 +128,52 @@ async function job(p){
     const f=files[index];
     if(!f||!Number.isSafeInteger(offset)||offset<0||offset>=f.size)throw Error('Invalid slice');
     let start=offset,pending=readWindow(f,start);
-    while(start<f.size){
-      let result=await pending;
-      if(result.error&&span>block&&f.size-start>block){
-        span=block;
-        result=await readWindow(f,start);
+    const queue=[];
+    async function confirm(){
+      const {reply,pos,size}=queue.shift();
+      const {answer,error}=await reply;
+      if(error)throw error;
+      if(pos+size<f.size&&(answer.done||answer.index!==index||answer.offset!==pos+size))
+        throw Error('Unexpected NAS acknowledgement');
+      q=answer;
+      sent+=size;
+      const rate=(sent/1000/Math.max(1,Date.now()-started)).toFixed(1);
+      log('NAS transfer '+Math.floor(100*(pos+size)/f.size)+'% | '+rate+' MB/s');
+    }
+    try{
+      while(start<f.size){
+        let result=await pending;
+        if(result.error&&span>block&&f.size-start>block){
+          span=block;
+          result=await readWindow(f,start);
+        }
+        if(result.error)throw result.error;
+        const end=start+result.bytes.byteLength;
+        pending=end<f.size?readWindow(f,end):null;
+        for(let pos=start;pos<end;){
+          const batch=span>block&&q.batchSize!==undefined;
+          const window=batch&&[2,3].includes(q.window)?q.window:1;
+          const size=Math.min(batch?span:block,f.size-pos);
+          while(queue.length>=window)await confirm();
+          const previous=queue[queue.length-1];
+          if(q.done||q.index!==index||(!previous&&(q.offset!==pos||(batch?q.batchSize:q.size)!==size))||
+             (previous&&(q.offset!==queue[0].pos||pos!==previous.pos+previous.size||previous.size!==span)))
+            throw Error('Unexpected NAS offset');
+          const data=new Uint8Array(result.bytes,pos-start,size);
+          const sum=await digest(data);
+          const reply=api({...p,op:'chunk',batch,window,index,offset:pos,digest:sum},data)
+            .then(answer=>({answer}),error=>({error}));
+          queue.push({reply,pos,size});
+          if(queue.length>=window)await confirm();
+          pos+=size;
+        }
+        start=end;
       }
-      if(result.error)throw result.error;
-      const end=start+result.bytes.byteLength;
-      pending=end<f.size?readWindow(f,end):null;
-      for(let pos=start;pos<end;){
-        const batch=span>block&&q.batchSize!==undefined;
-        const size=Math.min(batch?span:block,f.size-pos);
-        if(q.done||q.index!==index||q.offset!==pos||(batch?q.batchSize:q.size)!==size)
-          throw Error('Unexpected NAS offset');
-        const data=new Uint8Array(result.bytes,pos-start,size);
-        log('NAS transfer '+Math.floor(100*pos/f.size)+'%');
-        q=await api({...p,op:'chunk',batch,index,offset:pos,digest:await digest(data)},data);
-        pos+=size;
-        sent+=size;
-        const rate=(sent/1000/Math.max(1,Date.now()-started)).toFixed(1);
-        log('NAS transfer '+Math.floor(100*pos/f.size)+'% | '+rate+' MB/s | '+(batch?'32':'4')+' MiB mode');
-      }
-      start=end;
+      while(queue.length)await confirm();
+    }finally{
+      // On disconnect let outstanding requests settle before asking the NAS
+      // for its durable offset. A failed acknowledgement is not permission to replay.
+      await Promise.all(queue.map(entry=>entry.reply));
     }
   }
 }

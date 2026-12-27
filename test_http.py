@@ -1,7 +1,9 @@
 from types import SimpleNamespace
+import hashlib,json,urllib.request,urllib.error,concurrent.futures
+import thunder
 import sqlite3,tempfile,secrets,threading,subprocess
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler,HTTPServer
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from thunder import Thunder
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
@@ -19,10 +21,45 @@ with tempfile.TemporaryDirectory() as tmp:
     t.dispatch(dict(op='poll'),None)
     t.assign(h)
     db.execute("insert into tasks values(?,'waiting','')",(h,))
-    with HTTPServer(('127.0.0.1',0),Handler) as http:
+    with ThreadingHTTPServer(('127.0.0.1',0),Handler) as http:
         threading.Thread(target=http.serve_forever,daemon=True).start()
         subprocess.run(['node','test_agent.cjs','http://127.0.0.1:'+str(http.server_port)+'/thunder',key,h],check=True,timeout=20)
+        # Deterministic out-of-order delivery with small isolated test batches.
+        thunder.MAX=1024
+        thunder.BATCH=8192
+        h='f'*40
+        t.assign(h)
+        db.execute("insert into tasks values(?,'waiting','')",(h,))
+        job=t.dispatch(dict(op='poll'),None)
+        job.update(tid='422',op='progress',pct=100)
+        t.dispatch(job,None)
+        t.dispatch(dict(job,op='plan',files=[dict(name='order.mp4',size=24576)]),None)
+        def send(i,bad=False):
+            data=bytes([i+1])*8192
+            header=dict(job,key=key,op='chunk',batch=True,window=3,index=0,offset=i*8192,
+                        digest='0'*64 if bad else hashlib.sha256(data).hexdigest())
+            req=urllib.request.Request('http://127.0.0.1:'+str(http.server_port)+'/thunder',
+                data=json.dumps(header).encode()+b'\n'+data,headers={'Connection':'close'})
+            with urllib.request.urlopen(req,timeout=15) as r:return json.load(r)
+        try:send(0,True)
+        except urllib.error.HTTPError as err:assert err.code==400
+        else:raise AssertionError('corrupt upload accepted')
+        assert not (t.folder(h)/'.part-0').exists()
+        early=threading.Event()
+        original=t.wait_for_previous
+        def observe(p):
+            if p['offset']==16384:early.set()
+            return original(p)
+        t.wait_for_previous=observe
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            last=pool.submit(send,2)
+            assert early.wait(3)
+            middle=pool.submit(send,1)
+            assert send(0)['offset']==8192
+            assert middle.result()['offset']==16384 and last.result()['done']
+        assert (t.folder(h)/'order.mp4').read_bytes()==b''.join(bytes([i])*8192 for i in (1,2,3))
+        print('PASS corrupted first batch rejected and out-of-order arrivals serialized')
         http.shutdown()
-    assert (t.folder(h)/'ABC-123.mp4').read_bytes()==b'A'*33554465
-    assert (t.folder(h)/'ABC-123.zh.srt').read_bytes()==b'B'*41
+    assert (t.folder('c'*40)/'ABC-123.mp4').read_bytes()==b'A'*33554465
+    assert (t.folder('c'*40)/'ABC-123.zh.srt').read_bytes()==b'B'*41
     print('HTTP round trip OK')

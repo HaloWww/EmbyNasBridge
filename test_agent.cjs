@@ -45,5 +45,53 @@ vm.runInNewContext(agent,sandbox);
  assert.equal(received,total);
  assert.equal(reads,2);
  console.log('PASS 10 sequential uploads from 2 contiguous reads');
+ const span=32*1024*1024;
+ for(const fallback of [false,true]){
+   const length=span*3+57;
+   files[0].size=length;
+   let position=0,active=0,peak=0,release;
+   const gate=new Promise(resolve=>{release=resolve});
+   const realFetch=sandbox.fetch;
+   sandbox.fetch=async (url,opts)=>{
+     if(fallback&&opts.headers.Range==='bytes='+2*span+'-'+(3*span-1))throw Error('range limit');
+     return realFetch(url,opts);
+   };
+   const next=()=>position===length?{done:true}:{index:0,offset:position,window:3,
+     size:Math.min(4194304,length-position),batchSize:Math.min(span,length-position)};
+   sandbox.api=async (p,data)=>{
+     if(p.op==='plan')return {};
+     if(p.op==='next')return next();
+     assert.equal(p.offset,position);
+     active++;peak=Math.max(peak,active);
+     position+=data.byteLength;
+     const result=next();
+     if(active===(fallback?2:3))release();
+     await gate;
+     active--;
+     return result;
+   };
+   const watchdog=setTimeout(()=>{throw Error('missing concurrent uploads')},5000);
+   try{await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'})}finally{clearTimeout(watchdog)}
+   assert.equal(position,length);assert(peak<=3&&peak>=2);
+   assert.equal(active,0);
+   sandbox.fetch=realFetch;
+ }
+ console.log('PASS bounded pipeline and 4 MiB fallback');
+ files.splice(0,files.length,...['ad.mp4','banner.txt','main.mkv','small.mp4','page.html'].map(
+   (name,i)=>({name,status:'done',size:[13,99,51,15,1][i]})));
+ let pulled=[];
+ sandbox.xunlei.tasks.file.access=async({fileIndex})=>{pulled.push(fileIndex);return {url:'mock:'+fileIndex}};
+ sandbox.api=async(p,data)=>{
+   if(p.op==='plan'){assert.deepEqual(Array.from(p.files,f=>f.name),['main.mkv']);return {}}
+   if(p.op==='next')return {index:0,offset:0,size:51};
+   assert.equal(p.op,'chunk');assert.equal(p.index,0);assert.equal(data.length,51);return {done:true};
+ };
+ await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
+ assert.deepEqual(pulled,[2]);
+ files[2].status='wait';
+ sandbox.api=async p=>{assert.equal(p.op,'error')};
+ await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
+ assert.deepEqual(pulled,[2]);
+ console.log('PASS 5-file torrent, read only the largest video, reject unfinished main');
  console.log('One task, resumed after interruption at 32 MiB, video + subtitle passed')
 })().catch(e=>{console.error(e);process.exitCode=1});
