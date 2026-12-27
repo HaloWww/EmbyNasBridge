@@ -39,6 +39,12 @@ class Tests(unittest.TestCase):
         self.assertRaises(ValueError, configure, self.api, '/movies', 'scheduled', '1')
         self.assertFalse(self.posts)
 
+    def test_weekly(self):
+        self.tasks[0]['Triggers']=[{'Type':'WeeklyTrigger'}]
+        self.assertEqual(configure(self.api,'/movies','scheduled','1'),(False,True))
+        self.tasks.clear()
+        self.assertEqual(configure(self.api,'/movies','check','1'),(False,False))
+
     def test_verify(self):
         def ignored(path, data=None):
             if data is None:

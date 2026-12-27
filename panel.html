@@ -31,7 +31,8 @@ const groups=[
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
 ['刮削','NAS 独立运行，先查公开页面。需要登录时使用已保存的 Cookie，更新后自动重试积压任务。',{JAVDB_COOKIE:'JavDB Cookie',PROBE_HOURS:'登录检查间隔（小时）',CACHE_DAYS:'元数据缓存（天）'}],
-['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}]];
+['服务与安全','改地址或令牌后须更新油猴连接。管理密码和 API 令牌应不同。',{BIND:'监听 IPv4 地址',PORT:'服务端口',TOKEN:'油猴 API 令牌',PANEL_KEY:'管理密码'}],
+['配置变更','最近 500 条面板保存及预览切换记录。敏感内容不显示；Emby 自身或命令行所做的改动不在此列。',{}]];
 const tips={
  WATCH_DIR:'填 NAS 上独立文件夹的完整路径，不能和下载目录、媒体库重叠。服务需要读写权限。同盘直接移动视频，无需额外空间存放视频副本。不会移动字幕、图片或文件夹。',
  WATCH_NORMAL_DIR:'填一个已建好的独立 NAS 目录，含子目录。这里始终按普通版处理，即使文件名带 LTX。已有 LTX 时，普通 4K 自动并存；其他同番号默认跳过并保留源文件，可点独立并存。两个目录共用下方时间设置。',
@@ -138,7 +139,7 @@ function bindCookie(box,x){
  schedule();
 }
 async function previewSwitch(box){
- const btn=make('button','读取中…'),status=make('span',''),help=make('small','开启：入库时生成，可能拖慢后续影片。关闭：只在 Emby 每日计划任务中生成。确认后立即生效，影响该库所有目录。');
+ const btn=make('button','读取中…'),status=make('span',''),help=make('small','开启：入库时生成，可能拖慢后续影片。关闭：只在 Emby 定时任务中生成。确认后立即生效，影响该库所有目录。');
  btn.type='button';btn.disabled=true;btn.setAttribute('role','switch');btn.setAttribute('aria-label','入库时生成预览缩略图');
  status.setAttribute('role','status');
  box.append(make('b','入库时生成预览缩略图　'),btn,status,make('br',''),help);
@@ -151,7 +152,7 @@ async function previewSwitch(box){
    btn.setAttribute('aria-checked',String(current.scan));
    btn.textContent=current.scan?'● 已开启':'○ 已关闭';
    btn.className=current.scan?'on':'';
-   status.textContent='　'+current.name+' · '+(current.scan?'入库时生成':'仅计划任务生成')+(current.changed?' · 已回读确认':'');
+   status.textContent='　'+current.name+' · '+(current.scan?'入库时生成':'仅计划任务生成')+(current.changed?' · 已回读确认':'')+(current.warning?' · ⚠ '+current.warning:'');
    btn.disabled=false;
   }catch(e){
    btn.textContent='状态未知';btn.removeAttribute('aria-checked');
@@ -181,6 +182,13 @@ function show(){
   if(!tab)el('log').append(make('p','上次登录检测：'+s.status+'　'+(s.checked?new Date(s.checked*1000).toLocaleString():'')));
  }
  if(name==='Emby'){const row=make('p','');el('log').append(row);previewSwitch(row)}
+ if(name==='配置变更'){
+  const history=make('pre','正在读取…');
+  el('log').append(history);
+  api('history').then(rows=>{
+   history.textContent=rows.map(x=>new Date(x.stamp*1000).toLocaleString()+'　'+x.detail).join('\n')||'暂无记录，从本次更新开始记录。';
+  }).catch(e=>history.textContent=e.message);
+ }
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab){
@@ -188,20 +196,32 @@ function show(){
   const stamp=make('small','正在读取实时状态…'),list=make('article',''),trace=make('details','');
   trace.id='trace';trace.append(make('summary','查看运行日志 · 最近 100 条'));
   const events=make('pre','');trace.append(events);
-  el('log').append(stamp,list,trace);
+  const find=make('input',''),prev=make('button','上一页'),next=make('button','下一页'),pageInfo=make('small','');
+  let page=0,search='';
+  find.type='search';find.placeholder='按番号筛选';find.setAttribute('aria-label','按番号筛选');
+  find.oninput=()=>{page=0;search=find.value.trim()};
+  prev.onclick=()=>{page=Math.max(0,page-1)};
+  next.onclick=()=>{page++;next.disabled=true};
+  el('log').append(find,prev,pageInfo,next,make('br',''),stamp,list,trace);
   let last='',filter='',filterName='';
   async function poll(){
    if(!stamp.isConnected)return;
    try{
     const selected=filter;
-    const data=await api('live',{h:selected});
+    const requested=page,query=search;
+    const data=await api('live',{h:selected,page,search});
     if(!stamp.isConnected)return;
+    if(requested!==page||query!==search){setTimeout(poll,50);return}
+    page=data.page||0;
+    const total=data.total??data.tasks.length;
+    pageInfo.textContent=' 第 '+(page+1)+' / '+Math.max(1,Math.ceil(total/20))+' 页 · 共 '+total+' 项 ';
+    prev.disabled=!page;next.disabled=(page+1)*20>=total;
     stamp.textContent='每 2 秒更新 · '+new Date(data.now*1000).toLocaleTimeString()+'　'+data.watch;
     if(selected===filter){
      trace.firstChild.textContent='查看运行日志 · '+(filterName||'全部任务')+'（最近 100 条）';
      events.textContent=data.events.map(x=>new Date(x.stamp*1000).toLocaleString()+'  '+({error:'错误',warn:'等待',info:'进度',skip:'跳过'}[x.level]||x.level)+'  '+x.code+'  '+x.detail).join('\n')||'暂无记录，日志从本次升级开始。';
     }
-    const snapshot=JSON.stringify([data.tasks,data.disks]);
+    const snapshot=JSON.stringify([data.tasks,data.disks,data.running]);
     if(snapshot!==last){
      last=snapshot;list.replaceChildren();
      const all=make('button','全部日志');
@@ -239,6 +259,9 @@ function show(){
      line.append(button);
    }
    if(t.phase==='skipped'&&t.mode==='inbox')offer('keep-both','独立并存','保留已有版本，新建独立目录。成功后移走导入源视频。');
+   if(t.phase==='cleanup'&&t.error&&t.mode!=='inbox')offer('keep-download','保留下载副本并结束','重新确认 Emby 已收录后结束本任务，不删除 qB 任务或下载文件。');
+   if(t.h===data.running)line.append(make('b','　执行中'));
+   if(t.error==='无归属记录的临时文件，保留待核对')offer('quarantine','隔离断点并重试','把无法认领的临时文件移到同盘隔离区，不删除。源文件将重新处理。');
    if(t.partial!=null){
      line.append(make('small','暂存 '+(t.partial/1073741824).toFixed(2)+' GiB '));
      if(t.phase==='cancelled')offer('discard','清理断点','核对源视频后只清理本任务的临时文件。');
@@ -308,31 +331,41 @@ el('login').onsubmit=async e=>{e.preventDefault();key=el('password').value;try{a
 el('exit').onclick=()=>location.reload();
 el('reload').onclick=()=>{if(!Object.keys(changes).length||confirm('丢弃未保存的内容？'))read().catch(e=>msg(e.message,true))};
 el('save').onclick=async()=>{
- if(!Object.keys(changes).length)return msg('没有修改');
- if((changes.WATCH_DIR||changes.WATCH_NORMAL_DIR)&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
- if(changes.WATCH_LTX==='yes'&&!confirm('仅把原导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
- if(changes.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。4K 和清晰度不明的原版与 LTX 并存。其他被替换的原版及配套文件在收录后永久删除。'))return;
- if(changes.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
- if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
- const move=changes.BIND||changes.PORT;
+ const draft=Object.freeze({...changes}),revision=state.revision;
+ const edited=()=>revision!==state.revision||JSON.stringify(changes)!==JSON.stringify(draft);
+ if(!Object.keys(draft).length)return msg('没有修改');
+ if((draft.WATCH_DIR||draft.WATCH_NORMAL_DIR)&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
+ if(draft.WATCH_LTX==='yes'&&!confirm('仅把原导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
+ if(draft.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。4K 和清晰度不明的原版与 LTX 并存。其他被替换的原版及配套文件在收录后永久删除。'))return;
+ if(draft.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
+ if(!confirm('保存并生效：'+Object.keys(draft).join('、')+'？'))return;
+ const move=draft.BIND||draft.PORT;
  el('save').disabled=true;
  try{
- if(changes.JAVDB_COOKIE){
-  const value=changes.JAVDB_COOKIE;
+ if(draft.JAVDB_COOKIE){
+  const value=draft.JAVDB_COOKIE;
   let verdict=await api('check-cookie',{value});
   for(let attempt=0;attempt<24&&['busy','pending'].includes(verdict.status);attempt++){
     msg('正在核对 Cookie…');
     await new Promise(resolve=>setTimeout(resolve,700));
-    if(value!==changes.JAVDB_COOKIE)return msg('内容已变化，请重新保存',true);
+    if(edited())return msg('内容已变化，请重新保存',true);
     verdict=await api('check-cookie',{value});
   }
-  if(value!==changes.JAVDB_COOKIE)return msg('内容已变化，请重新保存',true);
+  if(edited())return msg('内容已变化，请重新保存',true);
   if(['format','invalid'].includes(verdict.status))return msg(verdict.message,true);
   if(['pending','busy'].includes(verdict.status))return msg('正在核对 Cookie，请检测结束后保存');
   if(verdict.status==='unknown'&&!confirm(verdict.message+'。仍要保存吗？'))return;
  }
- state=await api('save',{revision:state.revision,changes});if(changes.PANEL_KEY)key=changes.PANEL_KEY;
- changes={};show();msg('已保存并生效');if(move)location.assign('http://'+state.values.BIND+':'+state.values.PORT+'/')}
+
+ if(edited())return msg('设置在确认后发生变化，未保存，请重新确认',true);
+ const confirmed=['WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT'].filter(k=>draft[k]==='yes');
+ const latest=await api('save',{revision,changes:draft,confirmed});
+ if(draft.PANEL_KEY)key=draft.PANEL_KEY;
+ const dirty=edited();
+ state=latest;
+ for(const [k,val] of Object.entries(draft))if(changes[k]===val)delete changes[k];
+ show();msg(dirty?'已保存确认项，仍有待确认的改动':'已保存并生效');
+ if(move&&!dirty)location.assign('http://'+state.values.BIND+':'+state.values.PORT+'/')}
  catch(e){msg(e.message,true)}finally{el('save').disabled=false}
 };
 </script></html>

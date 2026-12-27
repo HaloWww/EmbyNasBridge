@@ -13,6 +13,12 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def has_schedule(tasks):
+    task=[t for t in tasks if t.get('Key')=='RefreshChapterImages']
+    return len(task)==1 and any(t.get('Type') in ('DailyTrigger','WeeklyTrigger','IntervalTrigger')
+        and t.get('Enabled',True) for t in task[0].get('Triggers') or [])
+
+
 def configure(api, target, mode, expected):
     def read():
         matches = [v for v in api('Library/VirtualFolders')
@@ -28,14 +34,14 @@ def configure(api, target, mode, expected):
         return opts
 
     old = read()
-    if mode != 'scan':
-        tasks = [t for t in api('ScheduledTasks') if t.get('Key') == 'RefreshChapterImages']
-        if len(tasks) != 1 or not any(t.get('Type') == 'DailyTrigger' for t in tasks[0].get('Triggers') or []):
-            raise ValueError('缺少每日预览任务')
-    if mode == 'check' or old[FLAG] == (mode == 'scan'):
-        return old[FLAG], False
-    if mode == 'scheduled' and any(t.get('State') != 'Idle' for t in api('ScheduledTasks')
-                                   if t.get('Key') in ('RefreshChapterImages', 'RefreshLibrary')):
+    if mode not in ('check','scan','scheduled'):raise ValueError('未知预览模式')
+    if mode == 'check':return old[FLAG], False
+    tasks=api('ScheduledTasks')
+    if mode=='scheduled' and not has_schedule(tasks):
+        raise ValueError('缺少有效的定时预览任务，未关闭入库生成')
+    if old[FLAG] == (mode == 'scan'):return old[FLAG], False
+    if any(t.get('State') != 'Idle' for t in tasks
+           if t.get('Key') in ('RefreshChapterImages', 'RefreshLibrary')):
         raise ValueError('媒体库扫描或预览任务正在运行，请稍后再试')
     if read() != old:
         raise ValueError('设置发生变化，未提交')
@@ -50,7 +56,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('library_id')
     p.add_argument('mode', nargs='?', default='check', choices=['check', 'scheduled', 'scan'])
-    p.add_argument('--config', type=Path, default=Path(__file__).resolve().parent.parent/'state'/'panel.json')
+    folder=Path(__file__).resolve().parent
+    if folder.name=='web-v04':folder=folder.parent
+    p.add_argument('--config', type=Path, default=folder.parent/'state'/'panel.json')
     args = p.parse_args()
     cfg = json.loads(args.config.read_text(encoding='utf8'))
     opener = build_opener(ProxyHandler({}), NoRedirect())

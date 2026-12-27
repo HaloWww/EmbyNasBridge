@@ -48,25 +48,43 @@ def enable(token):
         if not enabled and (not re.fullmatch('[A-Za-z0-9_@.!+-]{12,128}',admin) or admin in (key,token)):
             raise RuntimeError('请设置单独的面板密码')
         remote='/vol1/1000/MAIN-SSD/EmbyNasBridge/app'
+        stage='release-'+secrets.token_hex(8)
+        code=(HERE/'fnos_boot.py').read_text(encoding='utf8').split("if __name__==")[0]
+        digest=hashlib.sha256()
         with ssh.open_sftp() as f:
             f.chdir(remote)
-            try:f.mkdir('web-v04',0o700)
-            except OSError:
-                if f.normalize('web-v04')!=remote+'/web-v04':raise
-            for name in ['bridge.py','panel.py','panel.html','preview_mode.py']:
+            f.mkdir(stage,0o700)
+            for name in ('bridge.py','panel.py','panel.html','preview_mode.py'):
                 data=(HERE/name).read_bytes()
-                target='web-v04/'+name
-                tmp=target+'.'+secrets.token_hex(6)
-                with f.open(tmp,'wb') as w:w.write(data)
-                if f.open(tmp).read()!=data:raise RuntimeError('NAS 上传校验失败')
-                f.posix_rename(tmp,target)
-            cli='web-v04/scrape_cli.py'
-            try:f.symlink('../scrape_cli.py',cli)
-            except OSError:
-                if f.normalize(cli)!=remote+'/scrape_cli.py':raise
-        code=(HERE/'fnos_boot.py').read_text(encoding='utf8').split("if __name__==")[0]
-        code+="\nimport json\nprint('READY',flush=True)\nargs=json.loads(sys.stdin.readline())\ncheck()\ninstall(*args)\nactivate()\n"
-        inp,out,err=ssh.exec_command("sudo -k -S -p 'BRIDGE_AUTH:' /usr/bin/python3 -I -u -c "+shlex.quote(code),timeout=60)
+                digest.update(data)
+                target=stage+'/'+name
+                with f.open(target,'wx') as w:w.write(data)
+                with f.open(target,'rb') as w:
+                    if w.read()!=data:raise RuntimeError('NAS 上传校验失败')
+        prep=code+"\nprint(prepare_stage(base/'app'/"+repr(stage)+"))"
+        _,out,_=ssh.exec_command('/usr/bin/python3 -I -B -c '+shlex.quote(prep),timeout=30)
+        if out.read().decode().strip()!=digest.hexdigest():raise RuntimeError('暂存版本验证失败')
+        code+="\nimport json\nprint('READY',flush=True)\nargs=json.loads(sys.stdin.readline())\n"
+        if enabled:
+            code+="upgrade("+repr(stage)+","+repr(digest.hexdigest())+")\n"
+        else:
+            code+="""
+check()
+stage=base/'app'/"""+repr(stage)+"""
+live=base/'app/web-v04'
+existing=live.exists()
+if existing:exchange_release(stage,live)
+else:stage.rename(live)
+try:
+    install(*args)
+    activate()
+    ready('http://192.168.8.10:8765/',live,release_hash(live))
+except BaseException:
+    if existing:exchange_release(stage,live)
+    else:live.rename(stage)
+    raise
+"""
+        inp,out,err=ssh.exec_command("sudo -k -S -p 'BRIDGE_AUTH:' /usr/bin/python3 -I -u -c "+shlex.quote(code),timeout=240)
         ch=out.channel
         deadline=time.monotonic()+30
         prompt=b''

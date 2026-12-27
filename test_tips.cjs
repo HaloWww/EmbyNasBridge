@@ -62,6 +62,18 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  dom.confirm=()=>true;await toggle.onclick();assert.equal(toggle['aria-checked'],'true');
  assert.deepEqual(calls[1],{revision:'r',id:'7',before:false,scan:true});
  await toggle.onclick();assert.equal(toggle['aria-checked'],'false');
+ let finishCheck,submitted=false;
+ dom.fetch=async path=>{
+  if(path==='/settings/check-cookie')return {ok:true,json:()=>new Promise(r=>finishCheck=r)};
+  submitted=true;throw Error('stale draft submitted');
+ };
+ vm.runInNewContext("changes={JAVDB_COOKIE:'sid=sample'}",dom);
+ const saving=nodes.save.onclick();
+ await new Promise(resolve=>setImmediate(resolve));
+ vm.runInNewContext("changes.LTX_REPLACE='yes';changes.REMOVE_QB_AFTER_IMPORT='yes'",dom);
+ finishCheck({status:'valid'});await saving;
+ assert(!submitted && nodes.msg.textContent.includes('变化'));
+ console.log('PASS stale changes never submitted after cookie validation');
  console.log('PASS preview switch read, cancel, enable, disable');
  console.log('PASS cookie UI: malformed, pending, valid, non-echo, clear');
  console.log('PASS panel live progress and automatic completion update');

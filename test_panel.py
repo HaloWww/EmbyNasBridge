@@ -64,7 +64,7 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
                 return
             return Mock(json=lambda:value)
         with patch.dict(bridge.env,EMBY_LIBRARY='/movies'):
-            obj=Mock(revision='r',emby=fake)
+            obj=Mock(revision='r',emby=fake,read_env=bridge.env)
             def switch(**kw):return bridge.Bridge.preview_mode(obj,dict(revision='r',**kw))
             assert not switch()['scan'] and not writes
             for args in [dict(id='8',scan=True,before=False),dict(id='7',scan='yes',before=False),dict(id='7',scan=True,before=True)]:
@@ -93,6 +93,13 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         call('save',400,revision=rev,changes={'EMBY':unavailable+'/next'})
         rev=call('save',revision=rev,changes={'EMBY':unavailable+'/next','EMBY_KEY':'SECRET-EMBY'})['revision']
         print('PASS changed endpoint requires explicit secret and accepts the same value')
+        call('history',401,key=env['TOKEN'])
+        call('save',400,revision=rev,changes={'LTX_REPLACE':'yes'})
+        rev=call('save',revision=rev,changes={'LTX_REPLACE':'yes','QB_PASSWORD':'private-test'},confirmed=['LTX_REPLACE'])['revision']
+        history=call('history')
+        assert 'LTX_REPLACE: no → yes' in str(history) and 'private-test' not in str(history)
+        assert 'SECRET-EMBY' not in str(history)
+        print('PASS change history admin only, secret filtering and destructive opt-in')
         normal=Path(tmp)/'normal'
         normal.mkdir()
         (normal/'sub').mkdir()

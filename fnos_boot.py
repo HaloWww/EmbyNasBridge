@@ -38,6 +38,111 @@ UMask=0027
 WantedBy=multi-user.target
 """
 
+RELEASE=('bridge.py','panel.py','panel.html','preview_mode.py')
+
+def release_hash(folder):
+    import hashlib
+    if folder.is_symlink() or not folder.is_dir():raise RuntimeError('Invalid release directory')
+    digest=hashlib.sha256()
+    for name in RELEASE:
+        p=folder/name
+        if not p.is_file() or (p.is_symlink() and not (name=='preview_mode.py' and
+                p.resolve()==folder.parent/name)):raise RuntimeError('Invalid release file: '+name)
+        data=p.read_bytes()
+        if name.endswith('.py'):compile(data,name,'exec')
+        digest.update(data)
+    if (folder/'scrape_cli.py').resolve(strict=True)!=folder.parent/'scrape_cli.py':
+        raise RuntimeError('Invalid scraper link')
+    return digest.hexdigest()
+
+def prepare_stage(stage):
+    # Run unprivileged. Keep local helper directories and the existing scraper.
+    import shutil
+    live=stage.parent/'web-v04'
+    if stage.is_symlink() or live.is_symlink():raise RuntimeError('Invalid release path')
+    for p in live.iterdir() if live.exists() else []:
+        if p.name in RELEASE or p.name in ('__pycache__','scrape_cli.py'):continue
+        out=stage/p.name
+        if p.is_symlink():out.symlink_to(os.readlink(p))
+        elif p.is_dir():shutil.copytree(p,out,symlinks=True)
+        elif p.is_file():shutil.copy2(p,out)
+        else:raise RuntimeError('Unexpected local file')
+    (stage/'scrape_cli.py').symlink_to('../scrape_cli.py')
+    for n in RELEASE:
+        with (stage/n).open('rb') as f:os.fsync(f.fileno())
+    sync_directory(stage)
+    return release_hash(stage)
+
+def sync_directory(path):
+    fd=os.open(path,os.O_DIRECTORY|os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+def exchange_release(a,b):
+    import ctypes
+    fn=ctypes.CDLL(None,use_errno=True).renameat2
+    if fn(-100,os.fsencode(a),-100,os.fsencode(b),2):
+        raise OSError(ctypes.get_errno(),'Release exchange failed')
+
+def require_idle():
+    import sqlite3,json,contextlib
+    config=base/'state/panel.json'
+    cfg=json.loads(config.read_bytes()) if config.exists() else {}
+    state=Path(cfg.get('STATE',base/'state'))
+    with contextlib.closing(sqlite3.connect((state/'tasks.db').as_uri()+'?mode=ro',uri=True)) as db:
+        if db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','skipped','cancelled') LIMIT 1").fetchone():
+            raise RuntimeError('Pending jobs, no upgrade')
+    return 'http://'+cfg.get('BIND',params['BIND'])+':'+str(cfg.get('PORT',params['PORT']))+'/'
+
+def ready(url,folder,build):
+    import time
+    expected=(folder/'panel.html').read_bytes()
+    with requests.Session() as http:
+        http.trust_env=False
+        for _ in range(24):
+            try:
+                r=http.get(url,timeout=1,allow_redirects=False)
+                if r.status_code==200 and r.content==expected and (not build or r.headers.get('X-Bridge-Build')==build):
+                    return
+            except requests.RequestException:pass
+            time.sleep(.4)
+    raise RuntimeError('Live build did not pass verification')
+
+def upgrade(stage_name,want,old=None,legacy=False):
+    import fcntl
+    if not re.fullmatch('release-[a-f0-9]{16}',stage_name):raise RuntimeError('Invalid stage')
+    app=base/'app'
+    live,stage=app/'web-v04',app/stage_name
+    with unit.open('rb') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if ('ExecStart=/usr/bin/python3 -B '+str(live/'bridge.py')) not in unit.read_text().splitlines():
+            raise RuntimeError('Service uses different release')
+        previous=release_hash(live)
+        if (old and previous!=old) or release_hash(stage)!=want:raise RuntimeError('Release changed')
+        def ctl(action):subprocess.run(['systemctl',action,unit.name],check=True,timeout=90)
+        url=require_idle()
+        switched=False
+        ctl('stop')
+        try:
+            require_idle()
+            if release_hash(live)!=previous or release_hash(stage)!=want:raise RuntimeError('Concurrent update')
+            exchange_release(stage,live)
+            switched=True
+            sync_directory(app)
+            ctl('start')
+            ready(url,live,None if legacy else want)
+            if release_hash(live)!=want:raise RuntimeError('Unexpected online files')
+        except BaseException:
+            if switched:
+                ctl('stop')
+                exchange_release(stage,live)
+                sync_directory(app)
+            ctl('start')
+            ready(url,live,None)
+            if release_hash(live)!=previous:raise RuntimeError('Rollback mismatch')
+            raise
+        print('VERIFIED',want,'previous',previous,stage_name)
+
 def check():
     for p in paths.values():
         if not p.is_dir():
@@ -60,7 +165,7 @@ def install(token=None,key=None,admin=None):
     if any(p.exists() or p.is_symlink() for p in (unit,conf)) or subprocess.run(
             ['systemctl','cat',unit.name],capture_output=True).returncode == 0:
         raise SystemExit('Existing unit or environment file; refusing overwrite')
-    if not all((base/'app/web-v04'/name).is_file() for name in ('bridge.py','panel.py','panel.html','scrape_cli.py')):
+    if not all((base/'app/web-v04'/name).is_file() for name in ('bridge.py','panel.py','panel.html','preview_mode.py','scrape_cli.py')):
         raise SystemExit('Missing staged web release')
     token = token or getpass.getpass('Existing NAS Bridge token: ')
     key = key or getpass.getpass('Emby API key: ')

@@ -1,0 +1,288 @@
+"""Isolated regression suite with real SQLite and temporary Linux files."""
+import os,sys,tempfile,time,json,hashlib
+from pathlib import Path
+from unittest.mock import Mock,patch
+from contextlib import contextmanager
+
+import bridge as mod, panel
+from bridge import Bridge, Stop
+from types import SimpleNamespace as NS
+
+def response(x):return NS(json=lambda:x)
+@contextmanager
+def fixture():
+ with tempfile.TemporaryDirectory() as tmp:
+  root=Path(tmp)
+  keys=['STATE','SSD','LIBRARY','SCRATCH','WATCH_DIR','WATCH_NORMAL_DIR']
+  for n in keys:(root/n).mkdir()
+  settings={n:str(root/n) for n in keys}
+  settings.update(EMBY_KEY='fake',EMBY='http://127.0.0.1:1',ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY=str(root/'LIBRARY'),QB_SSD='/downloads',QB='http://127.0.0.1:1',RESERVE_GIB='0',REMOVE_QB_AFTER_IMPORT='yes',LTX_REPLACE='yes',WATCH_LTX='yes',WATCH_STABLE='10')
+  with patch.dict(os.environ,settings,clear=True),patch('bridge.remote',side_effect=AssertionError('network prohibited')):
+   b=Bridge()
+   b.next_scan=b.check_after=b.next_prune=b.next_probe=10**12
+   b.notify_library=Mock()
+   b.scrape=Mock(return_value=root/'STATE')
+   for n in mod.ART:(root/'STATE'/n).write_bytes(b'<movie><title>TEST-123</title><id>TEST-123</id></movie>' if n.endswith('.nfo') else b'image')
+   try:yield root,b
+   finally:b.db.close();b.lock.close()
+def scan(b):
+ b.scan()
+ b.observed={k:v-20 for k,v in b.observed.items()}
+ b.scan()
+def row(path,id='71'):
+ return dict(Id=id,Name='TEST-123',Path=str(path),MediaSources=[dict(Path=str(path),Size=path.stat().st_size)])
+def indexed(b,src):
+ b.emby=lambda *a,**kw:response({'Items':[row(src,'72')],'TotalRecordCount':1})
+def task(b):
+ return dict(b.db.execute('select * from tasks order by rowid desc limit 1').fetchone())
+
+# Real move/exchange/verify/retire, fake ffprobe and Emby.
+def overwrite(fault):
+ with fixture() as (root,b):
+  code='TEST-123';dest=b.lib/code;dest.mkdir()
+  old=dest/(code+'.mp4');old.write_bytes(b'original')
+  incoming=root/'WATCH_DIR'/(code+('-1' if fault=='split' else '')+'.mp4')
+  incoming.write_bytes(b'first disc only' if fault=='split' else b'incoming')
+  if fault=='split':(incoming.parent/'TEST-123-2.mp4').write_bytes(b'first disc only')
+  reads=[]
+  def probe(p):
+   reads.append(Path(p).read_bytes())
+   return (3840,2160) if reads[-1]==b'new-4K' else (1920,1080)
+  def emby(path,**kw):
+   if path=='Items':return response({'Items':[row(old)],'TotalRecordCount':1})
+   if path=='Library/VirtualFolders':return response([dict(Locations=[str(b.lib)])])
+   assert path=='SegmentLoop/State/71'
+   if fault=='swap':
+    other=root/'incoming-4K.mp4';other.write_bytes(b'new-4K');other.replace(old)
+   if fault=='404':raise Stop('接口 HTTP 404')
+   return response({'Revision':'rev','Segments':[]})
+  b.emby=emby
+
+  scan(b)
+  if fault=='split':
+   assert not b.db.execute('select * from tasks').fetchall()
+   assert old.exists() and incoming.exists()
+   print('PASS numeric split blocked');return
+  with patch.object(mod,'resolution',side_effect=probe):
+   b.cycle();t=task(b)
+   if fault in ('swap','404'):
+    assert t['error'] and incoming.exists(),t
+    assert old.read_bytes()==(b'new-4K' if fault=='swap' else b'original')
+    assert not (dest/'TEST-123-LTX.mp4').exists()
+    print('PASS retained both sources:',fault);return
+   assert t['phase']=='indexing',t
+   assert reads.count(b'original')==1
+   new=dest/'TEST-123-LTX.mp4'
+   backup=root/('.bridge-backup-'+t['h'])
+   indexed(b,new)
+   if fault=='post':
+    (backup/old.name).write_bytes(b'new-4K')
+    b.cycle()
+    assert task(b)['error'] and (backup/old.name).read_bytes()==b'new-4K'
+    print('PASS changed backup blocked');return
+   with patch.object(Path,'unlink',side_effect=OSError('interrupted')):
+    b.cycle()
+   assert task(b)['error'] and list(backup.glob('.retiring-*'))
+   b.db.execute("update tasks set error=''")
+   b.cycle()
+   assert task(b)['phase']=='done' and not backup.exists()
+   print('PASS interrupted cleanup resumed, original probed once')
+for mode in ('swap','split','404','post','restart'):overwrite(mode)
+for suffix in ['-1','-2','.CD.1','-CD_1','-part-2',' disc 01']:
+ assert not mod.filename_code('TEST-123'+suffix)
+# Files from completed qB job, exact id, wrong id in name; API stub records delete request only.
+with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
+ h='a'*40;folder=b.ssd/h;folder.mkdir()
+ video=folder/'OTHER-987.mp4';video.write_bytes(b'other movie')
+ sub=folder/'OTHER-987.srt';sub.write_bytes(b'subtitle')
+ b.db.execute("insert into tasks values(?, 'TEST-123','JavDB','new','waiting','')",(h,))
+ b.login=Mock();b.initial_hits=Mock(return_value=[])
+ deletes=[]
+ def qb(path,data=None,**kw):
+  if path=='torrents/files':return response([dict(name=f.name,size=f.stat().st_size,progress=1) for f in (video,sub)])
+  if path=='torrents/info':return response([dict(hash=h,save_path='/downloads/'+h,tags='nasbridge',progress=1,state='stalledUP')])
+  assert path=='torrents/delete'
+  deletes.append(data['deleteFiles'])
+ b.qb=qb
+ b.cycle()
+
+ assert '番号' in task(b)['error'] and not deletes and video.exists(),task(b)
+ video=video.rename(folder/'TEST-123.mp4')
+ sub=sub.rename(folder/'TEST-123.chs.srt')
+ b.db.execute("update tasks set error=''")
+ b.cycle()
+ more=b.lib/'TEST-123';final=more/'TEST-123.mp4'
+ assert final.read_bytes()==video.read_bytes()
+
+ assert (more/'TEST-123.zh-Hans.srt').read_bytes()==sub.read_bytes()
+ extra=folder/'unlisted.txt';extra.touch()
+ indexed(b,final);b.cycle();b.cycle()
+ assert not deletes and task(b)['error']
+ extra.unlink();b.db.execute("update tasks set error=''")
+ b.cycle()
+ assert deletes==['true'],task(b)
+ print('PASS wrong qB code blocked; subtitles verified; unknown file blocks cleanup')
+with fixture() as (root,b):
+ # Temporary outage while an early 4K candidate is indexed; unexpired empty catalog.
+ path=root/'WATCH_NORMAL_DIR'/'TEST-123.mp4';path.write_bytes(b'4k')
+ loc=b.lib/'TEST-123';loc.mkdir();ltx=loc/'TEST-123-LTX.mp4';ltx.write_bytes(b'ltx')
+ scan(b);b.catalog_items=[];b.catalog_until=time.monotonic()+80;indexed(b,ltx)
+ with patch.object(mod,'resolution',return_value=(3840,2160)):b.cycle()
+
+ assert task(b)['phase']=='indexing' and ltx.read_bytes()==b'ltx',task(b)
+ assert (b.target(task(b))/'TEST-123.mp4').read_bytes()==b'4k'
+ print('PASS stale negative cannot skip 4K coexistence')
+with fixture() as (root,b):
+ # FC2 alias in Emby title; other search terms in /status succeed.
+ code='FC2-1234567';h='e'*40;dest=b.lib/code;dest.mkdir()
+ f=dest/(code+'.mp4');f.write_bytes(b'video');(dest/'.bridge').write_text(h)
+ b.db.execute("insert into tasks values(?,?,'JavDB','inbox','indexing','')",(h,code))
+ b.db.execute("insert into inbox_copies values(?,?,?)",(h,f.name,b.identity(f)))
+ def alternate(path,params):
+  items=[dict(row(f),Name='FC2-PPV-1234567')] if params.get('SearchTerm')=='FC2-PPV-1234567' else []
+  return response({'Items':items,'TotalRecordCount':len(items)})
+ b.emby=alternate
+ assert b.status(code)['count']==1 and b.verify_item(h)['indexed']
+
+ print('PASS FC2 status and verification agree')
+with fixture() as (root,b):
+ for i in range(21):
+  b.db.execute("insert into tasks values(?,?,'LTX','inbox','local','')",(str(i),'TEST-'+str(i)))
+ b.step=Mock(return_value='indexing');b.cycle()
+ assert b.step.call_args.args[0]['h']=='0'
+ assert '0' in [x['h'] for x in panel.live(b,os.environ)['tasks']]
+
+ assert len(panel.live(b,os.environ,page=1)['tasks'])==1
+ assert panel.live(b,os.environ,search='TEST-20')['total']==1
+ print('PASS first job visible, paging and filter')
+with fixture() as (root,b):
+ b.emby=lambda name:response([dict(ItemId='1',Name='Test',Locations=[str(b.lib)],LibraryOptions={'EnableChapterImageExtraction':True,'ExtractChapterImagesDuringLibraryScan':True})] if name=='Library/VirtualFolders' else [dict(Key='RefreshChapterImages',Triggers=[],State='Idle')])
+
+ result=b.preview_mode({'revision':b.revision})
+ assert result['scan'] and result['warning']
+ print('PASS read actual preview state even without daily trigger')
+with fixture() as (root,b):
+ pages=[]
+ def paged(name,params):
+  if 'SearchTerm' in params:return response(dict(TotalRecordCount=0,Items=[]))
+  pages.append(params['StartIndex'])
+  return response(dict(TotalRecordCount=13322,Items=[dict(Id=i,Name='unrelated') for i in range(params['StartIndex'],min(13322,params['StartIndex']+params['Limit']))]))
+ b.emby=paged
+
+ assert not b.initial_hits('TEST-123') and not b.initial_hits('TEST-124')
+ assert len(pages)==27,len(pages)
+ print('PASS 13322 items, two initial checks share 27 full-library pages')
+# Misclassified subtitles use another parser than the video.
+bad='OTHER_987.srt'
+assert mod.filename_code(Path(bad).stem)=='OTHER-987'
+
+try:Bridge.subtitle_map(['TEST-123.mp4',bad],'TEST-123-LTX')
+except Stop:pass
+else:raise AssertionError()
+print('PASS conflicting underscore subtitle blocked')
+# Simulate a crash between creation of .part and persistence of its receipt.
+with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
+ f=root/'WATCH_DIR'/'TEST-123.mp4';f.write_bytes(b'data')
+ scan(b);t=task(b);b.initial_hits=Mock(return_value=[])
+ stage=b.stage_dir(t);stage.mkdir();(stage/'.part').touch()
+ b.cycle()
+ assert '无归属' in task(b)['error'] and f.exists()
+
+ b.quarantine_part(task(b))
+ assert not (stage/'.part').exists() and list(b.lib.glob('.bridge-quarantine-*')) and f.exists()
+ print('PASS orphan quarantined without deletion')
+# No real network request: mocked process returns the actual normalized scraper ID.
+import scrape_cli
+with fixture() as (root,b):
+ code=mod.code_of('FC2-PPV-1234567')
+ normalized=scrape_cli.normalized_code(code)
+ def cli(argv,**kw):
+  for name in mod.ART:
+   (kw['cwd']/name).write_text('<movie><id>'+normalized+'</id></movie>' if name.endswith('.nfo') else 'img')
+  return NS(returncode=0)
+ with patch.object(mod.subprocess,'run',side_effect=cli):
+
+  assert Bridge.scrape(b,dict(code=code,src='JavDB',h='f'*40))
+  assert code==normalized=='FC2-1234567'
+ print('PASS FC2 scraper normalized')
+with fixture() as (root,b):
+ b.db.execute("insert into tasks values('d','DEMO-100','LTX','inbox','deferred','')")
+ b.db.execute("insert into deferred values('d',1,0,'retry')")
+ b.step=Mock(return_value='done')
+ for i in range(5):
+  b.db.execute("insert into tasks values(?,?,'LTX','inbox','local','')",(str(i),'TEST-'+str(i+100)))
+  b.cycle()
+
+ assert any(call.args[0]['h']=='d' for call in b.step.call_args_list[:2])
+ print('PASS deferred job served in two cycles')
+
+# Atomic installer swap on Linux with mocked systemctl, including failed health rollback.
+import fnos_boot as boot
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp);app=root/'app';live=app/'web-v04';stage=app/('release-'+'b'*16)
+ live.mkdir(parents=True);stage.mkdir()
+ (app/'scrape_cli.py').touch()
+ (live/'scrape_cli.py').symlink_to('../scrape_cli.py')
+ unit=root/'nasbridge.service';unit.write_text('ExecStart=/usr/bin/python3 -B '+str(live/'bridge.py')+'\n')
+ for n in boot.RELEASE:
+  (live/n).write_bytes(b'# old')
+  (stage/n).write_bytes(b'# new')
+ prior=boot.release_hash(live)
+ want=boot.prepare_stage(stage)
+ with patch.object(boot,'unit',unit),patch.object(boot,'base',root),patch.object(boot,'require_idle',return_value='mock'),patch.object(boot.subprocess,'run') as ctl,patch.object(boot,'ready',side_effect=[RuntimeError('bad build'),None]):
+  try:boot.upgrade(stage.name,want,prior)
+  except RuntimeError as e:assert str(e)=='bad build'
+  else:raise AssertionError('no rollback')
+  assert boot.release_hash(live)==prior
+  assert all((live/n).read_bytes()==b'# old' for n in boot.RELEASE)
+  print('PASS atomic swap and failed health check rollback',prior)
+
+with fixture() as (root,b):
+ for name in ('TEST-500-A.mp4','TEST-500-B.mp4'):
+  (root/'WATCH_DIR'/name).write_bytes(b'part')
+ scan(b)
+ assert not b.db.execute('select h from tasks').fetchall()
+ print('PASS grouped split release not imported')
+
+# Real, bounded, loopback-only HTTP. A blocked Emby query cannot stall /live.
+import threading,requests
+with fixture() as (root,b),patch.dict(os.environ,TOKEN='local-test-token',PANEL_KEY='panel-test-key'):
+ entered,release=threading.Event(),threading.Event()
+ def slow(*args,**kw):
+  entered.set()
+  assert release.wait(5)
+  return {'count':0,'versions':[],'ltx':False}
+ with mod.PanelServer(('127.0.0.1',0),mod.API) as server,patch.object(Bridge,'status',slow):
+  server.app=b
+  url='http://127.0.0.1:'+str(server.server_port)
+  def post(route,key):
+   return requests.post(url+route,json=dict(code='TEST-123'),headers=dict(Authorization='Bearer '+key),timeout=6)
+  serve=threading.Thread(target=server.serve_forever,daemon=True)
+  serve.start()
+  replies=[]
+  worker=threading.Thread(target=lambda:replies.append(post('/status',os.environ['TOKEN'])))
+  try:
+   worker.start()
+   assert entered.wait(2)
+   with b.apply_lock:
+    assert post('/settings/live',os.environ['PANEL_KEY']).ok and not replies
+  finally:
+   release.set()
+   worker.join()
+   server.shutdown();serve.join()
+  assert replies[0].ok
+  print('PASS blocked status and writer do not block live reads')
+
+# Assert a busy server is not stopped even during an upgrade.
+with tempfile.TemporaryDirectory() as tmp:
+ root=Path(tmp);(root/'state').mkdir()
+ import sqlite3
+ con=sqlite3.connect(root/'state/tasks.db')
+ con.execute('create table tasks(phase text)')
+ con.execute("insert into tasks values ('indexing')")
+ con.commit();con.close()
+ with patch.object(boot,'base',root):
+  try:boot.require_idle()
+  except RuntimeError as exc:assert 'Pending' in str(exc)
+  else:raise AssertionError('busy guard failed')
+ print('PASS installer rejects pending task before swap')

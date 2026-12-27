@@ -2,7 +2,10 @@
 import base64, ctypes, fcntl, hmac, json, os, re, shutil, sqlite3, subprocess, sys, time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread, Lock, Event
+from threading import Thread, Lock, Event, BoundedSemaphore
+from socketserver import ThreadingMixIn
+from contextlib import contextmanager
+import copy
 from urllib.parse import unquote
 import panel, secrets, hashlib, errno
 from urllib.parse import urlsplit, parse_qs
@@ -15,6 +18,8 @@ gate = Lock()
 CHECKPOINT_BYTES=512*1024**2
 class Stop(Exception): pass
 class Deferred(Stop): pass
+VIDEO=('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
+SUBS=('.srt','.ass','.ssa','.vtt','.sub','.idx')
 ART=('movie.nfo','thumb.jpg','poster.jpg','fanart.jpg')
 
 def uhd(w,h):
@@ -82,8 +87,25 @@ def write_nfo(tree,nfo):
         tmp.replace(nfo)
     finally:tmp.unlink(missing_ok=True)
 
+def split_hint(stem):
+    import unicodedata
+    s=unicodedata.normalize('NFKC',stem).upper()
+    return bool(re.search(r'(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|'
+                          r'\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)',s))
+
+def grouped_parts(names):
+    groups={}
+    for name in names:
+        path=Path(name)
+        if name.startswith('.') or path.suffix.lower() not in VIDEO:continue
+        match=re.fullmatch(r'(.+?)[ _.-]+(\d{1,2}|[AB]|上|下)(?:[ _.-]+LTX)?',path.stem,re.I)
+        if match and filename_code(match[1]):
+            groups.setdefault(match[1].casefold(),[]).append(name)
+    return {n for group in groups.values() if len(group)>1 for n in group}
+
 def filename_code(stem):
     import unicodedata
+    if split_hint(stem):return None
     text=unicodedata.normalize('NFKC',stem).upper()
     text=re.sub(r'(?<![A-Z0-9])FC2[-_ ]*(?:PPV[-_ ]*)?(\d{5,9})(?![A-Z0-9])',r'FC2-\1',text)
     pattern=r'(?<![A-Z0-9])(FC2|\d{0,4}[A-Z]{2,12})[-_ ]+(\d{2,9})(?![A-Z0-9])'
@@ -100,7 +122,13 @@ def filename_code(stem):
 def code_of(s):
     if not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9]{2,18}(?:-[A-Z0-9]{1,12}){1,3}',s):
         raise Stop('番号格式无效')
-    return s
+    return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
+
+def terms_for(code):
+    code=code_of(code)
+    terms=[code.replace('-',sep) for sep in ('-','_',' ','')]
+    if code.startswith('FC2-'):terms.insert(1,'FC2-PPV-'+code[4:])
+    return list(dict.fromkeys(terms))
 
 def infohash(url):
     if not isinstance(url,str) or not url.startswith('magnet:?'):
@@ -124,14 +152,36 @@ def syncdir(p):
 
 def remote(session,url,data=None,**args):
     r=session.request('POST' if data is not None else 'GET',url,data=data,
-                      timeout=(5,30),allow_redirects=False,**args)
+                      timeout=args.pop('timeout',(5,30)),allow_redirects=False,**args)
     if not 200<=r.status_code<300: raise Stop('接口 HTTP '+str(r.status_code))
     return r
+
+# Limit outstanding request threads independently of the single media writer.
+class PanelServer(ThreadingMixIn,HTTPServer):
+    daemon_threads=True
+    timeout=0.2
+    request_queue_size=16
+    def __init__(self,*a,**kw):
+        self.slots=BoundedSemaphore(10)
+        super().__init__(*a,**kw)
+    def process_request(self,request,client_address):
+        if not self.slots.acquire(False):
+            self.shutdown_request(request)
+            return
+        try:super().process_request(request,client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+    def process_request_thread(self,*args):
+        try:super().process_request_thread(*args)
+        finally:self.slots.release()
 
 class Bridge:
     def __init__(self):
         self.apply_lock=Lock()
         self.config_lock=Lock()
+        self.control_lock=Lock()
+        self.disk_cache_lock=Lock()
         self.wake=Event()
         self.revision=secrets.token_hex(16)
         self.settings=panel.load(env)
@@ -168,6 +218,9 @@ class Bridge:
         self.db.execute('CREATE INDEX IF NOT EXISTS events_task ON events(h,id)')
         self.db.execute('CREATE INDEX IF NOT EXISTS moves_restored ON moves(restored)')
         self.db.execute('CREATE TABLE IF NOT EXISTS keep_both(h TEXT PRIMARY KEY)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS retired_files(h TEXT,name TEXT,claim TEXT,PRIMARY KEY(h,name))')
+        self.db.execute('CREATE TABLE IF NOT EXISTS qb_manifest(h TEXT PRIMARY KEY,files TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS config_log(id INTEGER PRIMARY KEY,stamp INTEGER,detail TEXT)')
         self.observed={}
         self.next_scan=0
         self.watch_info='等待首次检查'
@@ -201,13 +254,36 @@ class Bridge:
                 for x in (obj.ssd,obj.state,obj.tmp)): raise Stop('缓存和媒体盘不能同卷')
         return obj.state,obj.ssd,obj.lib,obj.tmp
 
+    @contextmanager
+    def reader(self):
+        # Read requests never borrow the writer's SQLite connection or HTTP session.
+        with self.config_lock:
+            app=copy.copy(self)
+            config=panel.current(env)
+            app.db=sqlite3.connect((self.state/'tasks.db').as_uri()+'?mode=ro',uri=True,timeout=2)
+            app.db.row_factory=sqlite3.Row
+            app.e=requests.Session()
+            app.e.trust_env=False
+            app.e.headers['X-Emby-Token']=config['EMBY_KEY']
+            app.read_env=config
+            app.storage_owner=self
+            app.deadline=time.monotonic()+8
+        try:yield app,config
+        finally:
+            app.e.close()
+            app.db.close()
+
     def emby(self,path,**kw):
-        return remote(self.e,env['EMBY'].rstrip('/')+'/'+path,**kw)
+        if hasattr(self,'deadline'):
+            left=self.deadline-time.monotonic()
+            if left<=0:raise Stop('Emby 查询超时')
+            kw['timeout']=(min(2,left),min(5,left))
+        return remote(self.e,getattr(self,'read_env',env)['EMBY'].rstrip('/')+'/'+path,**kw)
 
     def preview_mode(self,p):
-        from preview_mode import configure, FLAG
+        from preview_mode import configure, FLAG, has_schedule
         if p.get('revision')!=self.revision:raise Stop('设置已更新，请重新读取')
-        target=env['EMBY_LIBRARY'].rstrip('/')
+        target=getattr(self,'read_env',env)['EMBY_LIBRARY'].rstrip('/')
         def api(path,data=None):
             if data is None:return self.emby(path).json()
             self.emby(path,data=json.dumps(data),headers={'Content-Type':'application/json'})
@@ -232,7 +308,12 @@ class Bridge:
             return api(path,data)
         try:scan,changed=configure(guarded,target,mode,key)
         except ValueError as e:raise Stop(str(e) if type(e) is ValueError else 'Emby 返回异常')
-        return dict(id=key,name=v['Name'],scan=scan,changed=changed)
+        warning=''
+        if mode=='check':
+            try:
+                if not has_schedule(api('ScheduledTasks')):warning='没有有效的定时预览任务'
+            except (Stop,requests.RequestException,ValueError):warning='未能确认预览任务计划'
+        return dict(id=key,name=v['Name'],scan=scan,changed=changed,warning=warning)
 
     def check_library(self):
         self.check_after=time.monotonic()+300
@@ -259,13 +340,12 @@ class Bridge:
                 copy=dest/receipt['name']
                 if copy.parent!=dest or copy.is_symlink() or not copy.is_file() or self.identity(copy)!=receipt['identity']:
                     raise Stop('入库视频已变化，保留 qB 下载副本')
-            elif task['phase']=='cleanup':
+            elif task['phase']=='cleanup' or plan:
                 raise Stop('旧任务缺少写入记录，保留 qB 下载副本，请手动核对')
-        expected=Path(plan['alias']) if plan else Path(env['EMBY_LIBRARY'])/dest.name
-        result=self.emby('Items',params=dict(SearchTerm=task['code'],Recursive='true',Fields='Path,MediaSources',
-                        IncludeItemTypes='Movie,Video',Limit=100)).json()
+        if plan and task['phase']=='indexing' and not copy:raise Stop('缺少新版写入凭据，拒绝清理原片')
+        expected=Path(plan['alias']) if plan else Path(getattr(self,'read_env',env)['EMBY_LIBRARY'])/dest.name
         present=False
-        for row in result['Items']:
+        for row in self.search_items(task['code'],'Path,MediaSources'):
             for src in row.get('MediaSources') or []:
                 path=Path(src.get('Path') or '')
                 file=dest/path.name
@@ -301,6 +381,7 @@ class Bridge:
         return result
 
     def matches(self,code,cached=False,rows=None):
+        code=code_of(code)
         token=code.replace('-',r'[-_ ]?')
         if code.startswith('FC2-'):token='FC2[-_ ]?(?:PPV[-_ ]?)?'+code[4:]
         pattern=re.compile(r'(?<![A-Z0-9])'+token+r'(?![A-Z0-9])',re.I)
@@ -320,22 +401,38 @@ class Bridge:
         sources=[(x.get('Name',''),x.get('Path','')) for x in row.get('MediaSources') or []]
         return row['Id'],values,sources,version_tags(row)
 
-    def status(self,code,refresh=False):
-        # Interactive requests never wait on the writer's full-library lock.
-        candidates={}
-        terms=[code.replace('-',sep) for sep in ('-','_',' ','')]
-        if code.startswith('FC2-'):terms.append('FC2-PPV-'+code[4:])
-        for term in terms:
+    def search_items(self,code,fields):
+        seen=set()
+        for term in terms_for(code):
             start=0
             while True:
                 page=self.emby('Items',params=dict(SearchTerm=term,Recursive='true',
-                    IncludeItemTypes='Movie,Video',Fields='Path,ProviderIds,Tags,Genres,MediaSources',
+                    IncludeItemTypes='Movie,Video',Fields=fields,
                     StartIndex=start,Limit=100,EnableTotalRecordCount='true')).json()
                 rows=page['Items']
-                for row in rows:candidates[row['Id']]=self.catalog_row(row)
+                for row in rows:
+                    if row['Id'] not in seen:
+                        seen.add(row['Id'])
+                        yield row
                 start+=len(rows)
-                if start>=page['TotalRecordCount']:break
+                if start>=page.get('TotalRecordCount',start):break
                 if not rows:raise Stop('Emby 搜索分页不完整')
+
+    def candidates(self,code):
+        return {row['Id']:self.catalog_row(row) for row in
+                self.search_items(code,'Path,ProviderIds,Tags,Genres,MediaSources')}
+
+    def initial_hits(self,code):
+        # Share full catalog pages across a batch. Cached data never authorizes
+        # deletion or a permanent skip. Confirm positives against the live library.
+        hits=self.matches(code,True)
+        fresh=self.matches(code,rows=self.candidates(code).values())
+        if (hits and {x['id'] for x in hits}!={x['id'] for x in fresh}) or (not fresh and (self.lib/code).exists()):
+            return self.matches(code)
+        return fresh
+
+    def status(self,code,refresh=False):
+        candidates=self.candidates(code)
         hits=self.matches(code,rows=candidates.values())
         versions=set('LTX' if x['ltx'] else '普通版' for x in hits)
         for hit in hits:
@@ -371,8 +468,18 @@ class Bridge:
             for stream in source.get('MediaStreams') or []:
                 if stream.get('Type')=='Video' and uhd(int(stream.get('Width') or 0),int(stream.get('Height') or 0)):return True
         path=Path(row.get('Path') or '')
-        size=resolution(path) if path.is_absolute() and path.is_file() and not path.is_symlink() else None
+        size=self.dimensions(path) if path.is_absolute() and path.is_file() and not path.is_symlink() else None
         return bool(size and uhd(*size))
+
+    def dimensions(self,path):
+        probes=getattr(self,'step_probes',None)
+        if probes is None:return resolution(path)
+        signature=self.identity(path)
+        if signature not in probes:
+            size=resolution(path)
+            if signature!=self.identity(path):raise Stop('探测期间影片变化，停止处理')
+            probes[signature]=size
+        return probes[signature]
 
     def protected(self,path,row):
         # A positive hint is sufficient to protect, never sufficient to tag the incoming video.
@@ -381,7 +488,7 @@ class Bridge:
         for src in [row]+(row.get('MediaSources') or []):
             for stream in src.get('MediaStreams') or []:
                 if stream.get('Type')=='Video' and uhd(int(stream.get('Width') or 0),int(stream.get('Height') or 0)):return True
-        size=resolution(path)
+        size=self.dimensions(path)
         return not size or uhd(*size)
 
     @staticmethod
@@ -549,7 +656,62 @@ class Bridge:
             raise Stop('下载路径越界')
         if not path.is_file() or path.stat().st_size!=f['size'] or not f['size'] or f['progress']<1:
             raise Stop('下载文件大小或映射错误')
+        self.qb_bundle=self.download_inventory(t,folder,path,files)
         return path
+
+    def download_inventory(self,t,folder,video,files):
+        code=code_of(t['code'])
+        stem=code+('-LTX' if t['src']=='LTX' else '')
+        actual=filename_code(video.stem)
+        # No name hint is common; contradictory identifiers must not be treated as no hint.
+        tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',video.stem)
+        if (split_hint(video.stem) or (actual and actual!=code)
+                or any(filename_code(token) not in (None,code) for token in tokens)):
+            raise Stop('下载影片番号不符或疑似分卷，未入库，请核对')
+        names=[video.name]
+        entries={}
+        extras=False
+        for item in files:
+            rel=Path(item['name'])
+            source=folder/rel
+            if (rel.is_absolute() or '..' in rel.parts or source.resolve()!=source or
+                    not source.is_relative_to(folder) or str(rel) in entries):
+                raise Stop('下载清单路径异常')
+            if source!=video and (rel.suffix.lower() not in SUBS or source.parent!=video.parent):
+                # Even skipped files are not covered by the video receipt.
+                extras=True
+                continue
+            if (not source.is_file() or item['progress']<1 or not item['size'] or
+                    source.stat().st_size!=item['size']):raise Stop('下载附件缺失或未完成')
+            if source!=video:names.append(source.name)
+            entries[str(rel)]=self.identity(source)
+        subs=dict(self.subtitle_map(names,stem))
+        return dict(h=t['h'],video=str(video),entries=entries,subs=subs,extras=extras)
+
+    def check_download(self,t,dest,cleanup=False):
+        bundle=self.qb_bundle
+        if bundle['h']!=t['h']:raise Stop('下载清单不匹配')
+        folder=self.ssd/t['h']
+        raw=json.dumps(bundle,sort_keys=True)
+        if cleanup:
+            receipt=self.db.execute('SELECT files FROM qb_manifest WHERE h=?',(t['h'],)).fetchone()
+            if not receipt or receipt[0]!=raw:raise Stop('下载清单变化，保留整个下载任务')
+            if bundle['extras']:raise Stop('包含未迁移附件，保留整个下载任务，请人工处理')
+            # qB can remove a containing folder: account for unlisted files, too.
+            seen=set()
+            def fail(exc):raise exc
+            for root,dirs,files in os.walk(folder,onerror=fail):
+                if any((Path(root)/n).is_symlink() for n in dirs):raise Stop('下载目录有链接，不清理')
+                seen.update(str((Path(root)/n).relative_to(folder)) for n in files)
+            if seen!=set(bundle['entries']):raise Stop('下载目录有未登记文件，不清理')
+        for name,sig in bundle['entries'].items():
+            src=folder/name
+            if src.resolve()!=src or self.identity(src)!=sig:raise Stop('下载内容变化，保留下载副本')
+        for out,name in bundle['subs'].items():
+            sub=dest/out
+            if sub.is_symlink() or not sub.is_file() or self.file_hash(sub)!=self.file_hash(Path(bundle['video']).parent/name):
+                raise Stop('下载字幕校验失败，保留下载副本')
+        if not cleanup:self.db.execute('INSERT OR REPLACE INTO qb_manifest VALUES(?,?)',(t['h'],raw))
 
     @staticmethod
     def check_login(header):
@@ -670,15 +832,14 @@ class Bridge:
             state=self.emby('SegmentLoop/State/'+old).json()
         except Stop as exc:
             if str(exc)!='接口 HTTP 404':raise
-            self.note(t,'未安装 SegmentLoop，跳过片段同步',level='warn')
-            return
+            raise Stop('无法确认原版片段（SegmentLoop 404），未覆盖，请检查插件和影片 ID') from exc
         records=self.checked_clips(state)
         self.db.execute('INSERT OR REPLACE INTO clips VALUES(?,?,?)',(t['h'],old,json.dumps(records)))
         self.note(t,'已保存原版片段：'+str(len(records))+' 个')
 
     def restore_clips(self,t,new):
         row=self.db.execute('SELECT records FROM clips WHERE h=?',(t['h'],)).fetchone()
-        if not row:return
+        if not row:raise Stop('缺少原版片段快照，拒绝清理原版')
         records=json.loads(row[0])
         if not records:return
         if not new.isdecimal():raise Stop('新版影片 ID 异常')
@@ -805,7 +966,8 @@ class Bridge:
             if ext=='.sub' and (n[:-4]+'.idx').casefold() not in pairs:raise Stop('SUB 未配对，保留原版待人工核对')
             base=Path(n).stem
             tail=re.sub(prefix,'',base)
-            if tail==base and re.search(r'(?i)[a-z]{2,12}-\d{2,7}',base):
+            if tail==base and (filename_code(base.split('.')[0]) or
+                    re.search(r'(?i)(?<![a-z0-9])(?:\d{0,4}[a-z]{2,12}|fc2)[\s_.-]*\d{2,9}(?!\d)',base)):
                 raise Stop('字幕番号或归属不明，保留原版')
             tail=re.sub(r'[\s_\[\]【】]+','.',tail).strip('.-')
             lang={'简体':'zh-Hans','简中':'zh-Hans','chs':'zh-Hans','繁体':'zh-Hant','繁中':'zh-Hant','cht':'zh-Hant'}
@@ -832,7 +994,14 @@ class Bridge:
             entries[x.name]=self.identity(x)
         movies=[x for x in dest.iterdir() if x.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')]
         if len(movies)!=1 or (t['mode']=='upgrade' and movies[0].stem!=t['code']):raise Stop('原视频不唯一或已变化')
-        data=[self.identity(dest).split(':')[:2],entries,newfile.name,self.identity(newfile)]
+        plan=self.replacement(t['h'])
+        if not plan:raise Stop('缺少覆盖授权')
+        _,directory,approved=json.loads(plan['signature'])
+        if (dest.is_symlink() or self.identity(dest)!=directory or entries!=dict(approved)
+                or dest!=Path(plan['path'])):
+            raise Stop('原版在读取片段时发生变化，停止覆盖')
+        # Never authorize deletion from a second enumeration of the live directory.
+        data=[directory.split(':')[:2],dict(approved),newfile.name,self.identity(newfile)]
         self.db.execute('INSERT OR REPLACE INTO retirement VALUES(?,?)',(t['h'],json.dumps(data)))
 
     def retire(self,t,dest):
@@ -844,23 +1013,58 @@ class Bridge:
         if dest.is_symlink() or new.is_symlink() or self.identity(new)!=signature:
             raise Stop('LTX 文件发生变化，不删除旧片')
         old=(dest.parent.parent if self.replacement(h) else dest.parent)/('.bridge-backup-'+h)
+        plan=self.replacement(h)
+        if not plan or not self.db.execute('SELECT 1 FROM clips WHERE h=?',(h,)).fetchone():
+            raise Stop('缺少片段或原版清单，停止清理')
+        _,approved_dir,approved_files=json.loads(plan['signature'])
+        if entries!=dict(approved_files) or inode!=approved_dir.split(':')[:2]:
+            raise Stop('原版清单与首次授权不一致')
+        claims=dict(self.db.execute('SELECT name,claim FROM retired_files WHERE h=?',(h,)))
         if old.is_symlink():raise Stop('原版路径异常')
-        if old.exists():
-            if self.identity(old).split(':')[:2]!=inode:raise Stop('原版目录已变化')
-            for target,original in self.subtitle_map(entries,new.stem):
-                sub=dest/target
-                if sub.is_symlink() or not sub.is_file() or ((old/original).exists() and
-                        self.file_hash(old/original)!=self.file_hash(sub)):
-                    raise Stop('字幕未完整迁移，保留原版')
-            pending=list(old.iterdir())
-            for x in pending:
-                if x.is_symlink() or not x.is_file() or entries.get(x.name)!=self.identity(x):
-                    raise Stop('原版目录内容变化，停止清理')
-            for x in pending:
-                if self.identity(x)!=entries[x.name]:raise Stop('旧文件已变化')
-                x.unlink()
-            old.rmdir()
-            syncdir(old.parent)
+        if not old.exists():
+            if set(claims)!=set(entries):raise Stop('旧版备份目录意外消失，请核对')
+            return
+        self.check_backup(old,inode,entries,claims)
+        for target,original in self.subtitle_map(entries,new.stem):
+            sub=dest/target
+            prior=old/claims.get(original,original)
+            if not prior.exists():prior=old/original
+            if sub.is_symlink() or not sub.is_file() or (prior.exists() and self.file_hash(prior)!=self.file_hash(sub)):
+                raise Stop('字幕未完整迁移，保留原版')
+        # Claim one entry at a time; a crash after rename or unlink is resumable.
+        # Keep the original video to the end, never delete a replacement at its old name.
+        for filename in sorted(entries,key=lambda s:Path(s).suffix.lower() in VIDEO):
+            if self.identity(new)!=signature:raise Stop('新版已变化，停止清理')
+            src=old/filename
+            if filename not in claims:
+                claims[filename]='.retiring-'+secrets.token_hex(12)
+                self.db.execute('INSERT INTO retired_files VALUES(?,?,?)',(h,filename,claims[filename]))
+            claimed=old/claims[filename]
+            if os.path.lexists(src):
+                if src.is_symlink() or self.identity(src)!=entries[filename]:raise Stop('旧文件已变化')
+                exchange(src,claimed,1)
+                syncdir(old)
+            if os.path.lexists(claimed):
+                if claimed.is_symlink() or self.identity(claimed).rsplit(':',1)[0]!=entries[filename].rsplit(':',1)[0]:
+                    raise Stop('清理时文件身份变化，保留隔离文件')
+                claimed.unlink()
+        old.rmdir()
+        syncdir(old.parent)
+
+    def check_backup(self,folder,inode,entries,claims):
+        if folder.is_symlink() or self.identity(folder).split(':')[:2]!=inode:raise Stop('原版目录已变化')
+        actual={x.name for x in folder.iterdir()}
+        for n,signature in entries.items():
+            key=n if n in actual else claims.get(n)
+            if not key:raise Stop('原版文件缺失，拒绝清理')
+            if key not in actual:continue
+            actual.remove(key)
+            path=folder/key
+            if path.is_symlink() or not path.is_file():raise Stop('原版文件类型变化')
+            observed=self.identity(path)
+            if key!=n:signature,observed=(s.rsplit(':',1)[0] for s in (signature,observed))
+            if signature!=observed:raise Stop('原版目录内容变化，停止清理')
+        if actual:raise Stop('原版目录内容变化，停止清理')
 
     def recover_move(self,t):
         row=self.db.execute('SELECT m.stage,i.path,i.identity FROM moves m JOIN imports i USING(h) WHERE h=?',(t['h'],)).fetchone()
@@ -902,8 +1106,18 @@ class Bridge:
             (t['h'],original,f'{st.st_dev}:{st.st_ino}',n,digest.hexdigest()))
 
     def storage(self):
+        with self.disk_cache_lock:
+            owner=getattr(self,'storage_owner',self)
+            if owner.state==self.state and owner.lib==self.lib and time.monotonic()<getattr(owner,'storage_due',0):
+                return owner.storage_cache
+            result=self._storage()
+            if owner.state==self.state and owner.lib==self.lib:
+                owner.storage_cache=result
+                owner.storage_due=self.storage_due
+            return result
+
+    def _storage(self):
         now=time.monotonic()
-        if now<getattr(self,'storage_due',0):return self.storage_cache
         disks={}
         sizes={}
         def disk(path):
@@ -930,6 +1144,26 @@ class Bridge:
     def stage_dir(self,t):
         parent=self.target(t).parent.parent if self.replacement(t['h']) else self.lib
         return parent/(('.bridge-backup-' if self.replacement(t['h']) else '.bridge-new-')+t['h'])
+
+    def quarantine_part(self,t):
+        h=t['h']
+        if (t['error']!='无归属记录的临时文件，保留待核对' or t['phase'] not in ('local','queued','waiting')
+            or not re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}',h)):
+            raise Stop('不是无归属断点')
+        for table in ('partials','checkpoints'):
+            if self.db.execute('SELECT 1 FROM '+table+' WHERE h=?',(h,)).fetchone():
+                raise Stop('已有受管断点，拒绝隔离')
+        stage=self.stage_dir(t)
+        part=stage/'.part'
+        if (part.resolve()!=part or not part.is_file() or part.stat().st_nlink!=1 or
+            os.path.lexists(stage/'.bridge') or os.path.lexists(self.target(t)/'.bridge') and
+            (self.target(t)/'.bridge').read_text()==h):
+            raise Stop('暂存文件异常或已发布')
+        save=stage.parent/('.bridge-quarantine-'+h+'-'+secrets.token_hex(6))
+        exchange(part,save,1)
+        syncdir(stage)
+        syncdir(stage.parent)
+        self.note(t,'未删除孤立断点，已隔离至 '+save.name,level='warn')
 
     def discard_part(self,t):
         # Drop only an owned, unpublished partial. Never remove video, backup or sidecars.
@@ -1003,7 +1237,9 @@ class Bridge:
             if temp.parent.stat().st_dev!=dest.stat().st_dev:raise Stop('旧版备份必须与原片同盘')
         if temp.is_symlink() or dest.is_symlink(): raise Stop('路径不可为符号链接')
         if not plan and t['mode'] in ('new','inbox'):
-            hits=self.matches(t['code'])
+            # New data only: RENAME_NOREPLACE plus live targeted lookup and
+            # cached provider/path matches. Replacements always use a fresh catalog.
+            hits=self.initial_hits(t['code'])
             if hits and not self.independent(t['h']) and (not self.separate(t['h']) or any(x['ltx']==(t['src']=='LTX') for x in hits)):
                 raise Stop('下载期间已入库，停止写入')
         if not plan and dest.exists(): raise Stop('目标已存在')
@@ -1014,7 +1250,7 @@ class Bridge:
         if t['src']=='LTX' and legacy.is_file() and not legacy.is_symlink():
             exchange(legacy,temp/next(iter(files)),1)
         original=self.identity(video)
-        size_px=resolution(video)
+        size_px=self.dimensions(video)
         if not size_px or min(size_px)<=0:raise Stop('无法确认视频分辨率，请检查 ffprobe 和源视频')
         if self.separate(t['h']) and t['src']!='LTX' and not uhd(*size_px):
             raise Stop('普通版未达到 4K，停止自动并存')
@@ -1022,6 +1258,8 @@ class Bridge:
         if t['mode']=='inbox' and t['src']=='LTX' and self.normal_inbox(t['h']):
             raise Stop('普通版目录禁止 LTX 覆盖')
         if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
+        if split_hint(video.stem) or (t['mode']=='inbox' and video.name in grouped_parts(os.listdir(video.parent))):
+            raise Stop('疑似分卷影片，需人工确认完整性')
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if plan:
             entries=dict(json.loads(plan['signature'])[2])
@@ -1037,6 +1275,12 @@ class Bridge:
                 self.note(t,f'迁移外挂字幕：{len(subs)} 个文件')
                 if not before or not after or abs(before-after)>5:
                     self.note(t,'版本时长不同或无法确认，已保留字幕，请核对时间轴',level='warn')
+        if t['mode']!='inbox':
+            if self.qb_bundle['h']!=t['h'] or self.qb_bundle['video']!=str(video):raise Stop('下载来源不匹配')
+            for name,orig in self.qb_bundle['subs'].items():
+                if any(name.casefold()==n.casefold() for n in files):
+                    raise Stop('下载字幕和原版冲突，保留两边待核对')
+                files[name]=video.parent/orig
         if any(p.name not in {*files,'.bridge','.part','.meta'} or p.is_symlink() for p in temp.iterdir()):
             raise Stop('暂存目录存在意外内容')
         (temp/'.meta').unlink(missing_ok=True)
@@ -1145,6 +1389,7 @@ class Bridge:
         elif self.identity(video)!=original:
             (temp/next(iter(files))).unlink(missing_ok=True)
             raise Stop('源视频在写入期间变化，未入库')
+        if t['mode']!='inbox':self.check_download(t,temp)
         with (temp/'.bridge').open('w') as mark:
             mark.write(t['h'])
             mark.flush()
@@ -1158,6 +1403,8 @@ class Bridge:
             self.track_old(t,dest,temp/next(iter(files)))
             exchange(temp,dest)
             syncdir(temp.parent)
+            _,approved_dir,approved_files=json.loads(plan['signature'])
+            self.check_backup(temp,approved_dir.split(':')[:2],dict(approved_files),{})
         else: exchange(temp,dest,1)  # RENAME_NOREPLACE
         syncdir(dest.parent)
 
@@ -1250,6 +1497,7 @@ class Bridge:
                 proof=self.db.execute('SELECT source FROM qb_copies WHERE h=?',(t['h'],)).fetchone()
                 if not proof or self.identity(source)!=proof['source']:
                     raise Stop('qB 源文件已变化，保留下载副本')
+                self.check_download(t,dest,True)
                 self.qb('torrents/delete',dict(hashes=t['h'],deleteFiles='true'))
             return 'done'
         if not (mark.is_file() and mark.read_text()==t['h']):
@@ -1262,7 +1510,7 @@ class Bridge:
             if self.independent(t['h']):
                 if t['mode']!='inbox' or self.replacement(t['h']):raise Stop('独立版本不能覆盖')
             elif t['mode'] in ('inbox','new') and t['src']=='LTX' and t['phase'] in ('local','queued') and not self.replacement(t['h']):
-                hits=self.matches(t['code'])
+                hits=self.initial_hits(t['code'])
                 if hits:
                     if any(x['ltx'] for x in hits):return 'skipped'
                     if env.get('LTX_REPLACE')!='yes':
@@ -1277,9 +1525,11 @@ class Bridge:
                         self.db.execute('INSERT INTO replacements VALUES(?,?,?,?)',(t['h'],*details))
                         dest=Path(details[0])
             elif t['mode']=='inbox' and t['src']!='LTX':
-                hits=self.matches(t['code'],True)
-                if hits or (self.lib/t['code']).exists():
-                    size=resolution(self.local_file(t))
+                hits=self.initial_hits(t['code'])
+                if not hits and (self.lib/t['code']).exists():
+                    raise Deferred('同名目录存在，等待 Emby 索引后复核版本')
+                if hits:
+                    size=self.dimensions(self.local_file(t))
                     if not hits or not all(x['ltx'] for x in hits) or not size or not uhd(*size):
                         return 'skipped'
                     self.db.execute('INSERT OR IGNORE INTO coexist VALUES(?)',(t['h'],))
@@ -1302,14 +1552,13 @@ class Bridge:
                 if t['mode']=='inbox' and not (published.is_file() and published.read_text()==t['h']):
                     self.recover_move(t)
                 raise
-            self.catalog_until=0
+            # Short-lived catalog remains a hint. Live lookup covers new items.
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
         plan=self.replacement(t['h'])
         self.notify_library(t,dest)
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
-        self.catalog_until=0
         if plan or t['mode'] in ('upgrade','inbox'):return 'indexing'
         if env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
             return 'indexing'
@@ -1446,7 +1695,11 @@ class Bridge:
             errors+=1
         for folder,subdirs,names in os.walk(root,onerror=unreadable):
             subdirs[:]=[x for x in subdirs if not x.startswith('.') and not (Path(folder)/x).is_symlink()]
+            ambiguous=grouped_parts(names)
             for name in names:
+                if name in ambiguous:
+                    ignored+=1
+                    continue
                 path=Path(folder)/name
                 if name.startswith('.') or path.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm'):continue
                 if re.search(r'(?i)(?:^|[_. -])(sample|trailer|partial|part|tmp)(?:[_. -]|$)',name):continue
@@ -1502,11 +1755,13 @@ class Bridge:
                 self.watch_info=str(exc) if isinstance(exc,Stop) else '扫描失败：'+type(exc).__name__
                 self.note(dict(h='',code='目录扫描'),self.watch_info,level='error')
         local_busy=False
+        self.retry_turn=not getattr(self,'retry_turn',True)
         active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error=''").fetchone()[0]
         tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
             WHERE tasks.phase NOT IN ('done','cancelled','skipped') AND tasks.error=''
             AND (phase!='deferred' OR coalesce(due,0)<=?)
-            ORDER BY phase='deferred',mode='inbox',tasks.rowid''',(int(time.time()),)).fetchall()
+            ORDER BY (phase='deferred')!=?,coalesce(due,0),mode='inbox',tasks.rowid''',
+            (int(time.time()),int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
             if t['mode']=='inbox' and t['phase']!='indexing':
@@ -1521,7 +1776,12 @@ class Bridge:
                     continue
                 active+=1
             try:
-                phase=self.step(t)
+                self.running_h=t['h']
+                self.step_probes={}
+                try:phase=self.step(t)
+                finally:
+                    self.step_probes=None
+                    self.running_h=None
                 if phase=='skipped':
                     self.note(t,'已有同番号普通版，普通文件不自动覆盖' if t['src']!='LTX' else '已有 LTX 或未开启覆盖，已跳过',level='skip')
                 elif phase=='done':self.note(t,'处理完成',100)
@@ -1564,6 +1824,7 @@ class API(BaseHTTPRequestHandler):
         data=(HOME/'panel.html').read_bytes()
         self.send_response(200)
         self.send_header('Content-Type','text/html; charset=utf-8')
+        self.send_header('X-Bridge-Build',globals().get('BUILD','test'))
         self.send_header('Cache-Control','no-store')
         self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header('Content-Length',str(len(data)))
@@ -1571,24 +1832,47 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
         if not key or not hmac.compare_digest(auth.encode(),('Bearer '+key).encode()):
             return self.send_error(401)
+        locked=False
         try:
             n=int(self.headers.get('Content-Length',0))
             if not 0<n<=32768: raise Stop('请求长度异常')
             p=json.loads(self.rfile.read(n))
             app=self.server.app
-            if self.path=='/settings/preview':
+            if not isinstance(p,dict):raise Stop('需要对象参数')
+            readonly=self.path in ('/settings/history','/settings/live','/settings/read','/settings/verify','/status','/tasks') or (
+                self.path=='/settings/preview' and 'scan' not in p)
+            if not readonly and self.path!='/settings/check-cookie':
+                locked=app.control_lock.acquire(False)
+                if not locked:raise Stop('正在执行其他操作，请重试')
+                if key!=(env.get('PANEL_KEY','') if admin else env['TOKEN']):return self.send_error(401)
+            if readonly:
+                with app.reader() as (reader,cfg):
+                    if self.path=='/settings/history':
+                        result=[dict(x) for x in reader.db.execute('SELECT * FROM config_log ORDER BY id DESC LIMIT 500')]
+                    elif self.path=='/settings/preview':result=reader.preview_mode(p)
+                    elif self.path=='/settings/live':result=panel.live(reader,cfg,p.get('h'),p.get('page',0),p.get('search',''))
+                    elif self.path=='/settings/read':result=panel.view(reader,cfg)
+                    elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
+                    elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)
+                    else:result=[dict(x) for x in reader.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
+            elif self.path=='/settings/preview':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理任务，请稍后再试')
-                try:result=app.preview_mode(p)
+                try:
+                    result=app.preview_mode(p)
+                    if result['changed']:
+                        panel.audit(app,'Emby 库 '+result['id']+' 入库预览：'+('关闭 → 开启' if result['scan'] else '开启 → 关闭')+' · 已回读确认')
+                except Exception as exc:
+                    panel.audit(app,'Emby 入库预览变更未确认 · '+type(exc).__name__)
+                    raise
                 finally:app.apply_lock.release()
             elif self.path=='/settings/check-cookie':
                 result=app.check_cookie(p.get('value',env.get('JAVDB_COOKIE','')),p.get('manual') is True)
-            elif self.path=='/settings/live':result=panel.live(app,env,p.get('h'))
             elif self.path=='/settings/import-ltx':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
                 try:
@@ -1603,12 +1887,18 @@ class API(BaseHTTPRequestHandler):
                     if not result['retried']:raise Stop('同番号任务正在处理')
                     app.wake.set()
                 finally:app.apply_lock.release()
-            elif self.path=='/settings/read':result=panel.view(app,env)
-            elif self.path=='/settings/save':result=panel.update(self.server,p,env,Stop)
-            elif self.path=='/settings/verify':result=app.verify_item(p['h'])
-            elif self.path=='/status':result=app.status(code_of(p['code']),p.get('refresh') is True)
+            elif self.path=='/settings/save':
+                try:
+                    danger={'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT'}
+                    changes=p.get('changes',{})
+                    if isinstance(changes,dict) and any(changes.get(k)=='yes' and env.get(k)!='yes'
+                            and k not in (p.get('confirmed') if isinstance(p.get('confirmed'),list) else []) for k in danger):
+                        raise Stop('请在新版面板中明确确认覆盖或清理策略')
+                    result=panel.update(self.server,p,env,Stop)
+                except Exception as exc:
+                    panel.audit(app,'保存未确认 · '+type(exc).__name__)
+                    raise
             elif self.path=='/add': result=app.enqueue(p)
-            elif self.path=='/tasks': result=[dict(x) for x in app.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path in ('/cancel','/settings/cancel'):
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后取消')
                 try:
@@ -1627,13 +1917,23 @@ class API(BaseHTTPRequestHandler):
                         app.progress.pop(h,None)
                     result={'cancelled':int(task is not None)}
                 finally:app.apply_lock.release()
-            elif self.path in ('/settings/restart-copy','/settings/keep-both','/settings/discard'):
+            elif self.path in ('/settings/keep-download','/settings/quarantine','/settings/restart-copy','/settings/keep-both','/settings/discard'):
                 if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后重试')
                 try:
                     h=p['h']
                     task=app.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
                     if not task:raise Stop('任务不存在')
-                    if self.path=='/settings/keep-both':
+                    if self.path=='/settings/keep-download':
+                        if task['mode']=='inbox' or task['phase']!='cleanup' or not task['error']:
+                            raise Stop('仅适用于收录后清理失败的下载任务')
+                        if not app.verify_item(h)['indexed']:raise Stop('无法确认收录，保留任务')
+                        app.db.execute("UPDATE tasks SET phase='done',error='' WHERE h=?",(h,))
+                        app.note(task,'已确认收录，按用户选择保留 qB 任务及所有下载文件',100)
+                        app.progress.pop(h,None)
+                    elif self.path=='/settings/quarantine':
+                        app.quarantine_part(task)
+                        app.db.execute("UPDATE tasks SET error='' WHERE h=?",(h,))
+                    elif self.path=='/settings/keep-both':
                         if task['mode']!='inbox' or task['phase']!='skipped' or app.replacement(h):
                             raise Stop('仅支持已跳过且未覆盖的目录任务')
                         app.local_file(task)
@@ -1678,6 +1978,8 @@ class API(BaseHTTPRequestHandler):
         except Exception as e:
             status=400
             result={'error':str(e) if isinstance(e,Stop) else type(e).__name__}
+        finally:
+            if locked:app.control_lock.release()
         data=json.dumps(result).encode()
         self.send_response(status)
         self.send_header('Content-Type','application/json')
@@ -1690,8 +1992,9 @@ if __name__=='__main__':
         sys.exit('请填写独立密钥和配置')
     if env.get('QB_LOCAL')!='yes' and not (env.get('QB_USER') and env.get('QB_PASSWORD')):
         sys.exit('qB credentials missing')
+    BUILD=hashlib.sha256(b''.join((HOME/n).read_bytes() for n in ('bridge.py','panel.py','panel.html','preview_mode.py'))).hexdigest()
     app=Bridge()
-    server=HTTPServer((env.get('BIND','127.0.0.1'),int(env.get('PORT','8765'))),API)
+    server=PanelServer((env.get('BIND','127.0.0.1'),int(env.get('PORT','8765'))),API)
     server.app=app
     Thread(target=server.app.run,daemon=True).start()
     while True:

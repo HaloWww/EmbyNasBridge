@@ -41,12 +41,35 @@ def cookie_header(value):
 def current(env):
     return {k:env.get(k,defaults.get(k,'')) for k in fields}
 
-def live(app,env,h=None):
+def audit(app,detail):
     import time
-    query="SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY phase IN ('done','cancelled','skipped'),tasks.rowid DESC LIMIT 20"
+    app.db.execute('INSERT INTO config_log(stamp,detail) VALUES(?,?)',(int(time.time()),detail))
+    app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
+
+def audit_delta(app,before,delta):
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE','QB_LOCAL'}
+    parts=[]
+    for key,value in sorted(delta.items()):
+        if key in visible:parts.append(f'{key}: {before[key]} → {value}')
+        else:parts.append(key+(' 已更新（隐藏内容）' if value else ' 已清除'))
+    audit(app,'面板保存成功 · '+'；'.join(parts))
+
+def live(app,env,h=None,page=0,search=''):
+    import time
+    page=max(0,int(page))
+    term=str(search).strip().upper()[:64]
+    running=getattr(app,'running_h',None)
+    total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
+    page=min(page,max(0,(total-1)//20))
+    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h)
+        WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
+        WHEN phase IN ('done','cancelled','skipped') THEN 4
+        WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
+        CASE WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END
+        LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
     tasks=[]
-    for row in app.db.execute(query):
+    for row in app.db.execute(query,(term,running,20*page)):
         task=dict(row)
         if task['h'] in sizes:task['partial']=sizes[task['h']]
         if task['mode']=='inbox' or task['src']=='LTX':
@@ -57,7 +80,7 @@ def live(app,env,h=None):
             task['progress']=app.progress.get(task['h'])
         tasks.append(task)
     sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if h else '')+'ORDER BY id DESC LIMIT 100'
-    return dict(tasks=tasks,disks=disks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
+    return dict(tasks=tasks,page=page,total=total,running=running,disks=disks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):
@@ -134,6 +157,7 @@ def update_locked(server,p,env,Stop):
         persist(app,candidate)
         env.update(delta)
         app.revision=secrets.token_hex(16)
+        audit_delta(app,before,delta)
         app.wake.set()
         return view(app,env)
     newserver=db=lock=None
@@ -164,6 +188,7 @@ def update_locked(server,p,env,Stop):
             db=lock=None
         app.q.cookies.clear();app.e.cookies.clear()
         app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
+        app.storage_due=0
         app.login_at=0
         app.catalog_until=0
         app.check_after=0
@@ -184,6 +209,7 @@ def update_locked(server,p,env,Stop):
             server.next_listener=newserver
             newserver=None
         app.revision=secrets.token_hex(16)
+        audit_delta(app,before,delta)
         app.wake.set()
         return view(app,env)
     finally:
