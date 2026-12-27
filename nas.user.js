@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.9
+// @version      0.6.10
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -12,6 +12,7 @@
 // @grant        GM_openInTab
 // @connect      192.168.8.10
 // @connect      localhost
+// @connect      ltxlib.dpdns.org
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
@@ -46,12 +47,20 @@ function namedMagnet(raw,match,label){
   if(ids.length!==1||!(names.length?names.every(n=>match.test(n)):match.test(label||'')))return;
   return 'magnet:?xt='+ids[0];
 }
+function edFiles(root,match){
+  const files=new Map();
+  for(const node of root.querySelectorAll('a[href^="ed2k:" i],a[href^="ed2k%3a" i],[data-ed2k],[data-clipboard-text^="ed2k" i]')){
+    const uri=ed2k(node.dataset.ed2k||node.dataset.clipboardText||node.getAttribute?.('href'),match);
+    if(uri)files.set(uri,{uri,label:decodeURIComponent(uri.split('|')[2])});
+  }
+  return files;
+}
 function links(root) {
   const seen=new Map();
   for(const a of root.querySelectorAll('a[href^="magnet:"], [data-magnet], [data-clipboard-text^="magnet:"]')){
     const magnet=a.dataset.magnet||a.dataset.clipboardText||a.href;
     const key=magnet?.match(/[?&]xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})(?:&|$)/i)?.[1];
-    if(key) seen.set(key.toLowerCase(),{magnet,label:(a.closest('.item, tr, li')||a).innerText.trim().replace(/\s+/g,' ').slice(0,135)+' · '+key.slice(0,8)});
+    if(key) seen.set(key.toLowerCase(),{magnet,label:((a.closest('.item, tr, li')||a).textContent||a.innerText||'').trim().replace(/\s+/g,' ').slice(0,135)+' · '+key.slice(0,8)});
   }
   return [...seen.values()];
 }
@@ -116,11 +125,7 @@ if(location.hostname==='ltxlib.dpdns.org'){
     if(/404 NOT FOUND|影片不存在|未找到影片|找不到该影片|没有找到相关影片|暂无资源|未找到相关资源/i.test(hint)){result={missing:true,error:'LTX：没有对应资源'};break;}
 
     const codePattern=codeMatch(req.code);
-    const files=new Map();
-    for(const node of page.querySelectorAll('a[href^="ed2k:" i],a[href^="ed2k%3a" i],[data-ed2k],[data-clipboard-text^="ed2k:" i],[data-clipboard-text^="ed2k%3a" i]')){
-      const uri=ed2k(node.dataset.ed2k||node.dataset.clipboardText||node.getAttribute?.('href'),codePattern);
-      if(uri)files.set(uri,{uri,label:decodeURIComponent(uri.split('|')[2])});
-    }
+    const files=edFiles(page,codePattern);
     const copies=[...page.querySelectorAll('.resource-acts button.copy-btn,button.copy-btn[title]')]
       .filter(b=>{
         const caption=[b.innerText,b.title,b.getAttribute?.('aria-label')].filter(Boolean).join(' ');
@@ -179,11 +184,45 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(i&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h});
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:069:'+code;
-async function lookup(code){
+const cacheKey=code=>'ltxlib:0610:'+code;
+function directResult(r,code,url){
+  if(r.status===404)return {missing:true,error:'LTXLib：没有对应资源'};
+  if(r.status===401||r.status===403)return {error:'LTXLib 访问受限（'+r.status+'）'};
+  if(r.status!==200)return {error:'LTXLib 暂时不可用（'+r.status+'）'};
+  if(r.finalUrl&&r.finalUrl.split(/[?#]/)[0]!==url)return {error:'LTXLib 返回了其他页面'};
+  // An inert template: never attach remote markup to JavDB or run the site's scripts.
+  const t=document.createElement('template');
+  t.innerHTML=r.responseText;
+  const root=t.content;
+  for(const node of root.querySelectorAll('script,style,noscript'))node.remove();
+  const text=root.textContent.normalize('NFKC').replace(/\s/g,'').toUpperCase();
+  if(/BACKEND.MAX_CONNREACHED|503SERVICEUNAVAILABLE/.test(text))return {error:'LTXLib 暂时不可用（503）'};
+  if(/ACCESSDENIED|JUSTAMOMENT|请验证您是真人/.test(text))return {error:'LTXLib 访问受限'};
+  if(text.includes('未找到与「'+code+'」匹配的作品'))return {missing:true,error:'LTXLib：没有对应资源'};
+  const match=codeMatch(code);
+  const rows=links(root).filter(x=>namedMagnet(x.magnet,match,x.label));
+  if(rows.length)return {rows};
+  const files=edFiles(root,match);
+  return files.size?{rows:[...files.values()]}:{error:'直连未能核对链接，可能需要网页加载'};
+}
+function directLookup(code){
+  const url='https://ltxlib.dpdns.org/movie/'+code;
+  return new Promise(resolve=>{
+    const fail=()=>resolve({error:'LTXLib 直连失败'});
+    GM_xmlhttpRequest({method:'GET',url,redirect:'error',timeout:5000,
+      onload:r=>{try{resolve(directResult(r,code,url))}catch{fail()}},
+      onerror:fail,onabort:fail,ontimeout:()=>resolve({error:'LTXLib 直连超时'})});
+  });
+}
+async function lookup(code,web){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
-  if(prev?.expires>Date.now())return prev.hit;
+  if(!web&&prev?.expires>Date.now())return prev.hit;
+  if(!web){
+    const hit=await directLookup(code);
+    if(hit.rows?.length||hit.missing)GM_setValue(cache,{hit,expires:Date.now()+60000});
+    return hit;
+  }
   const id=crypto.randomUUID(),key='lookup:'+id;
   const expires=Date.now()+3000;
   GM_setValue(key,{code,expires});
@@ -276,10 +315,19 @@ async function send(event,button,src,item){
     if(src==='LTX'){
       // Resolve the actual resource only on a user click, never while displaying availability.
       button.textContent='获取链接中…';
-      const hit=await lookup(code).catch(()=>({error:'无法打开 LTXLib，请重试'}));
+      const web=item?.web===true;
+      const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
       if(!button.isConnected||field.innerText.trim().toUpperCase()!==code||availability()!=='available')return;
       if(!hit.rows?.length){
         ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
+        if(!web){
+          clearActions(button);
+          if(!hit.missing){
+            const fallback=action('LTX',{web:true},'改用网页获取');
+            fallback.title='仅点击此按钮才会临时打开 LTXLib 标签页';
+            actions.append(fallback);
+          }
+        }
         manual();return;
       }
       if(hit.rows[0].uri){showThunder(hit.rows);return}
@@ -361,7 +409,7 @@ async function inspect(force=false){
     if(info===undefined||info?.ltx)return;
     if(state==='available'){
       const b=action('LTX',null,'发送 LTX 版本到 NAS');
-      b.title='点击后才从 LTXLib 获取链接；仅有 ED2K 时需另点按钮打开本机迅雷。';
+      b.title='点击后静默直连 LTXLib，不打开网页；仅有 ED2K 时需另点按钮打开本机迅雷。';
       actions.append(b);
     }else manual();
   }
