@@ -4,7 +4,7 @@ const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
   const negative=['wish','wishOnly','wishAndTag','absent','late'].includes(type);
-  const code=negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const code=type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative||type==='wishAndTag',watch;
@@ -20,6 +20,9 @@ async function run(type){
   let bar,sync,opened=0,closed=0,launched='',reads=0;
   const ed='ed2k://|file|'+code+'-LTX.mp4|123456|'+ '1'.repeat(32)+'|/';
   const rawEd=ed.replace('-LTX.mp4','.mp4%20LTX');
+  const choice=(uri,label=code+'-LTX.mp4')=>({isConnected:true,innerText:label,getAttribute:()=>uri,getClientRects:()=>[{}]});
+  const local=[choice(ed),choice(ed),choice(ed.replace(code,code+'0')),choice(ed.replace('-LTX','')),
+    choice(ed,code+'0-LTX'),choice(ed.replace('-LTX','-LTX-4K').replace('1'.repeat(32),'2'.repeat(32)))];
   let copyListener,prevented=false,unsafeClicks=0;
   for(const item of items)item.after=b=>item.button=b;
   const el=tag=>({tag,style:{},click(){launched=this.href},contains:()=>false,setAttribute(){},children:[],append(...a){this.children.push(...a)},remove(){this.isConnected=false},isConnected:true});
@@ -36,7 +39,7 @@ async function run(type){
         assert.equal(r.redirect,'error');
         if(type==='timeout')return r.ontimeout();
         const status=type==='503'?503:type==='blocked'?403:type==='404'?404:200;
-        return r.onload({status,finalUrl:r.url,responseText:'mock'});
+        return r.onload({status,finalUrl:r.url,responseText:type.startsWith('page')?'ED2K':'mock'});
       }
       const data=JSON.parse(r.data);
       calls.push({path:r.url,body:data});
@@ -45,7 +48,7 @@ async function run(type){
     },
     location:{hostname:'javdb.com',origin:'https://javdb.com'},alert(){},prompt:(q,v)=>{prompts.push([q,v]);return '2'},
     document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
-      querySelectorAll:q=>{reads++;assert.equal(q,'.magnet-links a[href^="magnet:"]');return items},createElement:tag=>tag==='template'?{content:{
+      querySelectorAll:q=>{reads++;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.equal(q,'.magnet-links a[href^="magnet:"]');return items},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
         querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:rawEd}}]:[]):
           q.includes('magnet:')&&['hit','wrong','different','changed'].includes(type)?[row(type==='wrong'?code+'0':code,'c')]:[]
@@ -111,6 +114,21 @@ async function run(type){
   if(type==='changed'){marked=false;watch()}
   await pending;
   assert.equal(direct,1);assert.equal(opened,0);assert.equal(closed,0);
+  if(type.startsWith('page')){
+    assert.equal(calls.length,beforeLookup);
+    const choices=active().filter(b=>b.textContent.includes('虚拟机迅雷'));
+    if(type==='pageempty'){assert.equal(choices.length,0);assert(active().some(b=>b.textContent==='改用网页获取'));return}
+    assert.equal(choices.length,2);assert(choices[1].textContent.includes('4K'));
+    await choices[1].onclick({...event,isTrusted:false});assert.equal(calls.length,beforeLookup);
+    if(type==='pagestale')local.at(-1).isConnected=false;
+    await choices[1].onclick(event);
+    if(type==='pagestale'){assert.equal(calls.length,beforeLookup);return}
+    assert.equal(calls.at(-1).body.ed2k,local.at(-1).getAttribute());
+    assert.equal(calls.at(-1).body.src,'LTX');
+    await choices[0].onclick(event);await choices[1].onclick(event);
+    assert.equal(calls.length,beforeLookup+1);assert.equal(opened,0);
+    console.log('PASS explicit page selection, no automatic submission or duplicates');return;
+  }
   if(type.startsWith('copy')||type==='unavailable'){
     const web=active().find(x=>x.textContent==='改用网页获取');
     assert(web);await web.onclick({...event,isTrusted:false});assert.equal(opened,0);
@@ -269,5 +287,5 @@ function testLinkHelpers(){
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
-  for(const k of ['wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
+  for(const k of ['page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
 })();

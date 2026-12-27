@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.2
+// @version      0.7.3
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -246,7 +246,8 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务'};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',
+    noAddress:/ed2k/i.test(raw)&&!checked&&!magnets.length&&!/ed2k(?::|%3a|\\u003a)|magnet:\?/i.test(raw)};
 }
 function directLookup(code,probe=false){
   const url='https://ltxlib.dpdns.org/movie/'+code;
@@ -264,7 +265,7 @@ GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
   if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
   alert(await probeOnly(value));
 });
-GM_registerMenuCommand('只读双例核对 0.7.2',async()=>{
+GM_registerMenuCommand('只读双例核对 0.7.3',async()=>{
   const results=[];
   for(const code of ['HMN-707','SONE-892'])results.push(await probeOnly(code));
   alert(results.join('\n\n'));
@@ -332,15 +333,39 @@ function availability(){
 let busy=false,observer,watch;
 const buttons=new Set();
 const matchesCode=codeMatch(code);
-function showThunder(rows){
+// An empty response never authorizes a submission. Offer only named, visible
+// alternatives in the current detail list and require a separate user choice.
+function pageChoices(){
+  const seen=new Map();
+  for(const a of document.querySelectorAll('.magnet-links a[href^="ed2k:" i],#magnets-content a[href^="ed2k:" i]')){
+    if(!a.isConnected||!a.getClientRects().length)continue;
+    const uri=ed2k(a.getAttribute('href'),matchesCode);
+    if(!uri)continue;
+    const [, ,encoded,size,hash]=uri.split('|');
+    const name=decodeURIComponent(encoded);
+    const marked=/(?:^|[^A-Z0-9])LTX(?![A-Z0-9])/i;
+    const label=a.innerText||'';
+    if(!marked.test(name)||!marked.test(label)||!matchesCode.test(label))continue;
+    const id=hash.toLowerCase()+':'+size;
+    if(!seen.has(id))seen.set(id,{uri,label:name});
+  }
+  return [...seen.values()];
+}
+function showThunder(rows,local=false){
   // ed2k://|file|... is not a valid browser host. Preserve its ASCII, encoded filename
   // and hash inside a Thunder URI. Navigation must come from a real, separate click.
   const files=rows.map(row=>ed2k(row.uri,matchesCode));
   if(!files.length||files.some(uri=>!uri))throw Error('ED2K 文件名与番号不匹配');
   clearActions();
-  ltx.textContent='LTX：有版本 · ED2K（'+files.length+'）';
+  ltx.textContent=local?'LTXLib 未返回地址 · 请从本页选择，尚未提交':'LTX：有版本 · ED2K（'+files.length+'）';
   files.forEach((uri,i)=>{
     const suffix=files.length===1?'':' '+(i+1);
+    if(local){
+      const remote=action('LTX',{uri,local:true},'发送到虚拟机迅雷 · '+rows[i].label+' · '+(Number(uri.split('|')[3])/2**30).toFixed(2)+' GiB');
+      remote.style.whiteSpace='normal';remote.style.height='auto';remote.style.overflowWrap='anywhere';
+      actions.append(remote);
+      return;
+    }
     const link=make('a','用本机迅雷下载'+suffix);
     const fallback=make('button','查看 ED2K'+suffix);
     const href='thunder://'+btoa('AA'+uri+'ZZ');
@@ -368,10 +393,13 @@ function showThunder(rows){
   });
 }
 async function send(event,button,src,item){
-  if(!event.isTrusted||busy||!button.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+  if(!event.isTrusted||busy||button.disabled||!button.isConnected||field.innerText.trim().toUpperCase()!==code)return;
   if(src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))return;
   if(src==='LTX'&&availability()!=='available')return;
 
+  if(item?.local&&!pageChoices().some(row=>row.uri===item.uri)){
+    button.disabled=true;button.textContent='本页资源已变化，请重新检查';return;
+  }
   busy=true;
   const old=button.textContent;
   button.disabled=true;button.textContent='发送中…';
@@ -383,6 +411,14 @@ async function send(event,button,src,item){
       const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
       if(!button.isConnected||field.innerText.trim().toUpperCase()!==code||availability()!=='available')return;
       if(!hit.rows?.length){
+        if(!web&&hit.noAddress){
+          const options=pageChoices();
+          if(options.length){
+            showThunder(options,true);
+            actions.append(action('LTX',{web:true},'改用网页获取'));
+            return;
+          }
+        }
         ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
         if(!web){
           clearActions(button);
@@ -413,6 +449,10 @@ async function send(event,button,src,item){
       r=await api('/add',{...p,mode:mode==='1'?'version':'upgrade'});
     }
     if(r.error||r.phase==='cancelled')throw Error(r.error||'任务已取消');
+    if(item?.local){
+      clearActions(button);
+      ltx.textContent='本页 ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
+    }
     button.textContent=r.phase==='skipped'?'已有普通版，已跳过':r.phase==='done'?'已入库':'已提交 · '+r.phase;
   }catch(e){alert(e.message)}
   finally{
