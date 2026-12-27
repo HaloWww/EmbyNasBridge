@@ -37,12 +37,21 @@ def mark_quality(nfo,size):
     if uhd(*size):ElementTree.SubElement(root,'tag').text='4K'
     write_nfo(tree,nfo)
 
+def media_tags(row):
+    # Emby may return TagItems instead of Tags even when Fields includes Tags.
+    names=[]
+    for field in ('Tags','TagItems'):
+        for value in row.get(field) or []:
+            name=value.get('Name') if isinstance(value,dict) else value
+            if isinstance(name,str) and name.strip():names.append(name.strip())
+    return list(dict.fromkeys(names))
+
 def version_tags(row):
     # The scraper also emits each genre as <tag>. Availability is not the file version.
     def compact(value):return ''.join(str(value).upper().split())
     genres={compact(x) for x in row.get('Genres') or []}
     hints=genres & {'LTX破解','LTX破解版'}
-    return [tag for tag in row.get('Tags') or [] if compact(tag) not in hints]
+    return [tag for tag in media_tags(row) if compact(tag) not in hints]
 
 def mark_ltx(nfo):
     tree=ElementTree.parse(nfo)
@@ -281,7 +290,7 @@ class Bridge:
     def protected(self,path,row):
         # A positive hint is sufficient to protect, never sufficient to tag the incoming video.
         if re.search(r'(?i)(?<![a-z0-9])(?:4k|8k|2160p|4320p|uhd)(?![a-z0-9])',
-                     str([path.name,path.parent.name,row.get('Tags'),row.get('Name'),[x.get('Name') for x in row.get('MediaSources') or []]])):return True
+                     str([path.name,path.parent.name,media_tags(row),row.get('Name'),[x.get('Name') for x in row.get('MediaSources') or []]])):return True
         for src in [row]+(row.get('MediaSources') or []):
             for stream in src.get('MediaStreams') or []:
                 if stream.get('Type')=='Video' and uhd(int(stream.get('Width') or 0),int(stream.get('Height') or 0)):return True
@@ -299,9 +308,9 @@ class Bridge:
         raw=Path(row.get('Path') or '')
         if len(sources)!=1 or sources[0].get('Path')!=str(raw) or not raw.is_absolute():
             raise Stop('不覆盖多版本或无法核对路径的影片')
-        if len(version_tags(row))!=len(row.get('Tags') or []):
+        if len(version_tags(row))!=len(media_tags(row)):
             raise Stop('原版带有 LTX 类别，文件版本不明确，不自动覆盖')
-        if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',str([row.get('Name'),row.get('Tags'),sources[0].get('Name'),str(raw)])):
+        if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',str([row.get('Name'),media_tags(row),sources[0].get('Name'),str(raw)])):
             raise Stop('已有 LTX，不覆盖')
         if raw.is_symlink() or not raw.is_file():raise Stop('原片路径异常')
         if self.protected(raw,row):return None

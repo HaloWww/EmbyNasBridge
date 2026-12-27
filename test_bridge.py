@@ -117,7 +117,13 @@ with TemporaryDirectory() as d:
     Fake.items[1].update(Genres=['LTX破解'],Tags=['LTX破解'])
     assert post('status',code=c)==dict(count=1,versions=['普通版'],ltx=False)
     assert b.matches(c)[0]['ltx'] is False
-    Fake.items[1]['Tags'].append('LTX')
+    Fake.items[1].update(Tags=None,TagItems=[dict(Name='LTX破解')])
+    assert not post('status',code=c)['ltx']
+    Fake.items[1]['TagItems'].append(dict(Name='LTX',Id=30421))
+    assert post('status',code=c)['ltx']
+    assert b.matches(c)[0]['ltx']
+    Fake.items[1].pop('TagItems')
+    Fake.items[1]['Tags']=['LTX破解','LTX']
     assert post('status',code=c)['ltx']
     Fake.items[1].update(Tags=['LTX破解'],Genres=[])
     assert post('status',code=c)['ltx']  # unconfirmed tag: keep the overwrite guard
@@ -511,6 +517,8 @@ with TemporaryDirectory() as d:
     pixels.side_effect=None
     pixels.return_value=(1920,1080)
     assert b.protected(target,dict(Tags=['4K']))
+    assert b.protected(target,dict(Tags=[],TagItems=[dict(Name='4K')]))
+    print('PASS Emby TagItems for LTX and 4K; genre hints excluded')
     assert b.protected(target,dict(MediaStreams=[dict(Type='Video',Width=3840,Height=2160)]))
     pixels.return_value=None
     assert b.protected(target,{})
