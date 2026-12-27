@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.10
+// @version      0.6.11
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -184,8 +184,21 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(i&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h});
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:0610:'+code;
-function directResult(r,code,url){
+const cacheKey=code=>'ltxlib:0611:'+code;
+// Read only complete URI literals. Never evaluate a remote script or fetch its dependencies.
+function embeddedFiles(text,match,files){
+  if(!text||text.length>4000000||!/ed2k/i.test(text))return;
+  const source=text.replace(/\\u(002f|003a|007c|0020|0025|002b|002e|002d)/gi,(_,h)=>String.fromCharCode(parseInt(h,16)))
+    .replace(/\\\//g,'/');
+  for(const token of source.matchAll(/ed2k(?:[:]|%3a)(?:\/|%2f){2}(?:\||%7c)file(?:\||%7c)[^<>"\r\n]{1,4096}?(?:\||%7c)\d{1,16}(?:\||%7c)[a-f0-9]{32}(?:\||%7c)(?:\/|%2f)(?=$|[\s"'`,;)\]}<])/gi)){
+    const uri=ed2k(token[0],match);
+    if(uri)files.set(uri,{uri,label:decodeURIComponent(uri.split('|')[2])});
+  }
+}
+function directResult(r,code,url,probe=false){
+  const raw=r.responseText||'';
+  if((r.status===403||r.status===200)&&raw.length<32768&&/challenge|just a moment|请验证您是真人/i.test(raw))
+    return {error:'LTXLib 返回浏览器验证页（HTTP '+r.status+'），未取得影片数据'};
   if(r.status===404)return {missing:true,error:'LTXLib：没有对应资源'};
   if(r.status===401||r.status===403)return {error:'LTXLib 访问受限（'+r.status+'）'};
   if(r.status!==200)return {error:'LTXLib 暂时不可用（'+r.status+'）'};
@@ -194,26 +207,51 @@ function directResult(r,code,url){
   const t=document.createElement('template');
   t.innerHTML=r.responseText;
   const root=t.content;
-  for(const node of root.querySelectorAll('script,style,noscript'))node.remove();
+  const scripts=[...root.querySelectorAll('script,style,noscript')];
+  for(const node of scripts)node.remove();
+  if(root.querySelector?.('input[type=password]'))return {error:'LTXLib 返回登录页（HTTP 200）'};
   const text=root.textContent.normalize('NFKC').replace(/\s/g,'').toUpperCase();
   if(/BACKEND.MAX_CONNREACHED|503SERVICEUNAVAILABLE/.test(text))return {error:'LTXLib 暂时不可用（503）'};
   if(/ACCESSDENIED|JUSTAMOMENT|请验证您是真人/.test(text))return {error:'LTXLib 访问受限'};
   if(text.includes('未找到与「'+code+'」匹配的作品'))return {missing:true,error:'LTXLib：没有对应资源'};
   const match=codeMatch(code);
   const rows=links(root).filter(x=>namedMagnet(x.magnet,match,x.label));
-  if(rows.length)return {rows};
+  if(!probe&&rows.length)return {rows};
   const files=edFiles(root,match);
-  return files.size?{rows:[...files.values()]}:{error:'直连未能核对链接，可能需要网页加载'};
+  if(!files.size){
+    embeddedFiles(root.textContent,match,files);
+    for(const node of scripts)if(node.tagName==='SCRIPT')embeddedFiles(node.textContent,match,files);
+    for(const node of root.querySelectorAll('[data-url],[data-link],[data-copy],[data-clipboard-text],textarea')){
+      for(const value of [node.dataset?.url,node.dataset?.link,node.dataset?.copy,node.dataset?.clipboardText,node.value])
+        embeddedFiles(value,match,files);
+    }
+  }
+  if(files.size)return {rows:[...files.values()]};
+  if(rows.length)return {rows};
+  const reason=/ed2k|magnet:/i.test(raw)?'链接格式或番号未通过核对':
+    root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':'响应未包含可核对的链接，可能需要动态加载';
+  return {error:'LTXLib HTTP 200：'+reason};
 }
-function directLookup(code){
+function directLookup(code,probe=false){
   const url='https://ltxlib.dpdns.org/movie/'+code;
   return new Promise(resolve=>{
     const fail=()=>resolve({error:'LTXLib 直连失败'});
-    GM_xmlhttpRequest({method:'GET',url,redirect:'error',timeout:5000,
-      onload:r=>{try{resolve(directResult(r,code,url))}catch{fail()}},
+    GM_xmlhttpRequest({method:'GET',url,anonymous:false,redirect:'error',timeout:5000,
+      onload:r=>{try{resolve(directResult(r,code,url,probe))}catch{fail()}},
       onerror:fail,onabort:fail,ontimeout:()=>resolve({error:'LTXLib 直连超时'})});
   });
 }
+// A separate read-only path: no cache, web fallback, NAS API, clipboard or navigation.
+GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
+  const value=prompt('输入番号（只核对链接，不下载）','SONE-892')?.trim().toUpperCase();
+  if(!value)return;
+  if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
+  const hit=await directLookup(value,true).catch(()=>({error:'直连失败'}));
+  if(!hit.rows?.length)return alert(value+' · '+hit.error);
+  const ed=hit.rows.filter(x=>x.uri);
+  alert(value+' · HTTP 200 · '+(ed.length?'已核对 ED2K：'+ed.length+'\n'+ed.map(x=>x.label).join('\n'):
+    '只找到匹配磁力，未取得 ED2K')+'\n未启动迅雷或提交下载');
+});
 async function lookup(code,web){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
