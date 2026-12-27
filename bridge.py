@@ -147,6 +147,8 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,h TEXT,code TEXT,stamp INTEGER,level TEXT,detail TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS clips(h TEXT PRIMARY KEY,old_id TEXT,records TEXT)')
         self.progress={}
+        self.cookie_lock=Lock()
+        self.cookie_result=None
         self.last_check=0
         self.session_state='尚未检测'
         self.cache_hits=0
@@ -232,6 +234,7 @@ class Bridge:
         expected=Path(plan['alias']) if plan else Path(env['EMBY_LIBRARY'])/dest.name
         result=self.emby('Items',params=dict(SearchTerm=task['code'],Recursive='true',Fields='Path,MediaSources',
                         IncludeItemTypes='Movie,Video',Limit=100)).json()
+        present=False
         for row in result['Items']:
             for src in row.get('MediaSources') or []:
                 path=Path(src.get('Path') or '')
@@ -240,9 +243,10 @@ class Bridge:
                 stem=task['code']+('-LTX' if task['src']=='LTX' else '')
                 if (path.is_absolute() and (path.parent==expected or path.parent.resolve()==dest.resolve())
                     and path.stem==stem and file.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
-                    and not file.is_symlink() and file.is_file() and src.get('Size')==file.stat().st_size>0):
-                    return {'indexed':True,'id':row['Id']}
-        return {'indexed':False}
+                    and not file.is_symlink() and file.is_file() and file.stat().st_size>0):
+                    present=True
+                    if src.get('Size')==file.stat().st_size:return {'indexed':True,'id':row['Id']}
+        return {'indexed':False,'present':present}
 
     def catalog(self,cached):
         with self.catalog_lock:
@@ -517,25 +521,59 @@ class Bridge:
             raise Stop('下载文件大小或映射错误')
         return path
 
-    def probe(self):
-        self.last_check=int(time.time())
-        self.next_probe=self.last_check+int(env.get('PROBE_HOURS','6'))*3600
-        if not env.get('JAVDB_COOKIE'):
-            self.session_state='未设置，使用公开页面'
-            return
+    @staticmethod
+    def check_login(header):
         try:
             with requests.Session() as session:
                 session.trust_env=False
-                res=session.get('https://javdb.com/',headers={'Cookie':env['JAVDB_COOKIE']},
-                                timeout=(4,8),allow_redirects=False)
+                res=session.get('https://javdb.com/',headers={'Cookie':header},
+                                timeout=(3,6),allow_redirects=False)
             if res.status_code!=200:
-                self.session_state=f'站点返回 HTTP {res.status_code}，登录状态未知'
-            elif re.search(r'href="(?:https://javdb.com)?/(?:logout|sign_out|users/sign_out)(?:[?"]|$)',res.text):
-                self.session_state='已登录'
-            elif 'href="/login"' in res.text:
-                self.session_state='页面提示登录，请检查 Cookie'
-            else:self.session_state='未识别登录状态'
-        except Exception:self.session_state='无法检测，稍后重试'
+                return 'unknown',f'站点返回 HTTP {res.status_code}，暂时无法确认登录'
+            if re.search(r'(?i)href\s*=\s*["\x27](?:https://javdb\.com)?/(?:logout|sign_out|users/sign_out)(?:[?/"\x27]|$)',res.text):
+                return 'valid','已登录，Cookie 有效'
+            if re.search(r'(?i)href\s*=\s*["\x27](?:https://javdb\.com)?/(?:login|users/sign_in)(?:[?/"\x27]|$)',res.text):
+                return 'invalid','未登录，Cookie 可能已过期或不完整'
+            return 'unknown','未识别到登录标记，可能是验证页'
+        except requests.RequestException:
+            return 'unknown','访问超时或网络异常，暂时无法确认登录'
+
+    def check_cookie(self,value,manual=False):
+        if value=='':return dict(status='empty',message='未设置，使用公开页面')
+        try:header=panel.cookie_header(value)
+        except ValueError as exc:return dict(status='format',message=str(exc))
+        key=hashlib.sha256(header.encode()).digest()
+        def worker():
+            try:status,msg=self.check_login(header)
+            except Exception:status,msg='unknown','暂时无法确认登录'
+            now=int(time.time())
+            result=dict(status=status,message='格式正确 · '+msg,checked=now)
+            with self.cookie_lock:
+                self.cookie_result=(key,result)
+                if value==env.get('JAVDB_COOKIE'):
+                    self.session_state=result['message']
+                    self.last_check=now
+        with self.cookie_lock:
+            if self.cookie_result:
+                k,answer=self.cookie_result
+                if answer['status']=='pending':
+                    return answer if k==key else dict(status='busy',message='正在完成上一次检测')
+                if not manual and k==key and time.time()-answer['checked']<90:
+                    if value==env.get('JAVDB_COOKIE'):
+                        self.session_state=answer['message']
+                        self.last_check=answer['checked']
+                    return answer
+            result=dict(status='pending',message='格式正确 · 正在核对 JavDB 登录状态…')
+            self.cookie_result=(key,result)
+            Thread(target=worker,daemon=True).start()
+            return result
+
+    def probe(self):
+        result=self.check_cookie(env.get('JAVDB_COOKIE',''))
+        self.next_probe=time.time()+(2 if result['status'] in ('busy','pending') else int(env.get('PROBE_HOURS','6'))*3600)
+        if result['status'] in ('empty','format'):
+            self.session_state=result['message']
+            self.last_check=int(time.time())
 
     def prune_cache(self):
         self.next_prune=time.time()+3600
@@ -665,7 +703,8 @@ class Bridge:
         for private in (False,True):
             if private:
                 if not env.get('JAVDB_COOKIE'):raise Deferred('需要登录或页面不可用')
-                child['JAVDB_COOKIE']=env['JAVDB_COOKIE']
+                try:child['JAVDB_COOKIE']=panel.cookie_header(env['JAVDB_COOKIE'])
+                except ValueError as exc:raise Deferred(str(exc)) from exc
             self.note(t,'刮削 JavDB 元数据和封面（登录）' if private else '刮削 JavDB 元数据和封面（公开页面）')
             try:
                 proc=subprocess.run([sys.executable,str(HOME/'scrape_cli.py'),code,'--config',str(cfg),
@@ -1129,27 +1168,30 @@ class Bridge:
         h=t['h']
         now=int(time.time())
         row=self.db.execute('SELECT * FROM index_wait WHERE h=?',(h,)).fetchone()
-        started,due,tries=(row['started'],row['due'],row['tries']) if row else (now,now+120,0)
+        started,due,tries=(row['started'],row['due'],row['tries']) if row else (now,now+300,0)
         if not row:self.db.execute('INSERT INTO index_wait VALUES(?,?,?,?)',(h,started,due,0))
-        if tries and now<due and now-started<1800:
-            self.note(t,'等待 Emby 核对影片路径和大小',extra=f'已等 {now-started} 秒 · {due-now} 秒后复查')
-            return None
+        # Poll for completed metadata independently of expensive scan notifications.
+        present=False
         try:
             result=self.verify_item(h)
             if result['indexed']:
                 self.db.execute('DELETE FROM index_wait WHERE h=?',(h,))
                 return result
+            present=result.get('present',False)
         except (requests.RequestException,Stop) as exc:
             if isinstance(exc,Stop) and not str(exc).startswith('接口 HTTP 5'):raise
+            self.note(t,'Emby 暂不可达，保留文件并稍后核对',level='warn')
+            if now-started>=1800:raise Stop('Emby 核对超时，保留文件，请检查连接后重试')
+            return None
         if now-started>=1800:raise Stop('Emby 收录核对超时，保留现有文件，请检查媒体库后重试')
-        if now>=due:
+        if not present and now>=due and tries<2:
             tries+=1
-            due=now+min(300,30*2**min(tries,4))
+            due=now+300
             self.db.execute('UPDATE index_wait SET due=?,tries=? WHERE h=?',(due,tries,h))
             try:self.notify_library(t,dest)
             except (requests.RequestException,Stop):
                 self.note(t,'重新通知失败，将继续核对',level='warn')
-        self.note(t,'等待 Emby 核对影片路径和大小',extra=f'已等 {now-started} 秒 · 重新通知 {tries} 次')
+        self.note(t,'Emby 已发现文件，等待媒体信息和大小' if present else '等待 Emby 发现影片路径',extra=f'已等 {now-started} 秒 · 重新通知 {tries} 次')
         return None
 
     def step(self,t):
@@ -1499,7 +1541,7 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -1510,7 +1552,9 @@ class API(BaseHTTPRequestHandler):
             if not 0<n<=32768: raise Stop('请求长度异常')
             p=json.loads(self.rfile.read(n))
             app=self.server.app
-            if self.path=='/settings/live':result=panel.live(app,env,p.get('h'))
+            if self.path=='/settings/check-cookie':
+                result=app.check_cookie(p.get('value',env.get('JAVDB_COOKIE','')),p.get('manual') is True)
+            elif self.path=='/settings/live':result=panel.live(app,env,p.get('h'))
             elif self.path=='/settings/import-ltx':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
                 try:

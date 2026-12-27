@@ -60,7 +60,7 @@ const tips={
  ALLOW_SHARED_DEVICE:'允许下载缓存和媒体库放在同一分区。使用叠瓦盘建议关闭，让下载和临时写入留在 SSD。',
  PROBE_HOURS:'每隔多久检查一次登录状态。默认 6 小时，范围 1–168。站点临时不可用不代表登录失效。',
  CACHE_DAYS:'按番号和版本在 SSD 保存简介和封面，默认 30 天，最多 256 份。填 0 关闭；缓存不会保存视频。',
- JAVDB_COOKIE:'公开页面能正常刮削就不用填。需要登录时再填 JavDB 的登录凭据，不要分享给别人。',
+ JAVDB_COOKIE:'支持 name=value; name2=value2，也可粘贴 Cookie 或单条 Set-Cookie。停止输入后由 NAS 检查登录。只有点击保存才会生效。',
  BIND:'决定从哪个 IP 访问面板和接口。填 NAS 局域网地址可供其他设备访问；127.0.0.1 只能在 NAS 本机访问。',
  PORT:'面板和油猴共用的端口，默认 8765。可填 1024–65535 中未占用的端口，改后记得更新油猴地址。',
  TOKEN:'油猴连接 NAS 的通行证，不是 Emby 密钥。用 32–256 位字母、数字、短横线或下划线。更换后油猴也要同步更新。',
@@ -102,7 +102,44 @@ async function api(action,data={}){
  if(r.status===401)throw Error('管理密码错误或面板尚未初始化');
  const v=await r.json();if(!r.ok)throw Error(v.error);return v;
 }
+let cookieRevision=0;
+function bindCookie(box,x){
+ const status=make('p',''),test=make('button','立即检测'),clear=make('button','清除 Cookie');
+ status.setAttribute('role','status');
+ const original=x.oninput;
+ let timer;
+ function schedule(manual=false,delay=0){
+  const seq=++cookieRevision;
+  clearTimeout(timer);
+  const draft=Object.hasOwn(changes,'JAVDB_COOKIE');
+  const value=draft?changes.JAVDB_COOKIE:undefined;
+  const fresh=()=>seq===cookieRevision&&status.isConnected;
+  status.className='';
+  if(draft&&!value){status.textContent='保存后清除 Cookie';return}
+  if(!draft&&!state.configured.includes('JAVDB_COOKIE')){status.textContent='未设置，使用公开页面';return}
+  status.textContent='等待检测…';
+  async function poll(){
+   if(!fresh())return;
+   try{
+    const res=await api('check-cookie',{value,manual});
+    manual=false;
+    if(!fresh())return;
+    status.className=['invalid','format'].includes(res.status)?'bad':'';
+    status.textContent=(draft?'待保存 · ':'已保存 · ')+res.message+(res.checked?' · '+new Date(res.checked*1000).toLocaleTimeString():'');
+    if(['busy','pending'].includes(res.status))timer=setTimeout(poll,700);
+   }catch(e){if(fresh())status.textContent='检测失败：'+e.message}
+  }
+  timer=setTimeout(poll,delay);
+ }
+ x.oninput=()=>{original();schedule(false,800)};
+ test.onclick=()=>schedule(true);
+ clear.onclick=()=>{changes.JAVDB_COOKIE='';x.value='';schedule();msg('保存后清除 Cookie')};
+ box.append(status,test,clear);
+ schedule();
+}
 function show(){
+ cookieRevision++;
+
  hideTip();
  const [name,help,fields]=groups[tab];el('title').textContent=name;el('help').textContent=help;
  el('tabs').replaceChildren();el('grid').replaceChildren();el('log').replaceChildren();
@@ -110,7 +147,7 @@ function show(){
  if(state.scrape&&(name==='刮削'||!tab)){
   const s=state.scrape;
   el('log').append(make('p','待刮削重试：'+s.waiting+' 部　·　本次运行复用缓存：'+s.hits+' 次　·　'+s.last));
-  if(tab)el('log').append(make('p','登录检测：'+s.status+'　'+(s.checked?new Date(s.checked*1000).toLocaleString():'')));
+  if(!tab)el('log').append(make('p','上次登录检测：'+s.status+'　'+(s.checked?new Date(s.checked*1000).toLocaleString():'')));
  }
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
@@ -230,7 +267,7 @@ function show(){
   else if(secret){x.type='password';x.autocomplete='new-password';x.placeholder=state.configured.includes(k)?'已设置 · 留空不修改':'未设置'}
   x.value=changes[k]??state.values[k]??'';
   x.oninput=()=>{if(x.value===(state.values[k]??''))delete changes[k];else changes[k]=x.value;msg('待保存：'+Object.keys(changes).length+' 项')};
-  l.append(x,make('small',k));if(k==='JAVDB_COOKIE'){const clear=make('button','清除 Cookie');clear.onclick=()=>{changes[k]='';x.value='';msg('保存后清除 Cookie')};l.append(clear)}
+  l.append(x,make('small',k));if(k==='JAVDB_COOKIE')bindCookie(l,x);
   el('grid').append(l)
  }
 }
@@ -247,7 +284,22 @@ el('save').onclick=async()=>{
  if(!confirm('保存并生效：'+Object.keys(changes).join('、')+'？'))return;
  const move=changes.BIND||changes.PORT;
  el('save').disabled=true;
- try{state=await api('save',{revision:state.revision,changes});if(changes.PANEL_KEY)key=changes.PANEL_KEY;
+ try{
+ if(changes.JAVDB_COOKIE){
+  const value=changes.JAVDB_COOKIE;
+  let verdict=await api('check-cookie',{value});
+  for(let attempt=0;attempt<24&&['busy','pending'].includes(verdict.status);attempt++){
+    msg('正在核对 Cookie…');
+    await new Promise(resolve=>setTimeout(resolve,700));
+    if(value!==changes.JAVDB_COOKIE)return msg('内容已变化，请重新保存',true);
+    verdict=await api('check-cookie',{value});
+  }
+  if(value!==changes.JAVDB_COOKIE)return msg('内容已变化，请重新保存',true);
+  if(['format','invalid'].includes(verdict.status))return msg(verdict.message,true);
+  if(['pending','busy'].includes(verdict.status))return msg('正在核对 Cookie，请检测结束后保存');
+  if(verdict.status==='unknown'&&!confirm(verdict.message+'。仍要保存吗？'))return;
+ }
+ state=await api('save',{revision:state.revision,changes});if(changes.PANEL_KEY)key=changes.PANEL_KEY;
  changes={};show();msg('已保存并生效');if(move)location.assign('http://'+state.values.BIND+':'+state.values.PORT+'/')}
  catch(e){msg(e.message,true)}finally{el('save').disabled=false}
 };

@@ -43,10 +43,14 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
     try:
         assert '管理中心' in client.get(url).text
         call(expected=401,key=env['TOKEN'])
+        call('check-cookie',401,key=env['TOKEN'],value='a=b')
+        assert call('check-cookie')['status']=='empty'
+        verdict=call('check-cookie',value='not-a-secret')
+        assert verdict['status']=='format' and 'not-a-secret' not in str(verdict)
         x=call()
         assert 'SECRET-EMBY' not in str(x)
         rev=x['revision']
-        for invalid in [{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'WATCH_DIR':env['SSD']},{'WATCH_INTERVAL':'0'},{'EMBY':'http://other'}]:
+        for invalid in [{'JAVDB_COOKIE':'bad-format'},{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'WATCH_DIR':env['SSD']},{'WATCH_INTERVAL':'0'},{'EMBY':'http://other'}]:
             call('save',400,revision=rev,changes=invalid)
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0));sock.listen()

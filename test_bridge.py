@@ -81,7 +81,7 @@ with TemporaryDirectory() as d:
         path.mkdir()
         env[k]=str(path)
     mock,url=serve(Fake)
-    env.update(EMBY=url,QB=url,EMBY_FOLDER_ID='1234',EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='fake',
+    env.update(EMBY=url,QB=url,EMBY_FOLDER_ID='1234',EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='session=fake',
         ALLOW_SHARED_DEVICE='yes',SSD_RESERVE_GIB='0',RESERVE_GIB='0',QB_SSD='/download',EMBY_LIBRARY='/movies',
         TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
     api,base=serve(API)
@@ -111,6 +111,17 @@ with TemporaryDirectory() as d:
     side.write_text('<movie><id>TEST-099</id><num>TEST-099</num></movie>')
     assert b.titled_original(named,'TEST-099')
     print('PASS descriptive original requires matching filename, id and num')
+    assert panel.cookie_header('Set-Cookie: sid=a=b; Path=/; Secure; HttpOnly; SameSite=Lax')=='sid=a=b'
+    assert panel.cookie_header('Cookie: a=b; c=d')=='a=b; c=d'
+    for invalid in ['not-cookie','a=','a=1; a=2','k=a b','a=1\nBad: b']:
+        try:panel.cookie_header(invalid)
+        except ValueError:pass
+        else:raise AssertionError('invalid cookie accepted')
+    for http,html,expected in [(200,'<a href="/logout">','valid'),(200,'<a href="/login">','invalid'),(403,'','unknown'),(200,'challenge','unknown')]:
+        with patch.object(requests.Session,'get',return_value=SimpleNamespace(status_code=http,text=html)) as get:
+            assert b.check_login('sid=test')[0]==expected
+            assert get.call_args.kwargs['allow_redirects']==False
+    print('PASS cookie parser and login indicators distinguish invalid from unavailable')
     print('PASS special codes, filename ambiguity and scraper normalization')
     subs=b.subtitle_map(['ABC-123.mp4','abc_123 [简体].srt','ABC-123.idx','ABC-123.sub'],'ABC-123-LTX')
     assert [n for n,_ in subs]==['ABC-123-LTX.zh-Hans.srt','ABC-123-LTX.idx','ABC-123-LTX.sub']
@@ -215,10 +226,16 @@ with TemporaryDirectory() as d:
     Fake.items.append(indexed('78',c,dest/'TEST-101-LTX.mp4',1))
     b.cycle()
     assert (backup/video.name).read_bytes()==b'a'*4096
+    b.db.execute('UPDATE index_wait SET due=0 WHERE h=?',(z,))
+    count_before=len(Fake.notifications)
+    b.cycle()
+    assert len(Fake.notifications)==count_before and b.verify_item(z)['present']
+    b.db.execute('UPDATE index_wait SET tries=3,due=? WHERE h=?',(int(time.time())+300,z))
     Fake.items[-1]['MediaSources'][0]['Size']=4096
     assert b.verify_item(z)['id']=='78'
     b.cycle()
     assert not backup.exists()
+    print('PASS no repeat scan for known path; prompt verification during notification backoff')
     assert (dest/'TEST-101-LTX.zh-Hans.srt').read_bytes()==b'original subtitles'
     env['LTX_REPLACE']='no'
     # Losing the index after the first check must still preserve the download.

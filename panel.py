@@ -20,6 +20,24 @@ def load(env):
         env.update(values)
     return path
 
+def cookie_header(value):
+    """Accept Cookie and a single Set-Cookie; never send response attributes."""
+    if not isinstance(value,str) or not value.strip() or len(value)>16384 or not value.isascii():
+        raise ValueError('请填写完整 Cookie，例如 name=value; name2=value2')
+    if re.search(r'[\x00-\x1f\x7f]',value):raise ValueError('Cookie 不能包含换行或控制字符')
+    value=re.sub(r'^\s*(?:set-cookie|cookie)\s*:\s*','',value,flags=re.I)
+    result={}
+    for entry in value.strip().rstrip(';').split(';'):
+        name,sep,v=entry.strip().partition('=')
+        if name.lower() in ('secure','httponly','partitioned') and not sep:continue
+        if name.lower() in ('path','domain','expires','max-age','samesite','priority') and sep:continue
+        if not sep or not re.fullmatch(r"[!#$%&'*+\-.^_~a-zA-Z0-9|]+",name):
+            raise ValueError('格式错误：每项应为名称=值，各项用英文分号分隔')
+        if re.search(r'[\s,\\]',v) or name in result:raise ValueError('Cookie 包含空格、重复名称或无效分隔符')
+        result[name]=v
+    if not any(result.values()):raise ValueError('未找到有效的 Cookie 键值对')
+    return '; '.join(k+'='+v for k,v in result.items())
+
 def current(env):
     return {k:env.get(k,defaults.get(k,'')) for k in fields}
 
@@ -103,6 +121,9 @@ def update_locked(server,p,env,Stop):
     changes=p.get('changes')
     if not isinstance(changes,dict) or not set(changes)<=set(fields):raise Stop('未知字段')
     if any(not isinstance(v,str) or re.search(r'[\x00-\x1f]',v) for v in changes.values()):raise Stop('非法内容')
+    if changes.get('JAVDB_COOKIE'):
+        try:changes=dict(changes,JAVDB_COOKIE=cookie_header(changes['JAVDB_COOKIE']))
+        except ValueError as exc:raise Stop(str(exc)) from exc
     delta={k:v for k,v in changes.items() if v!=before[k]}
     if not delta:return view(app,env)
     candidate=before|delta
