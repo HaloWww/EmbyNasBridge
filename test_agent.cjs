@@ -82,7 +82,7 @@ vm.runInNewContext(agent,sandbox);
  let pulled=[];
  sandbox.xunlei.tasks.file.access=async({fileIndex})=>{pulled.push(fileIndex);return {url:'mock:'+fileIndex}};
  sandbox.api=async(p,data)=>{
-   if(p.op==='plan'){assert.deepEqual(Array.from(p.files,f=>f.name),['main.mkv']);return {}}
+   if(p.op==='plan'){assert.equal(p.mainOnly,true);assert.deepEqual(Array.from(p.files,f=>f.name),['main.mkv']);return {}}
    if(p.op==='next')return {index:0,offset:0,size:51};
    assert.equal(p.op,'chunk');assert.equal(p.index,0);assert.equal(data.length,51);return {done:true};
  };

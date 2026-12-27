@@ -111,7 +111,7 @@ async function job(p){
     log('Unexpected files '+String(d.meta.res.files.length));
     return api({...p,op:'error'});
   }
-  await api({...p,op:'plan',files});
+  await api({...p,op:'plan',files,mainOnly:files!==candidates});
   let q=await api({...p,op:'next',batch:true});
   // A v2 NAS can receive adjacent ranges while committing the previous
   // one. Never speculate across files or retry from a client-side position.

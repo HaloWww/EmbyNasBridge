@@ -114,15 +114,21 @@ class Thunder:
         if not proof or not receipt:raise stop('缺少入库凭据，保留副本')
         bundle=json.loads(receipt[0])
         folder=self.folder(h)
+        main_only=json.loads(row['files'])[0].get('mainOnly') is True
         if not src['ack']:
             video=self.download(t,row,stop)
             if self.app.identity(video)!=proof['source']:raise stop('迅雷源文件变化，保留副本')
             self.app.check_download(t,dest,True)
-            db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
-            self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
-                          'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
-            return 'cleanup'
-        if src['ack']!=1:raise stop('迅雷清单不符或存在未导入附件，已保留副本')
+            if not main_only:
+                db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
+                self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
+                              'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
+                return 'cleanup'
+            # A partial selection never authorizes deletion on Windows.
+            self.app.note(t,'仅回传最大视频，保留迅雷多文件任务和所有附件')
+            db.execute('UPDATE thunder_source SET ack=2 WHERE h=? AND ack=0 AND authorized=0',(h,))
+            src=db.execute('SELECT * FROM thunder_source WHERE h=?',(h,)).fetchone()
+        if src['ack']!=(2 if main_only else 1):raise stop('迅雷清单不符或存在未导入附件，已保留副本')
         if folder.exists():
             for item in folder.iterdir():
                 if (item.is_symlink() or not item.is_file() or
@@ -208,6 +214,9 @@ class Thunder:
                 require(len(clean)==1 and clean[0]['size']==int(src[0].split('|')[3]))
                 require(clean[0]['name']==unquote(src[0].split('|')[2]))
             else:require(all(f['name']==f['original'] for f in clean))
+            if p.get('mainOnly') is True:
+                require(len(clean)==1 and not (src and src[0]))
+                clean[0]['mainOnly']=True
             raw=json.dumps(clean,sort_keys=True)
             require(not row['files'] or raw==row['files'])
             if not row['files']:

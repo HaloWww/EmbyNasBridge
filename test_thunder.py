@@ -66,7 +66,7 @@ with tempfile.TemporaryDirectory() as d:
     p=t.dispatch(dict(op='poll'),None)
     p.update(tid='987',op='progress',pct=100)
     t.dispatch(p,None)
-    p.update(op='plan',files=[dict(name='one.mp4',size=MAX+4)])
+    p.update(op='plan',mainOnly=True,files=[dict(name='one.mp4',size=MAX+4)])
     t.dispatch(p,None)
     assert t.folder(h).parent==target and not (root/'thunder'/h).exists()
     assert push(0,0,blob)['offset']==MAX
@@ -84,3 +84,23 @@ with tempfile.TemporaryDirectory() as d:
     assert (t.folder(h)/'one.mp4').read_bytes()==blob+b'end!'
     assert t.folder('c'*40).parent==root/'thunder'
     print('Direct transfer, restart, replacement rejection and legacy route passed')
+
+    import json
+    db=app.db
+    db.execute("update tasks set phase='cleanup' where h=?",(h,))
+    db.execute('create table qb_copies(h text,source text)')
+    db.execute('create table qb_manifest(h text,files text)')
+    app.identity=lambda p:t.signature(p)
+    app.download_inventory=lambda *args: {}
+    checked=[]
+    app.check_download=lambda *args:checked.append(args[-1])
+    sig=app.identity(t.folder(h)/'one.mp4')
+    db.execute('insert into qb_copies values(?,?)',(h,sig))
+    db.execute('insert into qb_manifest values(?,?)',(h,json.dumps(dict(entries={'one.mp4':sig}))))
+    task=dict(h=h)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='done'
+    assert checked==[True] and not t.folder(h).exists()
+    assert tuple(db.execute('select authorized,ack from thunder_source where h=?',(h,)).fetchone())==(0,2)
+    assert not t.dispatch(dict(op='poll'),None)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='done'
+    print('PASS main-only receipt, no Thunder deletion and idempotent NAS cleanup')
