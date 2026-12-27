@@ -96,6 +96,21 @@ with TemporaryDirectory() as d:
     for shown,expected in [('FC2-PPV-3237815','FC2-3237815'),('406FTHT-052','406FTHT-052'),('CLUB-593','CLUB-593')]:
         page='<h1>Test</h1><div class="panel-block"><strong>番號:</strong>'+shown+'</div><img class="video-cover" src="/cover.jpg">'
         assert cli.parse_detail(page,'https://example.invalid/v/fixture',expected).code==expected
+    from types import SimpleNamespace
+    client=cli.JavDBClient('https://javdb.com','',5,0,0)
+    for requested,shown in [('MIAB-317','MIAB-317'),('FC2-3237815','FC2-PPV-3237815')]:
+        html=f'<a href="/v/wrong"><div class="video-title"><strong>{shown}0</strong> {requested}</div></a><a href="/v/right"><span>中字可播放</span><div class="video-title"><strong>{shown}</strong> Test</div></a>'
+        with patch.object(client,'get',return_value=SimpleNamespace(text=html,url='https://javdb.com/search')):
+            assert client.find_detail_url(requested)=='https://javdb.com/v/right'
+    print('PASS JavDB badge before title, numeric prefix collision and FC2 alias')
+    named=Path(d)/'TEST-099 Example title.mp4'
+    side=named.with_suffix('.nfo')
+    assert not b.titled_original(named,'TEST-099')
+    side.write_text('<movie><id>TEST-099</id><num>TEST-098</num></movie>')
+    assert not b.titled_original(named,'TEST-099')
+    side.write_text('<movie><id>TEST-099</id><num>TEST-099</num></movie>')
+    assert b.titled_original(named,'TEST-099')
+    print('PASS descriptive original requires matching filename, id and num')
     print('PASS special codes, filename ambiguity and scraper normalization')
     subs=b.subtitle_map(['ABC-123.mp4','abc_123 [简体].srt','ABC-123.idx','ABC-123.sub'],'ABC-123-LTX')
     assert [n for n,_ in subs]==['ABC-123-LTX.zh-Hans.srt','ABC-123-LTX.idx','ABC-123-LTX.sub']

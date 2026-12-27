@@ -41,7 +41,14 @@
                  )
                  elapsed = time.monotonic() - started
                  logger.debug(
-@@ -195,7 +201,7 @@
+@@ -189,13 +195,13 @@
+         for link in soup.select('a[href*="/v/"]'):
+             href = link.get("href", "")
+             text = " ".join(link.stripped_strings)
+-            uid = link.select_one(".uid")
++            uid = link.select_one(".video-title strong") or link.select_one(".uid") or link.select_one(".video-title")
+             shown_code = uid.get_text(" ", strip=True) if uid else text
+             candidates.append((shown_code, urljoin(response.url, href)))
          wanted = compact_code(code)
          logger.debug("JavDB 搜索候选 | code=%s | candidates=%d", code, len(candidates))
          for shown_code, url in candidates:

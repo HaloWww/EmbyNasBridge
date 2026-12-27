@@ -100,6 +100,10 @@ out=out.replace('client.download(movie.cover_url, cover)','best_cover(client,mov
 out=out.replace('    value = re.sub(r"(?<=[A-Z])(?=\\d)", "-", value)',r"""    value = re.sub(r'^FC2-?(?:PPV-?)?(\d{5,9})$',r'FC2-\1',value)
     value = re.sub(r'^(\d{0,4}[A-Z]{2,12})(\d{2,9})$',r'\1-\2',value) if not value.startswith('FC2-') else value""")
 out=out.replace(r'[A-Za-z]{2,10}[-_ ]?\d{2,6}',r'(?i)(?<![A-Z0-9])(?:FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,9}|\d{0,4}[A-Z]{2,12}[-_ ]?\d{2,9})(?![A-Z0-9])')
+# Search cards often start with status badges rather than the catalog number.
+out=out.replace('uid = link.select_one(".uid")',
+                'uid = link.select_one(".video-title strong") or link.select_one(".uid") or link.select_one(".video-title")')
+assert '.video-title strong' in out
 out=out.replace('if compact_code(shown_code).startswith(wanted):',r"""if compact_code(shown_code)==wanted or re.match(r'(?i)^'+re.escape(code)+r'(?![a-z0-9])',shown_code):""")
 assert 'FC2-' in out and 'compact_code(shown_code)==wanted' in out
 Path('badge.patch').write_text(''.join(difflib.unified_diff(src.splitlines(True),out.splitlines(True),'a/'+file,'b/'+file)),encoding='utf8',newline='\n')

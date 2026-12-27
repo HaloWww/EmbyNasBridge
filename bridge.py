@@ -350,6 +350,18 @@ class Bridge:
         size=resolution(path)
         return not size or uhd(*size)
 
+    @staticmethod
+    def titled_original(raw,code):
+        # A descriptive filename needs independent identifiers in the matching NFO.
+        if not re.match(re.escape(code)+r'\s+\S',raw.stem,re.I):return False
+        if filename_code(raw.stem)!=code:return False
+        nfo=raw.with_suffix('.nfo')
+        try:
+            if nfo.is_symlink() or not nfo.is_file() or nfo.stat().st_size>8*1024**2:return False
+            root=ElementTree.parse(nfo)
+            return all(root.findtext(k,'').strip().upper()==code for k in ('id','num'))
+        except (OSError,ElementTree.ParseError):return False
+
     def ordinary(self,code,hits):
         if env.get('LTX_REPLACE')!='yes' or len(hits)!=1 or hits[0]['ltx']:
             raise Stop('已跳过：策略关闭、已有 LTX 或匹配不唯一')
@@ -374,7 +386,7 @@ class Bridge:
         dest=raw.parent.resolve(strict=True)
         pattern=re.escape(code)+r'(?: *\[[^\[\]]{1,32}\])?'
         if (dest.parent not in roots or raw.is_symlink() or raw.parent.is_symlink()
-            or not re.fullmatch(pattern,dest.name,re.I) or not re.fullmatch(pattern,raw.stem,re.I)
+            or not re.fullmatch(pattern,dest.name,re.I) or not (re.fullmatch(pattern,raw.stem,re.I) or self.titled_original(raw,code))
             or raw.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
             or not raw.is_file() or not os.access(dest.parent,7)
             or (dest!=self.lib/code and (self.lib/code).exists())):
@@ -666,7 +678,11 @@ class Bridge:
             if any(x in reason for x in ('HTTP 50','timed out','ConnectionError','Failed to establish','NameResolutionError')):
                 raise Deferred('网络或站点暂时不可用')
             if '番号不匹配' in reason:raise Stop('元数据番号不符')
-            if private:raise Deferred('登录或页面访问失败，请检查刮削设置')
+            if private:
+                if '没有找到精确匹配' in reason:raise Deferred('JavDB 搜索未匹配到番号，请核对搜索结果或页面结构')
+                if 'HTTP 403' in reason or 'HTTP 401' in reason:raise Deferred('JavDB 或图片服务拒绝访问，请检查登录和访问权限')
+                if '封面' in reason or 'image' in reason.lower():raise Deferred('封面获取或处理失败')
+                raise Deferred('刮削器执行失败，未确认是登录问题')
         if not valid(d):raise Stop('刮削结果不完整或番号不符')
         (d/'ready').write_bytes(t['src'].encode())
         self.last_scrape=code+(' · 登录后成功' if private else ' · 公开页面成功')
