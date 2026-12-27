@@ -97,13 +97,14 @@ async function run(type){
   }
   assert.match(ltx.textContent,/有版本/);assert.equal(reads,0);
   if(type==='existing'){
-    assert.equal(active().length,0);console.log('PASS already in Emby; no lookup');return;
+    assert.match(ltx.textContent,/跳过重复下载/);assert.equal(direct,0);assert.equal(active().length,0);console.log('PASS already in Emby; no lookup');return;
   }
   assert.equal(active().length,1);
   await active()[0].onclick({...event,isTrusted:false});assert.equal(opened,0);
   if(type==='ed'){
     await refresh.onclick(event);assert.equal(opened,0);assert.equal(active().length,1);
   }
+  assert.match(active()[0].title,/虚拟机迅雷/);
   const beforeLookup=calls.length;
   assert.equal(direct,0);
   const pending=active()[0].onclick(event);
@@ -137,7 +138,9 @@ async function run(type){
     button.onclick(guard);assert.equal(blocked,1); // inspect handler only, no navigation in the VM
     assert.equal(prompts.length,0);
     await active()[2].onclick(event);
-    await active()[0].onclick(event);assert.equal(calls.at(-1).body.ed2k,ed);
+    const remote=active()[0];assert.match(remote.textContent,/发送到虚拟机迅雷/);
+    await remote.onclick(event);assert.equal(calls.at(-1).body.ed2k,ed);
+    assert(calls.at(-1).path.endsWith('/add'));assert.equal(calls.at(-1).body.code,code);assert.equal(calls.at(-1).body.src,'LTX');
     assert.equal(prompts[0][1],ed);
     marked=false;watch();button.onclick(guard);
     assert.equal(blocked,2);assert(!button.isConnected);

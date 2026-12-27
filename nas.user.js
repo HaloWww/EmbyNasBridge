@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.0
+// @version      0.7.1
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -250,7 +250,7 @@ GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
   if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
   alert(await probeOnly(value));
 });
-GM_registerMenuCommand('只读双例核对 0.7.0',async()=>{
+GM_registerMenuCommand('只读双例核对 0.7.1',async()=>{
   const results=[];
   for(const code of ['HMN-707','SONE-892'])results.push(await probeOnly(code));
   alert(results.join('\n\n'));
@@ -456,10 +456,11 @@ async function inspect(force=false){
     previous=state;
     clearActions();
     ltx.textContent='LTX：'+(state==='available'?'有版本':state==='unavailable'?'无破解版':'未标记');
-    if(info===undefined||info?.ltx)return;
+    if(info===undefined)return;
+    if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
       const b=action('LTX',null,'发送 LTX 版本到 NAS');
-      b.title='点击后静默直连 LTXLib，不打开网页；仅有 ED2K 时需另点按钮打开本机迅雷。';
+      b.title='点击后直连 LTXLib。获取 ED2K 后，可选择发送到虚拟机迅雷或用本机迅雷下载。';
       actions.append(b);
     }else manual();
   }
