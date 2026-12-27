@@ -175,11 +175,12 @@ function show(){
    }
    if(t.phase==='deferred'&&t.reason)line.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
    if((t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
-    for(const action of ['retry','cancel']){
+    const removed=t.phase==='waiting'&&t.error==='下载任务已被移除';
+    for(const action of [removed?'resubmit':'retry','cancel']){
      if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
-     const btn=make('button',action==='retry'?(t.phase==='skipped'?'重新检查':'重试'):'取消失败任务');
+     const btn=make('button',action==='resubmit'?'重新提交 qB':action==='retry'?(t.phase==='skipped'?'重新检查':'重试'):'取消失败任务');
      btn.onclick=async()=>{
-      const hint=action==='cancel'?'保留源文件。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
+      const hint=action==='resubmit'?'将重新提交此下载任务，可能再次下载文件。':action==='cancel'?'保留源文件。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
       if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
       btn.disabled=true;
       try{

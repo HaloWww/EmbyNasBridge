@@ -157,10 +157,20 @@ with TemporaryDirectory() as d:
     post('retry',h=a)
     b.cycle()
     assert post('tasks')[0]['phase']=='done' and video.stat().st_mtime_ns==m
-    assert job(z,'LTX')['upgrade']
-    job(z,'LTX','upgrade')
+    assert not job(z,'LTX')['upgrade']
+    env['LTX_REPLACE']='no'
+    try:b.enqueue(dict(code=c,src='LTX',mode='upgrade',magnet='magnet:?xt=urn:btih:'+z))
+    except Stop:pass
+    else:raise AssertionError('unindexed upgrade accepted')
+    Fake.roots=[str(b.lib)]
+    Fake.items=[dict(Id='77',Name=c,Path=str(video),MediaSources=[dict(Path=str(video))])]
+    assert job(z,'LTX','upgrade')['phase']=='skipped'
+    env['LTX_REPLACE']='yes'
+    assert b.recheck(z)
+    (dest/'TEST-101.zh-Hans.srt').write_bytes(b'original subtitles')
     env['REMOVE_QB_AFTER_IMPORT']='yes'
-    finish(z)
+    with patch('bridge.duration',side_effect=[900,1000]):finish(z)
+    assert b.db.execute("select 1 from events where h=? and detail like '版本时长不同%'",(z,)).fetchone()
     b.cycle()
     assert post('tasks')[0]['phase']=='indexing',post('tasks')
     assert z in Fake.rows
@@ -170,14 +180,17 @@ with TemporaryDirectory() as d:
     assert not b.verify_item(z)['indexed']
     def indexed(item,code,path,size):
         return dict(Id=item,Name=code,Path=str(path),MediaSources=[dict(Path=str(path),Size=size)])
-    backup=b.lib/('.bridge-backup-'+z)
-    Fake.items.append(indexed('78',c,'/movies/TEST-101/TEST-101-LTX.mp4',1))
+    backup=b.lib.parent/('.bridge-backup-'+z)
+    Fake.items=[]
+    Fake.items.append(indexed('78',c,dest/'TEST-101-LTX.mp4',1))
     b.cycle()
     assert (backup/video.name).read_bytes()==b'a'*4096
     Fake.items[-1]['MediaSources'][0]['Size']=4096
     assert b.verify_item(z)['id']=='78'
     b.cycle()
     assert not backup.exists()
+    assert (dest/'TEST-101-LTX.zh-Hans.srt').read_bytes()==b'original subtitles'
+    env['LTX_REPLACE']='no'
     # Losing the index after the first check must still preserve the download.
     saved=Fake.items.pop()
     b.cycle()
@@ -590,6 +603,50 @@ with TemporaryDirectory() as d:
             Fake.items=[indexed('825','TEST-825',dest,4)]
             b.cycle()
             assert not src.exists() and dest.read_bytes()==b'file'
+            Fake.items=[]
+            data=b'Q'*(4*1024**2)+b'last part'
+            real_save=b.save_checkpoint
+            def interrupted(*args):
+                real_save(*args)
+                raise KeyboardInterrupt()
+            with patch('bridge.CHECKPOINT_BYTES',1024),patch.object(b,'save_checkpoint',side_effect=interrupted):
+                try:run_local('TEST-839',data)
+                except KeyboardInterrupt:pass
+                else:raise AssertionError('missing checkpoint')
+            task=post('tasks')[0]
+            stage=b.lib/('.bridge-new-'+task['h'])
+            part=stage/'.part'
+            assert part.stat().st_size==4*1024**2
+            with part.open('r+b') as f:f.write(b'!')
+            b.cycle()
+            assert '断点校验' in post('tasks')[0]['error']
+            assert (folder/'TEST-839.mp4').read_bytes()==data
+            with part.open('r+b') as f:
+                f.write(b'Q')
+                f.seek(0,2)
+                f.write(b'XX')
+            art=stage/'poster.jpg'
+            art.write_bytes(b'x'*art.stat().st_size)
+            post('retry',h=task['h'])
+            b.cycle()
+            dest=b.lib/'TEST-839'/'TEST-839-LTX.mp4'
+            assert dest.read_bytes()==data and (dest.parent/'poster.jpg').read_bytes()[:2]==bytes([255,216])
+            assert b.db.execute("select 1 from events where h=? and detail like '断点校验通过%'",(task['h'],)).fetchone()
+            b.cycle()
+            b.db.execute('UPDATE index_wait SET due=0 WHERE h=?',(task['h'],))
+            n=len(Fake.notifications)
+            b.cycle()
+            assert len(Fake.notifications)==n+1
+            b.cycle()
+            assert len(Fake.notifications)==n+1
+            b.db.execute('UPDATE index_wait SET started=0 WHERE h=?',(task['h'],))
+            b.cycle()
+            assert '超时' in post('tasks')[0]['error'] and (folder/'TEST-839.mp4').exists()
+            Fake.items=[indexed('839','TEST-839',dest,len(data))]
+            post('retry',h=task['h'])
+            b.cycle()
+            assert not (folder/'TEST-839.mp4').exists() and post('tasks')[0]['phase']=='done'
+            print('PASS cross-device checkpoint corruption, resume, metadata repair, index backoff, timeout and retry')
             folder=oldfolder
             env['WATCH_DIR']=str(folder)
             print('PASS real two-filesystem move /dev/shm -> /tmp')
@@ -672,6 +729,31 @@ with TemporaryDirectory() as d:
     assert not b.recheck(task['h'],True)
     assert post('tasks')[0]['src']=='JavDB'
     print('PASS dual inbox, normal-only, same-device move, duplicate and LTX recheck isolation')
+    old=task['h']
+    b.db.execute("UPDATE tasks SET src='LTX' WHERE h=?",(old,))
+    assert b.recheck(old)==1 and post('tasks')[0]['src']=='JavDB'
+    b.cycle()
+    assert post('tasks')[0]['phase']=='skipped'
+    Fake.items=[]
+    b.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox','done','')",('e'*64,'TEST-829','JavDB'))
+    (normal/'TEST-829.mp4').write_bytes(b'abcd')
+    scan_now()
+    assert post('tasks')[0]['code']=='TEST-829' and post('tasks')[0]['phase']=='local'
+    print('PASS reclassified root and historical done without live media')
+    with b.apply_lock:
+        panel.update(api,dict(revision=b.revision,changes={'POLL':'37'}),env,Stop)
+        assert env['POLL']=='37'
+        try:panel.update(api,dict(revision=b.revision,changes={'WATCH_NORMAL_DIR':''}),env,Stop)
+        except Stop:pass
+        else:raise AssertionError('changed roots during write')
+    print('PASS limited settings during writer lock')
+    missing='6'*40
+    b.db.execute("INSERT INTO tasks VALUES(?,?,?,'new','waiting','下载任务已被移除')",(missing,'TEST-998','JavDB'))
+    def resubmit():
+        return requests.post(base+'/settings/resubmit',headers=auth,json={'h':missing},timeout=5).json()
+    assert resubmit()['retried']==1 and resubmit()['retried']==0
+    assert post('tasks')[0]['phase']=='queued' and missing not in Fake.rows
+    print('PASS explicit removed qB task resubmit once, no live request')
     probe.stop()
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')

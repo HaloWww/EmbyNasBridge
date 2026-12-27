@@ -77,7 +77,21 @@ def validate(c,changes,Stop):
     if not re.fullmatch(r'[a-zA-Z0-9_-]{32,256}',c['TOKEN']):raise Stop('API 令牌需要 32–256 位字母、数字、下划线或短横线')
     if len(c['PANEL_KEY'])<12 or c['PANEL_KEY'] in (c['TOKEN'],c['EMBY_KEY'],c['QB_PASSWORD']): raise Stop('面板密码至少 12 位且不得与 API 令牌相同')
 
+def persist(app,candidate):
+    with tempfile.NamedTemporaryFile('w',dir=app.settings.parent,delete=False) as out:
+        try:
+            os.fchmod(out.fileno(),0o600)
+            json.dump(candidate,out)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(out.name,app.settings)
+        finally:Path(out.name).unlink(missing_ok=True)
+
 def update(server,p,env,Stop):
+    with server.app.config_lock:
+        return update_locked(server,p,env,Stop)
+
+def update_locked(server,p,env,Stop):
     app=server.app
     if p.get('revision')!=app.revision:raise Stop('配置已更新，请刷新后重试')
     before=current(env)
@@ -88,7 +102,14 @@ def update(server,p,env,Stop):
     if not delta:return view(app,env)
     candidate=before|delta
     validate(candidate,{k:v for k,v in changes.items() if k in delta or k in hidden},Stop)
-    if not app.apply_lock.acquire(False):raise Stop('正在处理文件，请稍后保存')
+    if not app.apply_lock.acquire(False):
+        if not set(delta)<={'POLL','MAX_DOWNLOADS','WATCH_INTERVAL','WATCH_STABLE'}:
+            raise Stop('正在处理文件，请稍后保存')
+        persist(app,candidate)
+        env.update(delta)
+        app.revision=secrets.token_hex(16)
+        app.wake.set()
+        return view(app,env)
     newserver=db=lock=None
     try:
         if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
@@ -108,14 +129,7 @@ def update(server,p,env,Stop):
         if {'PORT','BIND'} & delta.keys():
             try:newserver=type(server)((candidate['BIND'],int(candidate['PORT'])),server.RequestHandlerClass)
             except OSError:raise Stop('监听地址不可用或端口被占用，未保存')
-        with tempfile.NamedTemporaryFile('w',dir=app.settings.parent,delete=False) as out:
-            try:
-                os.fchmod(out.fileno(),0o600)
-                json.dump(candidate,out)
-                out.flush()
-                os.fsync(out.fileno())
-                os.replace(out.name,app.settings)
-            finally:Path(out.name).unlink(missing_ok=True)
+        persist(app,candidate)
         env.update(candidate)
         app.state,app.ssd,app.lib,app.tmp=dirs
         if db:
