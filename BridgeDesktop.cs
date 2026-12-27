@@ -34,28 +34,51 @@ public class BridgeDesktop {
  [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] static extern void mouse_event(int a,int x,int y,int b,int c);
  public static int Pid(IntPtr w){int id;GetWindowThreadProcessId(w,out id);return id;}
+ // Cache pixels once. Calling GetPixel twice per candidate can stall
+ // the startup task for tens of seconds on a virtual display.
+ static byte[] Mask(Bitmap b){
+  var mask=new byte[b.Width*b.Height];
+  for(int y=0;y<b.Height;y++) for(int x=0;x<b.Width;x++){
+   var c=b.GetPixel(x,y);
+   mask[y*b.Width+x]=(byte)(255-Math.Min(c.R,c.G));
+  }
+  return mask;
+ }
  public static bool Click(IntPtr w,string file,bool menu){
   Rectangle r;
   if(w==IntPtr.Zero||GetForegroundWindow()!=w||!GetWindowRect(w,out r))return false;
-  int left=r.X+(menu?35:180),top=r.Y+(menu?165:110);
-  using(var img=new Bitmap(menu?125:290,menu?345:265))
+  int left=r.X+(menu?24:180),top=r.Y+(menu?140:85);
+  using(var img=new Bitmap(menu?145:320,menu?395:280))
   using(var g=Graphics.FromImage(img))
   using(var sample=new Bitmap(file)){
    g.CopyFromScreen(left,top,0,0,img.Size);
-   for(int y=0;y<img.Height-sample.Height;y++)for(int x=0;x<img.Width-sample.Width;x++){
-    int bad=0;
-    for(int j=0;j<sample.Height&&bad<22;j+=2)
-     for(int i=0;i<sample.Width&&bad<22;i+=2)
-      if((sample.GetPixel(i,j).G<157)!=(img.GetPixel(x+i,y+j).G<157))bad++;
-    if(bad>=22)continue;
-    if(GetForegroundWindow()!=w)return false;
-    SetCursorPos(left+x+sample.Width/2,top+y+sample.Height/2);
-    System.Threading.Thread.Sleep(200);
-    if(GetForegroundWindow()!=w)return false;
-    mouse_event(2,0,0,0,0);System.Threading.Thread.Sleep(80);mouse_event(4,0,0,0,0);
-    return true;
+   byte[] pixels=Mask(img),pattern=Mask(sample);
+   int sw=sample.Width,sh=sample.Height,iw=img.Width;
+   int[] ink=new int[pattern.Length];
+   int count=0;
+   for(int j=0;j<sh;j++)for(int i=0;i<sw;i++)
+    if(pattern[j*sw+i]>96)ink[count++]=j*iw+i;
+   if(count<30)return false;
+   int bx=0,by=0,best=0;
+   for(int y=0;y<=img.Height-sh;y++)for(int x=0;x<=iw-sw;x++){
+    int pos=y*iw+x,hit=0;
+    for(int k=0;k<count;k++)if(pixels[pos+ink[k]]>90)hit++;
+    if(hit*2<count)continue;
+    int total=0;
+    for(int j=0;j<sh;j++)for(int i=0;i<sw;i++)
+     if(pixels[pos+j*iw+i]>90)total++;
+    int score=200*hit/(count+total);
+    if(score>best){best=score;bx=x;by=y;}
    }
+   Console.WriteLine("{0} score={1} size={2}x{3}",menu?"Menu":"Agent",best,r.Width-r.X,r.Height-r.Y);
+   if(best<74||GetForegroundWindow()!=w)return false;
+   Rectangle now;
+   if(!GetWindowRect(w,out now)||!now.Equals(r))return false;
+   if(!SetCursorPos(left+bx+sw/2,top+by+sh/2))return false;
+   System.Threading.Thread.Sleep(150);
+   if(GetForegroundWindow()!=w)return false;
+   mouse_event(2,0,0,0,0);System.Threading.Thread.Sleep(80);mouse_event(4,0,0,0,0);
+   return true;
   }
-  return false;
  }
 }

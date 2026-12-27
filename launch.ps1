@@ -3,10 +3,14 @@ $exe='C:\Program Files\Thunder Network\Thunder\Program\Thunder.exe'
 Start-Transcript -Path (Join-Path $env:LOCALAPPDATA 'BridgeLaunch.log')
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -Path "$PSScriptRoot\BridgeDesktop.cs"
+$native=Join-Path $PSScriptRoot 'transfer.ps1'
+if(Test-Path -LiteralPath $native){
+ Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ('-NoProfile -File "' + $native + '"') -RedirectStandardOutput "$env:LOCALAPPDATA\BridgeTransfer.log" -RedirectStandardError "$env:LOCALAPPDATA\BridgeTransfer-error.log"
+}
 Start-Sleep 8
 Start-Process $exe
 
-for($n=0;$n -lt 24;$n++){
+for($n=0;$n -lt 32;$n++){
  Start-Sleep 6
  if([BridgeDesktop]::Window($exe,$true) -ne [IntPtr]::Zero){Write-Host 'Agent open';break}
  $win=[BridgeDesktop]::Window($exe,$false)

@@ -18,6 +18,10 @@ class Thunder:
         self.writer=threading.Lock()
         self.inflight=threading.BoundedSemaphore(3)
         self.last=None
+        self.worker_seen=None
+        self.offer=None
+        self.leases={}
+        self.fallback=set()
         key=app.state/'thunder.key'
         self.key=key.read_text().strip() if key.exists() else ''
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_jobs(
@@ -114,21 +118,18 @@ class Thunder:
         if not proof or not receipt:raise stop('缺少入库凭据，保留副本')
         bundle=json.loads(receipt[0])
         folder=self.folder(h)
-        main_only=json.loads(row['files'])[0].get('mainOnly') is True
         if not src['ack']:
             video=self.download(t,row,stop)
             if self.app.identity(video)!=proof['source']:raise stop('迅雷源文件变化，保留副本')
             self.app.check_download(t,dest,True)
-            if not main_only:
-                db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
-                self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
-                              'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
-                return 'cleanup'
-            # A partial selection never authorizes deletion on Windows.
-            self.app.note(t,'仅回传最大视频，保留迅雷多文件任务和所有附件')
-            db.execute('UPDATE thunder_source SET ack=2 WHERE h=? AND ack=0 AND authorized=0',(h,))
-            src=db.execute('SELECT * FROM thunder_source WHERE h=?',(h,)).fetchone()
-        if src['ack']!=(2 if main_only else 1):raise stop('迅雷清单不符或存在未导入附件，已保留副本')
+        # Legacy main-only receipts (2) have already released the NAS staging file.
+        # The caller re-verifies the indexed destination before every authorization.
+        if src['ack'] in (0,2):
+            db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
+            self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
+                          'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
+            return 'cleanup'
+        if src['ack']!=1:raise stop('迅雷任务身份或文件不符，已保留副本')
         if folder.exists():
             for item in folder.iterdir():
                 if (item.is_symlink() or not item.is_file() or
@@ -145,14 +146,24 @@ class Thunder:
 
     def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
-        self.last=time.monotonic()
+        now=time.monotonic()
+        if p['op']=='worker':
+            self.worker_seen=now
+            h,self.offer=self.offer,None
+            if not h:return {}
+            row=self.row(h)
+            if not row or row['ready'] or not db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone():return {}
+            token=secrets.token_hex(16)
+            self.leases[h]=(token,now+45)
+            return dict(h=h,nonce=row['nonce'],tid=row['tid'],files=json.loads(row['files']),lease=token)
+        if not p.get('lease'):self.last=now
         if p['op']=='verify':
             require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
             return dict(verified=True)
         if p['op']=='poll':
             pending=db.execute('''SELECT j.* FROM thunder_jobs j JOIN tasks t USING(h)
                 JOIN thunder_source s USING(h) WHERE t.phase='cleanup' AND t.error=''
-                AND s.ack=0 AND j.ready=1 AND s.authorized BETWEEN ? AND ? LIMIT 1''',
+                AND s.ack IN (0,2) AND j.ready=1 AND s.authorized BETWEEN ? AND ? LIMIT 1''',
                 (int(time.time())-45,int(time.time()))).fetchone()
             if pending:
                 return dict(action='cleanup',h=pending['h'],nonce=pending['nonce'],
@@ -167,7 +178,7 @@ class Thunder:
         if p['op']=='cleaned':
             require(row and row['ready'] and p['tid']==row['tid'] and p['nonce']==row['nonce'])
             require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error=''",(h,)).fetchone())
-            require(db.execute('UPDATE thunder_source SET ack=? WHERE h=? AND authorized>0 AND ack=0',
+            require(db.execute('UPDATE thunder_source SET ack=? WHERE h=? AND authorized>0 AND ack IN (0,2)',
                         (1 if p.get('deleted') is True else -1,h)).rowcount==1)
             self.app.wake.set()
             return {}
@@ -185,6 +196,21 @@ class Thunder:
                 db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
             return {}
         require(row['tid']==tid)
+        lease=self.leases.get(h)
+        if lease and now>=lease[1]:
+            self.leases.pop(h)
+            self.fallback.add(h)
+            lease=None
+        if p.get('lease'):
+            require(lease and p['lease']==lease[0])
+            if p['op']=='fallback':
+                self.leases.pop(h)
+                self.fallback.add(h)
+                return {}
+            self.leases[h]=(lease[0],now+45)
+        elif lease:
+            require(p['op']=='plan')
+            return dict(native=True,pct=row['pct'])
         folder=self.folder(h)
         direct=bool(self.direct(h))
         disk=folder.parent if direct else self.app.ssd
@@ -232,6 +258,11 @@ class Thunder:
                 sentinel=folder/'.ignore'
                 if not sentinel.exists():sentinel.touch(exist_ok=False)
                 require(not sentinel.is_symlink() and sentinel.is_file() and sentinel.stat().st_size==0)
+            if (p.get('native') is True and self.worker_seen is not None and now-self.worker_seen<8
+                    and h not in self.fallback and self.offer in (None,h)):
+                self.offer=h
+                return dict(native=True,pct=row['pct'])
+            if self.offer==h:self.offer=None
             return {}
         files=json.loads(row['files'])
         require(p['op'] in ('next','chunk') and bool(data)==(p['op']=='chunk'))
@@ -292,6 +323,8 @@ class Thunder:
             finally:os.close(fd)
         db.execute("UPDATE thunder_jobs SET ready=1,detail='迅雷回传已完成',pct=100 WHERE h=?",(h,))
         self.app.wake.set()
+        self.leases.pop(h,None)
+        self.fallback.discard(h)
         return dict(done=True)
 
     def wait_for_previous(self,p):

@@ -33,6 +33,18 @@ sandbox.api=async p=>{
  assert.equal(deleted,1);assert.equal(report,true);
  await sandbox.job(p);
  assert.equal(deleted,1);
+ const slot='claim-'+nonce;
+ claim.set(slot,'712');
+ const other={name:'ad.mp4',size:42,status:'done'};
+ const main={name:'main.mp4',size:1000,status:'done'};
+ const list=[other,main,{name:'info.html',status:'done',size:12}];
+ sandbox.xunlei.tasks.detail=async()=>({id:'712',status:'done',meta:{opts:{path:path+'\\BT'},res:{files:list}}});
+ const job={h,nonce,tid:'712',action:'cleanup',files:[{...main,mainOnly:true}]};
+ other.path='..\\outside';
+ await sandbox.job(job);assert.equal(deleted,1);
+ other.path='';
+ await sandbox.job(job);assert.equal(deleted,2);assert.equal(report,true);
+ console.log('PASS authorized torrent with extra files, traversal rejected');
  console.log('PASS ED2K alias, ownership, changed files and duplicate cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1});
 

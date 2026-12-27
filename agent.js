@@ -64,9 +64,11 @@ async function job(p){
     const t=await xunlei.tasks.detail({id:p.tid});
     const list=t.meta?.res?.files;
     const safe=localStorage.getItem(slot)===String(p.tid)&&t.status==='done'&&String(t.id)===p.tid&&
-      t.meta.opts.path.replace(/[\\/]+$/,'').toLowerCase()===path.toLowerCase()&&
-      list?.length===p.files.length&&list.every((f,i)=>f.status==='done'&&f.name===(p.files[i].original||p.files[i].name)&&
-        f.size===p.files[i].size&&!/[\\/:]/.test(f.name)&&!/(^|[\\/])\.\.([\\/]|$)|^([\\/]|[a-z]:)/i.test(f.path||''));
+      inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&
+      list.every(f=>f.name&&!/[\\/\x00-\x1f:]/.test(f.name)&&!/^\.{1,2}$/.test(f.name)&&
+        !/(^|[\\/])\.\.([\\/]|$)|^[\\/]|:/.test(f.path||''))&&
+      p.files.length>0&&p.files.every(f=>list.filter(item=>item.status==='done'&&
+        item.name===(f.original||f.name)&&item.size===f.size).length===1);
     if(!safe)return api({...p,op:'cleaned',deleted:false});
     const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
     if(result.deleted!==true)throw Error('Thunder did not confirm cleanup');
@@ -111,7 +113,8 @@ async function job(p){
     log('Unexpected files '+String(d.meta.res.files.length));
     return api({...p,op:'error'});
   }
-  await api({...p,op:'plan',files,mainOnly:files!==candidates});
+  const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates});
+  if(plan?.native){log('NAS native transfer '+plan.pct+'%');return}
   let q=await api({...p,op:'next',batch:true});
   // A v2 NAS can receive adjacent ranges while committing the previous
   // one. Never speculate across files or retry from a client-side position.

@@ -66,8 +66,18 @@ with tempfile.TemporaryDirectory() as d:
     p=t.dispatch(dict(op='poll'),None)
     p.update(tid='987',op='progress',pct=100)
     t.dispatch(p,None)
-    p.update(op='plan',mainOnly=True,files=[dict(name='one.mp4',size=MAX+4)])
-    t.dispatch(p,None)
+    p.update(op='plan',native=True,mainOnly=True,files=[dict(name='one.mp4',size=MAX+4)])
+    assert not t.dispatch({'op':'worker'},None)
+    assert t.dispatch(p,None)['native']
+    worker=t.dispatch({'op':'worker'},None)
+    assert worker['h']==h and worker['files'][0]['mainOnly']
+    assert t.dispatch(p,None)['native']
+    reject(lambda:t.dispatch(dict(p,op='next'),None))
+    assert t.dispatch(dict(worker,op='next'),None)['offset']==0
+    t.dispatch(dict(worker,op='fallback'),None)
+    reject(lambda:t.dispatch(dict(worker,op='next'),None))
+    assert not t.dispatch(p,None)
+
     assert t.folder(h).parent==target and not (root/'thunder'/h).exists()
     assert push(0,0,blob)['offset']==MAX
     t=Thunder(app,env)
@@ -98,9 +108,20 @@ with tempfile.TemporaryDirectory() as d:
     db.execute('insert into qb_copies values(?,?)',(h,sig))
     db.execute('insert into qb_manifest values(?,?)',(h,json.dumps(dict(entries={'one.mp4':sig}))))
     task=dict(h=h)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='cleanup'
+    assert checked==[True] and t.folder(h).exists()
+    clean=t.dispatch(dict(op='poll'),None)
+    assert clean['action']=='cleanup' and clean['tid']=='987'
+    t.dispatch(dict(clean,op='cleaned',deleted=True),None)
     assert t.cleanup(task,t.row(h),target,ValueError)=='done'
-    assert checked==[True] and not t.folder(h).exists()
-    assert tuple(db.execute('select authorized,ack from thunder_source where h=?',(h,)).fetchone())==(0,2)
+    assert not t.folder(h).exists()
     assert not t.dispatch(dict(op='poll'),None)
     assert t.cleanup(task,t.row(h),target,ValueError)=='done'
-    print('PASS main-only receipt, no Thunder deletion and idempotent NAS cleanup')
+    db.execute("update thunder_source set authorized=0,ack=2 where h=?",(h,))
+    assert not t.dispatch(dict(op='poll'),None)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='cleanup'
+    old=t.dispatch(dict(op='poll'),None)
+    assert old['tid']=='987'
+    t.dispatch(dict(old,op='cleaned',deleted=True),None)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='done'
+    print('PASS worker fallback, authorized whole-task cleanup and idempotent NAS cleanup')
