@@ -54,7 +54,7 @@ def enable(token):
         with ssh.open_sftp() as f:
             f.chdir(remote)
             f.mkdir(stage,0o700)
-            for name in ('bridge.py','panel.py','panel.html','preview_mode.py'):
+            for name in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py'):
                 data=(HERE/name).read_bytes()
                 digest.update(data)
                 target=stage+'/'+name

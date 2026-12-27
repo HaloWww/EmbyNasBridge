@@ -286,3 +286,47 @@ with tempfile.TemporaryDirectory() as tmp:
   except RuntimeError as exc:assert 'Pending' in str(exc)
   else:raise AssertionError('busy guard failed')
  print('PASS installer rejects pending task before swap')
+with fixture() as (root,b):
+ b.thunder.key='k'*64
+ b.matches=lambda code:[]
+ os.environ['SSD_RESERVE_GIB']='0'
+ uri='ed2k://|file|TEST-103-LTX.mp4|9|'+'a'*32+'|/'
+ try:b.enqueue(dict(code='OTHER-101',src='LTX',ed2k=uri))
+ except Stop:pass
+ else:raise AssertionError('mismatched ED2K accepted')
+ os.environ['LTX_REPLACE']='no'
+ b.matches=lambda code:[{'ltx':False}]
+ b.indexed_uhd=lambda hits:False
+ skip=b.enqueue(dict(code='TEST-104',src='LTX',ed2k=uri.replace('103','104').replace('a'*32,'b'*32)))
+ assert skip['phase']=='skipped' and b.thunder.row(skip['h'])
+ b.matches=lambda code:[]
+ h=b.enqueue(dict(code='TEST-103',src='LTX',ed2k=uri))['h']
+ assert b.enqueue(dict(code='TEST-103',src='LTX',ed2k=uri))['h']==h
+ b.db.execute("update tasks set phase='waiting' where h=?",(h,))
+ x=b.thunder
+ p=x.dispatch(dict(op='poll'),None)
+ assert p['ed2k']==uri
+ p.update(tid='777')
+ x.dispatch(dict(p,op='progress',pct=100),None)
+ files=[dict(name='TEST-103-LTX.mp4',original='index.html',size=9)]
+ x.dispatch(dict(p,op='plan',files=files),None)
+ data=b'testvideo'
+ x.dispatch(dict(p,op='chunk',index=0,offset=0,digest=hashlib.sha256(data).hexdigest()),data)
+ t=dict(h=h,src='LTX',code='TEST-103',mode='new',phase='cleanup')
+ dest=b.target(t)
+ dest.mkdir()
+ src=b.download(t)
+ dst=dest/src.name
+ dst.write_bytes(data)
+ (dest/'.bridge').write_text(h)
+ b.check_download(t,dest)
+ b.db.execute("insert into qb_copies values(?,?,?,?)",(h,dst.name,b.identity(dst),b.identity(src)))
+ b.db.execute("update tasks set phase='cleanup' where h=?",(h,))
+ b.search_items=lambda *args:[]
+ assert b.step(t)=='cleanup' and not x.dispatch(dict(op='poll'),None)
+ b.search_items=lambda *args:[dict(Id='test',MediaSources=[dict(Path=str(dst),Size=9)])]
+ assert b.step(t)=='cleanup' and src.exists()
+ assert x.dispatch(dict(op='poll'),None)['action']=='cleanup'
+ x.dispatch(dict(p,op='cleaned',deleted=True),None)
+ assert b.step(t)=='done' and not src.exists() and dst.read_bytes()==data
+ print('PASS ED2K offline route, index guard, explicit acknowledgement and safe cleanup')

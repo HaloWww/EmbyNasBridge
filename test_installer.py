@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as d:
     base=Path(d)
     stage=base/'app/web-v04'
     stage.mkdir(parents=True)
-    for name in ('bridge.py','panel.py','panel.html','preview_mode.py','scrape_cli.py'):(stage/name).touch()
+    for name in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py','scrape_cli.py'):(stage/name).touch()
     with patch.object(boot,'base',base),patch.object(boot.os,'geteuid',return_value=0,create=True),patch.object(boot.os,'umask'),patch.object(boot,'unit',base/'test.service'),patch.object(boot,'conf',base/'test.env'),patch.object(boot.requests,'Session') as session,patch.object(boot.subprocess,'run') as run:
         run.return_value.returncode=1
         r=session.return_value.post.return_value

@@ -38,14 +38,17 @@ UMask=0027
 WantedBy=multi-user.target
 """
 
-RELEASE=('bridge.py','panel.py','panel.html','preview_mode.py')
+RELEASE=('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py')
 
-def release_hash(folder):
+def release_hash(folder,allow_previous=False):
     import hashlib
     if folder.is_symlink() or not folder.is_dir():raise RuntimeError('Invalid release directory')
     digest=hashlib.sha256()
     for name in RELEASE:
         p=folder/name
+        if allow_previous and name=='thunder.py' and not p.exists() and not p.is_symlink():
+            if b'from thunder import' in (folder/'bridge.py').read_bytes():raise RuntimeError('Missing Thunder module')
+            continue
         if not p.is_file() or (p.is_symlink() and not (name=='preview_mode.py' and
                 p.resolve()==folder.parent/name)):raise RuntimeError('Invalid release file: '+name)
         data=p.read_bytes()
@@ -117,7 +120,7 @@ def upgrade(stage_name,want,old=None,legacy=False):
         fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if ('ExecStart=/usr/bin/python3 -B '+str(live/'bridge.py')) not in unit.read_text().splitlines():
             raise RuntimeError('Service uses different release')
-        previous=release_hash(live)
+        previous=release_hash(live,allow_previous=True)
         if (old and previous!=old) or release_hash(stage)!=want:raise RuntimeError('Release changed')
         def ctl(action):subprocess.run(['systemctl',action,unit.name],check=True,timeout=90)
         url=require_idle()
@@ -125,7 +128,7 @@ def upgrade(stage_name,want,old=None,legacy=False):
         ctl('stop')
         try:
             require_idle()
-            if release_hash(live)!=previous or release_hash(stage)!=want:raise RuntimeError('Concurrent update')
+            if release_hash(live,allow_previous=True)!=previous or release_hash(stage)!=want:raise RuntimeError('Concurrent update')
             exchange_release(stage,live)
             switched=True
             sync_directory(app)
@@ -139,7 +142,7 @@ def upgrade(stage_name,want,old=None,legacy=False):
                 sync_directory(app)
             ctl('start')
             ready(url,live,None)
-            if release_hash(live)!=previous:raise RuntimeError('Rollback mismatch')
+            if release_hash(live,allow_previous=True)!=previous:raise RuntimeError('Rollback mismatch')
             raise
         print('VERIFIED',want,'previous',previous,stage_name)
 
@@ -165,7 +168,7 @@ def install(token=None,key=None,admin=None):
     if any(p.exists() or p.is_symlink() for p in (unit,conf)) or subprocess.run(
             ['systemctl','cat',unit.name],capture_output=True).returncode == 0:
         raise SystemExit('Existing unit or environment file; refusing overwrite')
-    if not all((base/'app/web-v04'/name).is_file() for name in ('bridge.py','panel.py','panel.html','preview_mode.py','scrape_cli.py')):
+    if not all((base/'app/web-v04'/name).is_file() for name in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py','scrape_cli.py')):
         raise SystemExit('Missing staged web release')
     token = token or getpass.getpass('Existing NAS Bridge token: ')
     key = key or getpass.getpass('Emby API key: ')

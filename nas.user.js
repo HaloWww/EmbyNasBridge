@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.12
+// @version      0.7.0
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -250,7 +250,7 @@ GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
   if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
   alert(await probeOnly(value));
 });
-GM_registerMenuCommand('只读双例核对 0.6.12',async()=>{
+GM_registerMenuCommand('只读双例核对 0.7.0',async()=>{
   const results=[];
   for(const code of ['HMN-707','SONE-892'])results.push(await probeOnly(code));
   alert(results.join('\n\n'));
@@ -345,7 +345,9 @@ function showThunder(rows){
       e.stopPropagation();e.preventDefault();
       if(current(e))prompt('按 Ctrl+C 复制，再粘贴到迅雷新建任务：',uri);
     };
-    for(const b of [link,fallback]){
+    const remote=action('LTX',{uri},'发送到虚拟机迅雷'+suffix);
+    remote.title=link.title;
+    for(const b of [remote,link,fallback]){
       b.style.cssText='margin:3px 5px;flex-shrink:0';
       buttons.add(b);actions.append(b);
     }
@@ -360,7 +362,7 @@ async function send(event,button,src,item){
   const old=button.textContent;
   button.disabled=true;button.textContent='发送中…';
   try{
-    if(src==='LTX'){
+    if(src==='LTX'&&!item?.uri){
       // Resolve the actual resource only on a user click, never while displaying availability.
       button.textContent='获取链接中…';
       const web=item?.web===true;
@@ -388,7 +390,7 @@ async function send(event,button,src,item){
     }
     if(field.innerText.trim().toUpperCase()!==code)return;
     if(!GM_getValue('token'))throw Error('请先在油猴菜单中设置 NAS 接口');
-    const p={code,src,magnet:item.magnet};
+    const p=item.uri?{code,src,ed2k:ed2k(item.uri,matchesCode)}:{code,src,magnet:item.magnet};
     let r=await api('/add',p);
     if(r.conflict){
       const upgrade=r.upgrade&&src==='LTX';

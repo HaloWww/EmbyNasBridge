@@ -3,10 +3,10 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_NORMAL_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_NORMAL_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
 hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
-defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
+defaults=dict(THUNDER_FIRST='yes',WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE QB_SSD EMBY_LIBRARY".split())
 
 def load(env):
@@ -47,7 +47,7 @@ def audit(app,detail):
     app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
 
 def audit_delta(app,before,delta):
-    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE','QB_LOCAL'}
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE','THUNDER_FIRST','QB_LOCAL'}
     parts=[]
     for key,value in sorted(delta.items()):
         if key in visible:parts.append(f'{key}: {before[key]} → {value}')
@@ -89,7 +89,7 @@ def view(app,env):
     mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
     metrics=dict(status=app.session_state,checked=app.last_check,hits=app.cache_hits,last=app.last_scrape,
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
-    return dict(scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
+    return dict(thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env)['tasks'])
 
@@ -97,7 +97,7 @@ def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('WATCH_LTX','LTX_REPLACE','QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','THUNDER_FIRST','QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')

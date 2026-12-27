@@ -26,7 +26,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
+['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{THUNDER_FIRST:'优先使用 Windows 迅雷',QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -45,6 +45,7 @@ const tips={
  EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
  QB:'填 qBittorrent 网页管理地址，例如 http://127.0.0.1:8085。不是种子连接端口。',
+ THUNDER_FIRST:'新磁力任务优先交给在线的迅雷助手。助手离线或关闭此项时，新任务交给 qB。已分配的任务不会改派。ED2K 始终等待迅雷。Emby 核对成功后自动清理已导入的迅雷副本，未识别附件会保留。',
  QB_LOCAL:'只有下载器和服务在同一台机器，且下载器已允许本机免登录时才开启。此项不会修改下载器设置。',
  QB_USER:'登录 qBittorrent 网页用的账号，不是 NAS 登录账号。开启本机免登录后可以不填。',
  QB_PASSWORD:'登录 qBittorrent 网页用的密码。留空保留原密码，换下载器地址时请重新填写。',
@@ -94,7 +95,7 @@ function addHelp(box,input,k,label){
  btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
  line.append(name,btn);box.append(line,tip);
 }
-const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','QB_LOCAL'];
+const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','THUNDER_FIRST','QB_LOCAL'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
@@ -189,6 +190,7 @@ function show(){
    history.textContent=rows.map(x=>new Date(x.stamp*1000).toLocaleString()+'　'+x.detail).join('\n')||'暂无记录，从本次更新开始记录。';
   }).catch(e=>history.textContent=e.message);
  }
+ if(name==='下载器')el('log').append(make('p','Windows 迅雷助手'+(state.thunderOnline?'在线':'离线')+'（重新读取可刷新）'));
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab){

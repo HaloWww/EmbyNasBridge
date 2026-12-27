@@ -1,5 +1,5 @@
 # Emby NAS Bridge 0.6（Linux，独立于 Emby 插件）
-服务和油猴脚本采用 MIT。第三方 jav_scraper 需自行从原仓库取得，许可证不由本项目变更。仅对有权限的内容使用。当前接入 qBittorrent Web API v2，不含迅雷。
+服务和油猴脚本采用 MIT。第三方 jav_scraper 需自行从原仓库取得，许可证不由本项目变更。仅对有权限的内容使用。支持 qBittorrent Web API v2 和 [Windows 迅雷助手](THUNDER.md)。
 
 ## 安装
 Linux x86_64，Python 3.11+（含 venv）、Git、systemd。运行账号 nasbridge 和共享组 media 需先建好；让 Emby 能读媒体，下载器能写 SSD，服务能读下载内容并写自己的目录。把压缩包解压到 /opt/nasbridge，再执行：
@@ -81,7 +81,7 @@ sudo systemctl disable --now nasbridge；禁用油猴。python3 rollback.py 将�
 任务面板每两秒只读更新。下载、写入展示步骤进度，其余显示等待原因及耗时。日志保存在状态库，保留最近 2000 条，支持查看全部或单任务最近 100 条。页面关闭、刷新不影响 NAS 后台队列。
 
 ### 0.6.6
-JavDB 详情页根据“想看破解版”按钮更新 LTX 状态；点击发送后才按需读取资源。磁力走 NAS，匹配番号的 ED2K 视频链接调用本机默认处理程序（例如迅雷）。浏览器可能需要确认。
+JavDB 详情页根据“想看破解版”按钮更新 LTX 状态；点击发送后才按需读取资源。磁力走 NAS，匹配番号的 ED2K 视频链接可以发送给虚拟机迅雷，也可选择本机迅雷。浏览器可能需要确认。
 覆盖时优先复用可信的原目录 NFO、poster、thumb 和 fanart；只为封面和缩略图加角标，保留原始背景。缺少必要文件则继续刮削。新封面优先选择匹配原图的高分辨率来源，不放大低清图。替换前保存 SegmentLoop 片段快照；新版入库后按原毫秒位置合并并回读，冲突或越界保留旧版等待核对。
 
 ## 普通版自动导入

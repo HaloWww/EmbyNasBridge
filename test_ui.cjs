@@ -124,7 +124,7 @@ async function run(type){
   if(type==='copyfallbacked'){assert(prevented);assert.equal(copyListener,null)}
   if(type==='ed'||type==='copyed'||type==='copyfallbacked'){
     assert.match(ltx.textContent,/ED2K/);
-    const button=active()[0];
+    const button=active()[1];
     assert.match(button.textContent,/迅雷/);assert.equal(button.title,code+'-LTX.mp4');
     assert.equal(button.tag,'a');
     assert.throws(()=>new URL(ed),{code:'ERR_INVALID_URL'});
@@ -136,11 +136,12 @@ async function run(type){
     button.onclick({...guard,isTrusted:false});assert.equal(blocked,1);
     button.onclick(guard);assert.equal(blocked,1); // inspect handler only, no navigation in the VM
     assert.equal(prompts.length,0);
-    await active()[1].onclick(event);
+    await active()[2].onclick(event);
+    await active()[0].onclick(event);assert.equal(calls.at(-1).body.ed2k,ed);
     assert.equal(prompts[0][1],ed);
     marked=false;watch();button.onclick(guard);
     assert.equal(blocked,2);assert(!button.isConnected);
-    assert.equal(launched,'');assert.equal(calls.length,beforeLookup);
+    assert.equal(launched,'');assert.equal(calls.length,beforeLookup+1);
     console.log('PASS SONE-892: native thunder URL roundtrip, stale/synthetic click guard, copy fallback, no launch',type);return;
   }
   if(type==='503')assert.match(ltx.textContent,/有版本.*503/);

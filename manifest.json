@@ -1,0 +1,25 @@
+{
+  "manifest_version": 1,
+  "name": "bridge-agent",
+  "title": "NAS Agent",
+  "version": "1.1.0",
+  "entry": {
+    "url": "index.html"
+  },
+  "window": {
+    "width": 680,
+    "height": 420
+  },
+  "permissions": [
+    "tasks.create",
+    "tasks.detail",
+    "tasks.file.access",
+    "tasks.delete",
+    "network"
+  ],
+  "network": {
+    "urls": [
+      "http://192.168.8.10:8765/*"
+    ]
+  }
+}
