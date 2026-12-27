@@ -27,6 +27,15 @@ with tempfile.TemporaryDirectory() as d:
     p=t.dispatch(dict(op='poll'),None)
     p.update(tid='123',op='progress',pct=23)
     t.dispatch(p,None)
+    notes=[]
+    app.note=lambda task,msg,pct=None,extra='':notes.append((msg,pct,extra))
+    t.last=None
+    assert t.download({'h':h},t.row(h),ValueError) is None
+    assert notes[-1][1] is None and '23%' in notes[-1][2] and 'NAS Agent' in notes[-1][0]
+    resumed=t.dispatch(dict(op='poll'),None)
+    assert resumed['tid']=='123' and resumed['nonce']==p['nonce']
+    t.download({'h':h},t.row(h),ValueError)
+    assert notes[-1][1:]==(23,'')
     reject(lambda:t.dispatch(dict(p,tid='444'),None))
     bad=lambda name:dict(p,op='plan',files=[dict(name=name,size=11)])
     reject(lambda:t.dispatch(bad('../abc.mp4'),None))
@@ -45,3 +54,33 @@ with tempfile.TemporaryDirectory() as d:
     assert (t.folder(h)/'one.mp4').read_bytes()==blob+b'end!'
     assert not t.dispatch(dict(op='poll'),None)
     print('Thunder tests passed')
+
+    # New tasks pin the destination, even after restart. Old jobs remain on SSD.
+    target=root/'target'
+    target.mkdir()
+    env['RESERVE_GIB']='0'
+    h='e'*40
+    t.assign(h)
+    t.prepare(h,target)
+    app.db.execute("insert into tasks values(?,'waiting','')",(h,))
+    p=t.dispatch(dict(op='poll'),None)
+    p.update(tid='987',op='progress',pct=100)
+    t.dispatch(p,None)
+    p.update(op='plan',files=[dict(name='one.mp4',size=MAX+4)])
+    t.dispatch(p,None)
+    assert t.folder(h).parent==target and not (root/'thunder'/h).exists()
+    assert push(0,0,blob)['offset']==MAX
+    t=Thunder(app,env)
+    assert t.dispatch(dict(p,op='next'),None)['offset']==MAX
+    part=t.folder(h)/'.part-0'
+    part.rename(part.with_suffix('.old'))
+    part.write_bytes(b'x'*MAX)
+    reject(lambda:push(0,MAX,b'end!'))
+    assert t.row(h)['detail'].startswith('错误')
+    app.db.execute("update thunder_jobs set detail='' where h=?",(h,))
+    part.unlink()
+    part.with_suffix('.old').rename(part)
+    assert push(0,MAX,b'end!')['done']
+    assert (t.folder(h)/'one.mp4').read_bytes()==blob+b'end!'
+    assert t.folder('c'*40).parent==root/'thunder'
+    print('Direct transfer, restart, replacement rejection and legacy route passed')

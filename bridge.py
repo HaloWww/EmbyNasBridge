@@ -1361,6 +1361,9 @@ class Bridge:
                         cloned=True
                     except OSError as ex:
                         if ex.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.ENOTTY,errno.EINVAL,errno.ENOSYS):raise
+                if source==video and self.thunder.direct(t['h']):
+                    if not cloned:raise Stop('目标盘不支持文件克隆，已保留原文件，未重复写入')
+                    self.note(t,'目标盘克隆完成，未重复复制视频')
                 if not cloned:
                     if source==video and shutil.disk_usage(temp).free<reserve+sidecars+source.stat().st_size-offset:
                         raise Stop('目标盘空间不足')
@@ -1563,6 +1566,15 @@ class Bridge:
                     self.note(t,'已有 LTX，普通版 4K 单独入库')
             if t['mode']=='inbox':
                 self.note(t,'检查导入文件是否完整')
+            # Pin new transfers to the filesystem used by publish(). Never redirect
+            # an already assigned SSD job, even if its first block has not arrived.
+            if t['mode']!='inbox' and t['phase'] in ('queued','deferred'):
+                job=self.thunder.row(t['h'])
+                if job and not job['tid'] and not job['files'] and not self.thunder.direct(t['h']):
+                    if not self.replacement(t['h']):
+                        self.note(t,'按番号预先刮削元数据')
+                        self.scrape(t)
+                    self.thunder.prepare(t['h'],self.stage_dir(t).parent)
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
             meta=None
@@ -1571,7 +1583,8 @@ class Bridge:
                 meta=self.reuse(t)
             if not meta:meta=self.scrape(t)
             self.note(t,'检查入库位置和重复影片')
-            try:self.publish(t,video,meta)
+            try:
+                with self.thunder.writer:self.publish(t,video,meta)
             except Exception:
                 published=dest/'.bridge'
                 if t['mode']=='inbox' and not (published.is_file() and published.read_text()==t['h']):
@@ -1789,6 +1802,12 @@ class Bridge:
             (int(time.time()),int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
+            if self.thunder.online() and t['phase'] in ('local','waiting','deferred','queued') and self.db.execute(
+                    "SELECT 1 FROM thunder_targets JOIN thunder_jobs j USING(h) JOIN tasks t USING(h) "
+                    "WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error='' AND t.h!=? LIMIT 1",
+                    (t['h'],)).fetchone():
+                self.note(t,'等待迅雷完成目标盘顺序写入')
+                continue
             if t['mode']=='inbox' and t['phase']!='indexing':
                 if local_busy:
                     self.note(t,'等待上一条目录任务完成，下一轮继续')

@@ -58,6 +58,8 @@ def overwrite(fault):
    return response({'Revision':'rev','Segments':[]})
   b.emby=emby
 
+  # Allow async NAS attribute changes before simulating WATCH_STABLE.
+  time.sleep(.5)
   scan(b)
   if fault=='split':
    assert not b.db.execute('select * from tasks').fetchall()
@@ -330,3 +332,40 @@ with fixture() as (root,b):
  x.dispatch(dict(p,op='cleaned',deleted=True),None)
  assert b.step(t)=='done' and not src.exists() and dst.read_bytes()==data
  print('PASS ED2K offline route, index guard, explicit acknowledgement and safe cleanup')
+
+# Run with TMPDIR on a reflink capable volume to test the actual kernel clone.
+with fixture() as (root,b):
+ b.thunder.key='k'*64
+ b.initial_hits=lambda code:[]
+ b.matches=lambda code:[]
+ b.dimensions=lambda path:(3840,2160)
+ h=b.enqueue(dict(code='TEST-123',src='LTX',ed2k='ed2k://|file|TEST-123-LTX.mp4|65536|'+'c'*32+'|/'))['h']
+ t=task(b)
+ x=b.thunder
+ assert b.step(t)=='waiting' and b.scrape.called
+ assert x.folder(h).parent==b.lib and not (b.ssd/'thunder'/h).exists()
+ def phase(name):
+  b.db.execute('update tasks set phase=? where h=?',(name,h))
+  return task(b)
+ t=phase('waiting')
+ p=x.dispatch(dict(op='poll'),None)
+ p.update(tid='789')
+ x.dispatch(dict(p,op='progress',pct=100),None)
+ x.dispatch(dict(p,op='plan',files=[dict(name='TEST-123-LTX.mp4',size=65536)]),None)
+ data=b'Z'*65536
+ x.dispatch(dict(p,op='chunk',index=0,offset=0,digest=hashlib.sha256(data).hexdigest()),data)
+ dst=b.target(t)/'TEST-123-LTX.mp4'
+ try:result=b.step(t)
+ except Stop as exc:
+  assert '不支持文件克隆' in str(exc) and not dst.exists() and x.folder(h).exists(),str(exc)
+  print('PASS non-reflink volume refused extra copy')
+ else:
+  assert result=='indexing' and dst.read_bytes()==data
+  indexed(b,dst)
+  b.search_items=lambda *a:[row(dst)]
+  assert b.step(phase('indexing'))=='cleanup'
+  assert b.step(phase('cleanup'))=='cleanup'
+  assert x.dispatch(dict(op='poll'),None)['action']=='cleanup'
+  x.dispatch(dict(p,op='cleaned',deleted=True),None)
+  assert b.step(task(b))=='done' and not x.folder(h).exists() and dst.read_bytes()==data
+  print('PASS direct write, real FICLONE, indexed receipt and cleanup')

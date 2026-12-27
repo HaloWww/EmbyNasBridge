@@ -13,6 +13,7 @@ class Thunder:
         self.app=app
         self.env=env
         self.lock=threading.Lock()
+        self.writer=threading.Lock()
         self.last=None
         key=app.state/'thunder.key'
         self.key=key.read_text().strip() if key.exists() else ''
@@ -22,6 +23,24 @@ class Thunder:
 
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_source(
             h TEXT PRIMARY KEY,uri TEXT,authorized INTEGER DEFAULT 0,ack INTEGER DEFAULT 0)""")
+
+        # Existing jobs without a route keep their original SSD location across upgrades.
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_targets(
+            h TEXT PRIMARY KEY,parent TEXT,dev TEXT,ino TEXT)""")
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_parts(
+            h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
+
+    def direct(self,h):
+        return self.app.db.execute('SELECT parent,dev,ino FROM thunder_targets WHERE h=?',(h,)).fetchone()
+
+    def prepare(self,h,parent):
+        require(re.fullmatch('[0-9a-f]{40}',h) and parent.is_absolute() and parent.resolve()==parent)
+        st=parent.stat()
+        require(parent.is_dir() and not self.row(h)['files'])
+        path=parent/('.bridge-recv-'+h)
+        require(not path.exists() and not path.is_symlink())
+        self.app.db.execute('INSERT INTO thunder_targets VALUES(?,?,?,?)',
+                            (h,str(parent),str(st.st_dev),str(st.st_ino)))
 
     def online(self):
         return self.last is not None and time.monotonic()-self.last<30
@@ -37,18 +56,47 @@ class Thunder:
 
     def folder(self,h):
         require(re.fullmatch('[0-9a-f]{40}',h))
-        root=self.app.ssd/'thunder'/h
+        route=self.direct(h)
+        if route:
+            parent=Path(route[0])
+            st=parent.stat()
+            require((str(st.st_dev),str(st.st_ino))==tuple(route)[1:])
+            root=parent/('.bridge-recv-'+h)
+        else:root=self.app.ssd/'thunder'/h
         require(root.resolve()==root)
         return root
+
+    @staticmethod
+    def signature(path):
+        st=path.lstat()
+        require(path.is_file() and not path.is_symlink() and st.st_nlink==1)
+        return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'
+
+    def verify_part(self,h,path,index):
+        record=self.app.db.execute('SELECT sig FROM thunder_parts WHERE h=? AND idx=?',(h,index)).fetchone()
+        if (record[0] if record else None)!=(self.signature(path) if path.exists() else None):
+            self.app.db.execute("UPDATE thunder_jobs SET detail='错误：目标盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
+            raise ValueError('changed partial file')
 
     def download(self,t,row,stop):
         if not row['ready']:
             if row['detail'].startswith('错误'):raise stop(row['detail'])
             msg=row['detail'] or '等待迅雷接单'
-            self.app.note(t,msg if self.online() else '迅雷助手离线，保留任务等待恢复',row['pct'])
+            if self.online():
+                self.app.note(t,msg,row['pct'])
+            else:
+                last=(msg+' '+str(row['pct'])+'%') if row['tid'] else '尚未接单'
+                self.app.note(t,'迅雷助手离线，进度暂停更新。请在虚拟机的迅雷微应用中重新打开 NAS Agent',
+                              extra='上次上报：'+last+'，无需重复提交')
             return None
         folder=self.folder(t['h'])
         files=json.loads(row['files'])
+        if self.direct(t['h']):
+            for i,item in enumerate(files):
+                path=folder/item['name']
+                if not path.is_file():raise stop('目标盘接收文件丢失，已保留迅雷副本')
+                try:self.verify_part(t['h'],path,i)
+                except ValueError:raise stop('目标盘接收文件变化，已保留迅雷副本')
         video=folder/next(f['name'] for f in files if Path(f['name']).suffix.lower() in VIDEO)
         self.app.qb_bundle=self.app.download_inventory(t,folder,video,files)
         return video
@@ -68,7 +116,8 @@ class Thunder:
             if self.app.identity(video)!=proof['source']:raise stop('迅雷源文件变化，保留副本')
             self.app.check_download(t,dest,True)
             db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
-            self.app.note(t,'等待迅雷确认清理专属下载目录')
+            self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
+                          'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
             return 'cleanup'
         if src['ack']!=1:raise stop('迅雷清单不符或存在未导入附件，已保留副本')
         if folder.exists():
@@ -113,7 +162,7 @@ class Thunder:
                         (1 if p.get('deleted') is True else -1,h)).rowcount==1)
             self.app.wake.set()
             return {}
-        require(row and not row['ready'] and row['nonce']==p['nonce'])
+        require(row and not row['ready'] and row['nonce']==p['nonce'] and not row['detail'].startswith('错误'))
         require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone())
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
@@ -128,6 +177,9 @@ class Thunder:
             return {}
         require(row['tid']==tid)
         folder=self.folder(h)
+        direct=bool(self.direct(h))
+        disk=folder.parent if direct else self.app.ssd
+        reserve=int(self.env.get('RESERVE_GIB','10') if direct else self.env.get('SSD_RESERVE_GIB','20'))*2**30
         if p['op']=='plan':
             files=p['files']
             require(1<=len(files)<=32)
@@ -157,11 +209,20 @@ class Thunder:
             require(not row['files'] or raw==row['files'])
             if not row['files']:
                 require(not folder.exists())
-                require(shutil.disk_usage(self.app.ssd).free>sum(f['size'] for f in clean)+int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
-                db.execute("UPDATE thunder_jobs SET files=?,detail='迅雷回传至 NAS SSD',pct=0 WHERE h=?",(raw,h))
-            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+                if shutil.disk_usage(disk).free<=sum(f['size'] for f in clean)+reserve:
+                    db.execute("UPDATE thunder_jobs SET detail='错误：接收盘可用空间不足，已保留迅雷副本' WHERE h=?",(h,))
+                    raise ValueError('space')
+                msg='迅雷顺序写入目标盘' if direct else '迅雷回传至 NAS SSD'
+                db.execute('UPDATE thunder_jobs SET files=?,detail=?,pct=0 WHERE h=?',(raw,msg,h))
+            folder.mkdir(mode=0o700,parents=not direct,exist_ok=True)
+            if direct:
+                # Keep intermediate media out of library scans, including interrupted jobs.
+                sentinel=folder/'.ignore'
+                if not sentinel.exists():sentinel.touch(exist_ok=False)
+                require(not sentinel.is_symlink() and sentinel.is_file() and sentinel.stat().st_size==0)
             return {}
         files=json.loads(row['files'])
+        require(p['op'] in ('next','chunk') and bool(data)==(p['op']=='chunk'))
         total=sum(f['size'] for f in files)
         pos=0
         for i,f in enumerate(files):
@@ -169,21 +230,31 @@ class Thunder:
             require(not dest.is_symlink())
             if dest.exists():
                 require(dest.is_file() and dest.stat().st_size==f['size'])
+                if direct:self.verify_part(h,dest,i)
                 pos+=f['size']
                 continue
             temp=folder/('.part-'+str(i))
             require(not temp.is_symlink())
+            if direct:self.verify_part(h,temp,i)
             offset=temp.stat().st_size if temp.exists() else 0
             require(offset<=f['size'])
             if data:
                 require(p['op']=='chunk' and i==p['index'] and offset==p['offset'])
                 require(len(data)==min(MAX,f['size']-offset))
                 require(hashlib.sha256(data).hexdigest()==p['digest'])
-                require(shutil.disk_usage(folder).free>len(data)+int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
-                with temp.open('ab' if offset else 'xb') as w:
-                    w.write(data)
+                if shutil.disk_usage(folder).free<=len(data)+reserve:
+                    db.execute("UPDATE thunder_jobs SET detail='错误：接收盘空间不足，已暂停写入' WHERE h=?",(h,))
+                    raise ValueError('space')
+                def safe_open(path,flags):
+                    return os.open(path,flags|getattr(os,'O_NOFOLLOW',0),0o600)
+                with open(temp,'ab' if offset else 'xb',opener=safe_open) as w:
+                    st=os.fstat(w.fileno())
+                    require(st.st_nlink==1 and st.st_size==offset and os.path.samestat(st,temp.lstat()))
+                    require(w.write(data)==len(data))
                     w.flush()
                     os.fsync(w.fileno())
+                if direct:
+                    db.execute('INSERT OR REPLACE INTO thunder_parts VALUES(?,?,?)',(h,i,self.signature(temp)))
                 offset+=len(data)
                 data=None
                 pct=(pos+offset)*100//total
@@ -192,6 +263,11 @@ class Thunder:
             os.rename(temp,dest)
             pos+=offset
         require(not data)
+        if direct:
+            marker=folder/'.ignore'
+            if marker.exists():
+                require(not marker.is_symlink() and marker.is_file() and marker.stat().st_size==0)
+                marker.unlink()
         if hasattr(os,'O_DIRECTORY'):
             fd=os.open(folder,os.O_DIRECTORY)
             try:os.fsync(fd)
@@ -208,10 +284,16 @@ class Thunder:
             require(0<n<=MAX+32768)
             header=api.rfile.readline(min(n,32768))
             p=json.loads(header)
+            require(isinstance(p,dict))
             require(len(self.key)==64 and hmac.compare_digest(self.key,p.pop('key','')))
             data=api.rfile.read(n-len(header))
             require(len(data)==n-len(header))
-            with self.lock:out=self.dispatch(p,data)
+            with self.lock:
+                if p.get('op')=='chunk':
+                    if not self.writer.acquire(timeout=1):raise ValueError('writer busy')
+                    try:out=self.dispatch(p,data)
+                    finally:self.writer.release()
+                else:out=self.dispatch(p,data)
             status=200
         except (ValueError,KeyError,TypeError,IndexError,OSError,AttributeError):pass
         body=json.dumps(out).encode()

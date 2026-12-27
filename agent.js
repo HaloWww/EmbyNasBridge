@@ -11,7 +11,7 @@ async function api(p,data){
     const head=text.encode(JSON.stringify({...p,key})+'\n');
     const body=new Uint8Array(head.length+(data?.byteLength||0));
     body.set(head);
-    if(data)body.set(new Uint8Array(data),head.length);
+    if(data)body.set(data instanceof Uint8Array?data:new Uint8Array(data),head.length);
     const r=await fetch(endpoint,{method:'POST',body,signal:controller.signal,redirect:'error'});
     if(!r.ok)throw Error('NAS HTTP '+r.status);
     return await r.json();
@@ -22,12 +22,18 @@ async function digest(bytes){
 }
 async function pull(id,i,offset,size){
   const a=await xunlei.tasks.file.access({taskId:id,fileIndex:i});
-  const r=await fetch(a.url,{headers:{Range:'bytes='+offset+'-'+(offset+size-1)}});
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),60000);
+  try{
+  const r=await fetch(a.url,{signal:controller.signal,headers:{Range:'bytes='+offset+'-'+(offset+size-1)}});
   if(r.status!==206||Number(r.headers.get('Content-Length'))!==size||
      !r.headers.get('Content-Range')?.startsWith('bytes '+offset+'-'+(offset+size-1)+'/')){
     await r.body?.cancel();throw Error('Invalid file range');
   }
-  return r.arrayBuffer();
+  const bytes=await r.arrayBuffer();
+  if(bytes.byteLength!==size)throw Error('Short file range');
+  return bytes;
+  }finally{clearTimeout(timer)}
 }
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
@@ -86,13 +92,37 @@ async function job(p){
   }
   await api({...p,op:'plan',files});
   let q=await api({...p,op:'next'});
+  // The NAS is the only authority for the next offset. Keep uploads serial;
+  // overlap local reads with the preceding window, never two NAS writes.
+  const block=4194304;
+  let span=block*8;
+  function readWindow(f,start){
+    const length=Math.min(span,f.size-start);
+    return pull(p.tid,f.i,start,length).then(bytes=>({bytes}),error=>({error}));
+  }
   while(!q.done){
-    const {index,offset,size}=q;
+    const {index,offset}=q;
     const f=files[index];
-    if(!f||size<1||size>4194304||offset<0||offset+size>f.size)throw Error('Invalid slice');
-    const data=await pull(p.tid,f.i,offset,size);
-    log('NAS transfer '+Math.round(100*offset/f.size)+'%');
-    q=await api({...p,op:'chunk',index,offset,digest:await digest(data)},data);
+    if(!f||!Number.isSafeInteger(offset)||offset<0||offset>=f.size)throw Error('Invalid slice');
+    let start=offset,pending=readWindow(f,start);
+    while(start<f.size){
+      let result=await pending;
+      if(result.error&&span>block&&f.size-start>block){
+        span=block;
+        result=await readWindow(f,start);
+      }
+      if(result.error)throw result.error;
+      const end=start+result.bytes.byteLength;
+      pending=end<f.size?readWindow(f,end):null;
+      for(let pos=start;pos<end;pos+=block){
+        const size=Math.min(block,f.size-pos);
+        if(q.done||q.index!==index||q.offset!==pos||q.size!==size)throw Error('Unexpected NAS offset');
+        const data=new Uint8Array(result.bytes,pos-start,size);
+        log('NAS transfer '+Math.floor(100*pos/f.size)+'%');
+        q=await api({...p,op:'chunk',index,offset:pos,digest:await digest(data)},data);
+      }
+      start=end;
+    }
   }
 }
 async function run(){
