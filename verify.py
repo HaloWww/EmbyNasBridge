@@ -1,7 +1,7 @@
 """Run from the development checkout with the Linux dependencies on PYTHONPATH."""
 import hashlib, pathlib,sys,subprocess,tempfile,zipfile,os,shlex
 P=pathlib.Path
-files='.gitignore README.md LICENSE bridge.py panel.py panel.html test_panel.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service fnos_boot.py Install.cmd UpdateBrowser.cmd install_windows.py test_installer.py test_bridge.py test_ui.cjs test_tips.cjs verify.py'.split()
+files='.gitignore README.md LICENSE bridge.py panel.py panel.html preview_mode.py test_preview_mode.py test_panel.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service fnos_boot.py Install.cmd UpdateBrowser.cmd install_windows.py test_installer.py test_bridge.py test_ui.cjs test_tips.cjs verify.py'.split()
 record=P('verification.txt')
 def readback(p):
     b=p.read_bytes()
@@ -26,6 +26,7 @@ run('python3','prepare.py')
 run('python3','scrape_cli.py','--help')
 run('python3','test_bridge.py')
 run('python3','test_panel.py')
+run('python3','test_preview_mode.py')
 run(os.getenv('NODE','node'),'--check','nas.user.js')
 run(os.getenv('NODE','node'),'test_ui.cjs')
 run(os.getenv('NODE','node'),'test_tips.cjs')

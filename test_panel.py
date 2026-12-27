@@ -43,6 +43,38 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
     try:
         assert '管理中心' in client.get(url).text
         call(expected=401,key=env['TOKEN'])
+        call('preview',401,key=env['TOKEN'])
+        call('preview',400,revision='old')
+        import bridge, json
+        from unittest.mock import Mock, patch
+        from preview_mode import FLAG
+        opts={'EnableChapterImageExtraction':True,FLAG:False,'other':42}
+        writes=[]
+        def fake(path,data=None,**kw):
+            if path=='Library/VirtualFolders':
+                value=[dict(ItemId='7',Name='Test',Locations=['/movies'],LibraryOptions=opts.copy())]
+            elif path=='ScheduledTasks':
+                value=[dict(Key='RefreshChapterImages',State='Idle',Triggers=[dict(Type='DailyTrigger')])]
+            else:
+                assert path=='Library/VirtualFolders/LibraryOptions'
+                payload=json.loads(data)
+                assert payload['Id']=='7'
+                opts.update(payload['LibraryOptions'])
+                writes.append(opts[FLAG])
+                return
+            return Mock(json=lambda:value)
+        with patch.dict(bridge.env,EMBY_LIBRARY='/movies'):
+            obj=Mock(revision='r',emby=fake)
+            def switch(**kw):return bridge.Bridge.preview_mode(obj,dict(revision='r',**kw))
+            assert not switch()['scan'] and not writes
+            for args in [dict(id='8',scan=True,before=False),dict(id='7',scan='yes',before=False),dict(id='7',scan=True,before=True)]:
+                try:switch(**args)
+                except bridge.Stop:pass
+                else:raise AssertionError('stale or invalid preview change accepted')
+            assert switch(id='7',scan=True,before=False)['scan']
+            assert not switch(id='7',scan=False,before=True)['scan']
+            assert writes==[True,False] and opts['other']==42
+        print('PASS preview read, auth, stale setting, exact library and both modes')
         call('check-cookie',401,key=env['TOKEN'],value='a=b')
         assert call('check-cookie')['status']=='empty'
         verdict=call('check-cookie',value='not-a-secret')

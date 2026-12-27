@@ -51,6 +51,18 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  assert(status.textContent.includes('正在核对'));await timers.shift()();
  assert(status.textContent.includes('已登录')&&!status.textContent.includes('sample'));
  box.children[2].onclick();assert(status.textContent.includes('清除'));
+ const calls=[];dom.row=element('p');
+ dom.fetch=async(path,init)=>{
+  assert.equal(path,'/settings/preview');const body=JSON.parse(init.body);calls.push(body);
+  return {ok:true,json:async()=>({id:'7',name:'Test',scan:body.scan===true,changed:'scan' in body})};
+ };
+ await vm.runInNewContext("state.revision='r';previewSwitch(row)",dom);
+ const toggle=dom.row.children[1];assert.equal(toggle['aria-checked'],'false');
+ dom.confirm=()=>false;await toggle.onclick();assert.equal(calls.length,1);
+ dom.confirm=()=>true;await toggle.onclick();assert.equal(toggle['aria-checked'],'true');
+ assert.deepEqual(calls[1],{revision:'r',id:'7',before:false,scan:true});
+ await toggle.onclick();assert.equal(toggle['aria-checked'],'false');
+ console.log('PASS preview switch read, cancel, enable, disable');
  console.log('PASS cookie UI: malformed, pending, valid, non-echo, clear');
  console.log('PASS panel live progress and automatic completion update');
 })().catch(e=>{console.error(e);process.exitCode=1});

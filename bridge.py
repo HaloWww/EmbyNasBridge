@@ -204,6 +204,36 @@ class Bridge:
     def emby(self,path,**kw):
         return remote(self.e,env['EMBY'].rstrip('/')+'/'+path,**kw)
 
+    def preview_mode(self,p):
+        from preview_mode import configure, FLAG
+        if p.get('revision')!=self.revision:raise Stop('设置已更新，请重新读取')
+        target=env['EMBY_LIBRARY'].rstrip('/')
+        def api(path,data=None):
+            if data is None:return self.emby(path).json()
+            self.emby(path,data=json.dumps(data),headers={'Content-Type':'application/json'})
+        matches=[v for v in api('Library/VirtualFolders') if target and target in (v.get('Locations') or [])]
+        if len(matches)!=1:raise Stop('入库目录必须唯一匹配 Emby 媒体库根目录')
+        v=matches[0]
+        key=str(v['ItemId'])
+        current=v['LibraryOptions'].get(FLAG)
+        mode='check'
+        if 'scan' in p:
+            if type(p['scan']) is not bool or p.get('id')!=key or p.get('before') is not current:
+                raise Stop('媒体库或模式已变化，请重新读取')
+            mode='scan' if p['scan'] else 'scheduled'
+            if any(t.get('Key') in ('RefreshLibrary','RefreshChapterImages') and t.get('State')!='Idle'
+                   for t in api('ScheduledTasks')):raise Stop('Emby 正在扫描或生成预览，请稍后再试')
+        first=True
+        def guarded(path,data=None):
+            nonlocal first
+            if first and path=='Library/VirtualFolders':
+                first=False
+                return [v]
+            return api(path,data)
+        try:scan,changed=configure(guarded,target,mode,key)
+        except ValueError as e:raise Stop(str(e) if type(e) is ValueError else 'Emby 返回异常')
+        return dict(id=key,name=v['Name'],scan=scan,changed=changed)
+
     def check_library(self):
         self.check_after=time.monotonic()+300
         try:
@@ -1541,7 +1571,7 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        admin=self.path in ('/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -1552,7 +1582,11 @@ class API(BaseHTTPRequestHandler):
             if not 0<n<=32768: raise Stop('请求长度异常')
             p=json.loads(self.rfile.read(n))
             app=self.server.app
-            if self.path=='/settings/check-cookie':
+            if self.path=='/settings/preview':
+                if not app.apply_lock.acquire(False):raise Stop('正在处理任务，请稍后再试')
+                try:result=app.preview_mode(p)
+                finally:app.apply_lock.release()
+            elif self.path=='/settings/check-cookie':
                 result=app.check_cookie(p.get('value',env.get('JAVDB_COOKIE','')),p.get('manual') is True)
             elif self.path=='/settings/live':result=panel.live(app,env,p.get('h'))
             elif self.path=='/settings/import-ltx':

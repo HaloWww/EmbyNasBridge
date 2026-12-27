@@ -137,6 +137,37 @@ function bindCookie(box,x){
  box.append(status,test,clear);
  schedule();
 }
+async function previewSwitch(box){
+ const btn=make('button','读取中…'),status=make('span',''),help=make('small','开启：入库时生成，可能拖慢后续影片。关闭：只在 Emby 每日计划任务中生成。确认后立即生效，影响该库所有目录。');
+ btn.type='button';btn.disabled=true;btn.setAttribute('role','switch');btn.setAttribute('aria-label','入库时生成预览缩略图');
+ status.setAttribute('role','status');
+ box.append(make('b','入库时生成预览缩略图　'),btn,status,make('br',''),help);
+ const revision=state.revision;
+ let current;
+ async function update(body){
+  btn.disabled=true;btn.textContent='处理中…';
+  try{
+   current=await api('preview',{revision,...body});
+   btn.setAttribute('aria-checked',String(current.scan));
+   btn.textContent=current.scan?'● 已开启':'○ 已关闭';
+   btn.className=current.scan?'on':'';
+   status.textContent='　'+current.name+' · '+(current.scan?'入库时生成':'仅计划任务生成')+(current.changed?' · 已回读确认':'');
+   btn.disabled=false;
+  }catch(e){
+   btn.textContent='状态未知';btn.removeAttribute('aria-checked');
+   status.textContent='　'+e.message+'，请重新读取';
+  }
+ }
+ btn.onclick=async()=>{
+  if(btn.disabled||!current)return;
+  if(['EMBY','EMBY_KEY','EMBY_LIBRARY','EMBY_FOLDER_ID'].some(k=>k in changes)){
+   status.textContent='　请先保存 Emby 连接设置并重新读取';return;
+  }
+  if(!confirm('确认将「'+current.name+'」整个媒体库改为'+(current.scan?'仅计划任务生成预览':'入库时生成预览')+'？立即生效。'))return;
+  await update({id:current.id,before:current.scan,scan:!current.scan});
+ };
+ await update({});
+}
 function show(){
  cookieRevision++;
 
@@ -149,6 +180,7 @@ function show(){
   el('log').append(make('p','待刮削重试：'+s.waiting+' 部　·　本次运行复用缓存：'+s.hits+' 次　·　'+s.last));
   if(!tab)el('log').append(make('p','上次登录检测：'+s.status+'　'+(s.checked?new Date(s.checked*1000).toLocaleString():'')));
  }
+ if(name==='Emby'){const row=make('p','');el('log').append(row);previewSwitch(row)}
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab){

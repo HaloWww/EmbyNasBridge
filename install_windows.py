@@ -53,7 +53,7 @@ def enable(token):
             try:f.mkdir('web-v04',0o700)
             except OSError:
                 if f.normalize('web-v04')!=remote+'/web-v04':raise
-            for name in ['bridge.py','panel.py','panel.html']:
+            for name in ['bridge.py','panel.py','panel.html','preview_mode.py']:
                 data=(HERE/name).read_bytes()
                 target='web-v04/'+name
                 tmp=target+'.'+secrets.token_hex(6)
