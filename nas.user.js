@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.6.11
+// @version      0.6.12
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -197,8 +197,10 @@ function embeddedFiles(text,match,files){
 }
 function directResult(r,code,url,probe=false){
   const raw=r.responseText||'';
-  if((r.status===403||r.status===200)&&raw.length<32768&&/challenge|just a moment|请验证您是真人/i.test(raw))
-    return {error:'LTXLib 返回浏览器验证页（HTTP '+r.status+'），未取得影片数据'};
+  const gate=/^cf-mitigated:\s*challenge\s*$/im.test(r.responseHeaders||'')||
+    /<title\b[^>]*>\s*(?:just a moment|请验证您是真人)|<form\b[^>]*\bid=["']challenge-form["']|window\._cf_chl_opt\s*=/i.test(raw);
+  if((r.status===200&&gate)||(r.status===403&&(gate||/challenge|just a moment|请验证您是真人/i.test(raw))))
+    return {error:'LTXLib 返回浏览器验证页（HTTP '+r.status+'），未取得影片数据'+(probe?' ['+raw.length+' chars; '+(/cf-mitigated:\s*challenge/i.test(r.responseHeaders||'')?'header':/window\._cf_chl_opt/.test(raw)?'challenge config':'markup')+']':'')};
   if(r.status===404)return {missing:true,error:'LTXLib：没有对应资源'};
   if(r.status===401||r.status===403)return {error:'LTXLib 访问受限（'+r.status+'）'};
   if(r.status!==200)return {error:'LTXLib 暂时不可用（'+r.status+'）'};
@@ -246,12 +248,20 @@ GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
   const value=prompt('输入番号（只核对链接，不下载）','SONE-892')?.trim().toUpperCase();
   if(!value)return;
   if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
-  const hit=await directLookup(value,true).catch(()=>({error:'直连失败'}));
-  if(!hit.rows?.length)return alert(value+' · '+hit.error);
-  const ed=hit.rows.filter(x=>x.uri);
-  alert(value+' · HTTP 200 · '+(ed.length?'已核对 ED2K：'+ed.length+'\n'+ed.map(x=>x.label).join('\n'):
-    '只找到匹配磁力，未取得 ED2K')+'\n未启动迅雷或提交下载');
+  alert(await probeOnly(value));
 });
+GM_registerMenuCommand('只读双例核对 0.6.12',async()=>{
+  const results=[];
+  for(const code of ['HMN-707','SONE-892'])results.push(await probeOnly(code));
+  alert(results.join('\n\n'));
+});
+async function probeOnly(value){
+  const hit=await directLookup(value,true).catch(()=>({error:'直连失败'}));
+  if(!hit.rows?.length)return value+' · '+hit.error;
+  const ed=hit.rows.filter(x=>x.uri);
+  return value+' · HTTP 200 · '+(ed.length?'已核对 ED2K：'+ed.length+'\n'+ed.map(x=>x.label).join('\n'):
+    '只找到匹配磁力，未取得 ED2K')+'\n未启动迅雷或提交下载';
+}
 async function lookup(code,web){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
