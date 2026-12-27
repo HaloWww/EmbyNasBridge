@@ -89,6 +89,21 @@ with TemporaryDirectory() as d:
     # Byte fixtures are not playable media; exercise cross-device behavior by default.
     probe=patch('bridge.resolution',return_value=(1920,1080))
     pixels=probe.start()
+    for name,expected in [('FC2-PPV-3237815','FC2-3237815'),('FC2-3237815','FC2-3237815'),('406FTHT-052','406FTHT-052'),('club00593','CLUB-593'),('www.98T.la@IPX-002_restored_wm','IPX-002'),('ABC-123-CD1',None),('ABC-123 DEF-123',None),('2026-01-01',None)]:
+        assert filename_code(name)==expected,name
+        if expected:assert cli.normalized_code(expected)==expected
+    assert cli.normalized_code('FC2-PPV-3237815')=='FC2-3237815'
+    for shown,expected in [('FC2-PPV-3237815','FC2-3237815'),('406FTHT-052','406FTHT-052'),('CLUB-593','CLUB-593')]:
+        page='<h1>Test</h1><div class="panel-block"><strong>番號:</strong>'+shown+'</div><img class="video-cover" src="/cover.jpg">'
+        assert cli.parse_detail(page,'https://example.invalid/v/fixture',expected).code==expected
+    print('PASS special codes, filename ambiguity and scraper normalization')
+    subs=b.subtitle_map(['ABC-123.mp4','abc_123 [简体].srt','ABC-123.idx','ABC-123.sub'],'ABC-123-LTX')
+    assert [n for n,_ in subs]==['ABC-123-LTX.zh-Hans.srt','ABC-123-LTX.idx','ABC-123-LTX.sub']
+    for bad in [['ABC-123.idx'],['ABC-123.sub'],['XYZ-222.srt'],['ABC-123.zh.srt','zh.srt']]:
+        try:b.subtitle_map(['ABC-123.mp4']+bad,'ABC-123-LTX')
+        except Stop:pass
+        else:raise AssertionError(bad)
+    print('PASS subtitle pair, normalized names and collision guards')
     real_move=b.try_move
     b.try_move=lambda *args:False
     first=Fake.segments['771'][0]
@@ -412,6 +427,7 @@ with TemporaryDirectory() as d:
     # New ordinary imports must also wait for an exact Emby match, independent of qB settings.
     env.update(WATCH_LTX='no',REMOVE_QB_AFTER_IMPORT='no')
     def publish_ordinary(code,fail=False):
+        scan_now()  # surface earlier duplicate arrivals before the next fixture
         Fake.items=[]
         source=folder/(code+'.MP4')
         source.write_bytes(b'input')
@@ -419,7 +435,7 @@ with TemporaryDirectory() as d:
         Fake.fail=fail
         with patch.object(subprocess,'run',offline):b.cycle()
         Fake.fail=False
-        task=post('tasks')[0]
+        task=next(x for x in post('tasks') if x['code']==code)
         assert task['code']==code and source.exists(),task
         if fail:
             assert task['phase']=='notify' and '503' in task['error']
@@ -625,6 +641,17 @@ with TemporaryDirectory() as d:
                 f.write(b'Q')
                 f.seek(0,2)
                 f.write(b'XX')
+            resume=b.resume
+            def tamper(t,f,original,digest):
+                offset=resume(t,f,original,digest)
+                with part.open('r+b') as writer:writer.write(b'Z')
+                return offset
+            post('retry',h=task['h'])
+            with patch.object(b,'resume',side_effect=tamper):b.cycle()
+            assert post('tasks')[0]['error'] and not (b.lib/'TEST-839').exists()
+            assert (folder/'TEST-839.mp4').read_bytes()==data
+            with part.open('r+b') as f:f.write(b'Q')
+            print('PASS post-checkpoint concurrent mutation blocks publish and preserves source')
             art=stage/'poster.jpg'
             art.write_bytes(b'x'*art.stat().st_size)
             post('retry',h=task['h'])
@@ -647,6 +674,31 @@ with TemporaryDirectory() as d:
             b.cycle()
             assert not (folder/'TEST-839.mp4').exists() and post('tasks')[0]['phase']=='done'
             print('PASS cross-device checkpoint corruption, resume, metadata repair, index backoff, timeout and retry')
+            def admin(action,h):
+                return requests.post(base+'/settings/'+action,headers=auth,json={'h':h},timeout=5)
+            for suffix in ['840','841']:
+                code='TEST-'+suffix
+                Fake.items=[]
+                with patch('bridge.CHECKPOINT_BYTES',1024),patch.object(b,'save_checkpoint',side_effect=interrupted):
+                    try:run_local(code,data)
+                    except KeyboardInterrupt:pass
+                    else:raise AssertionError('missing checkpoint')
+                h=post('tasks')[0]['h']
+                part=b.lib/('.bridge-new-'+h)/'.part'
+                with part.open('r+b') as f:f.write(b'!')
+                b.cycle()
+                b.storage_due=0
+                assert b.storage()[1][h]==4*1024**2
+                r=admin('cancel' if suffix=='840' else 'restart-copy',h)
+                assert r.ok and not part.exists() and (folder/(code+'.mp4')).read_bytes()==data,r.text
+                assert not b.db.execute('SELECT 1 FROM checkpoints WHERE h=?',(h,)).fetchone()
+                if suffix=='841':
+                    b.cycle()
+                    dest=b.lib/code/(code+'-LTX.mp4')
+                    assert dest.read_bytes()==data
+                    Fake.items=[indexed(suffix,code,dest,len(data))]
+                    b.cycle()
+            print('PASS discard verified partial on cancel; explicit restart from scratch')
             folder=oldfolder
             env['WATCH_DIR']=str(folder)
             print('PASS real two-filesystem move /dev/shm -> /tmp')
@@ -700,6 +752,30 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert (folder/'TEST-826.mp4').read_bytes()==b'file' and post('tasks')[0]['phase']=='skipped'
     print('PASS recover moved source before duplicate skip')
+    left=Path(d)/'dual-left'
+    right=Path(d)/'dual-right'
+    left.mkdir();right.mkdir()
+    env.update(WATCH_DIR=str(left),WATCH_NORMAL_DIR=str(right),WATCH_LTX='yes',LTX_REPLACE='no')
+    (left/'TEST-845.mp4').write_bytes(b'ltx')
+    (right/'TEST-845.mp4').write_bytes(b'4k')
+    Fake.items=[]
+    pixels.return_value=(1920,1080)
+    scan_now()
+    with patch.object(subprocess,'run',offline):b.cycle()
+    out=b.lib/'TEST-845'/'TEST-845-LTX.mp4'
+    Fake.items=[indexed('845','TEST-845',out,3)]
+    b.cycle()
+    pixels.return_value=(3840,2160)
+    scan_now()
+    with patch.object(subprocess,'run',offline):b.cycle()
+    alt=b.lib/'TEST-845 - 4K'/'TEST-845.mp4'
+    assert alt.read_bytes()==b'4k' and out.read_bytes()==b'ltx'
+    Fake.items.append(indexed('846','TEST-845',alt,2))
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done'
+    assert [x.text for x in ElementTree.parse(alt.parent/'movie.nfo').findall('tag')]==['4K']
+    print('PASS simultaneous dual roots, LTX first then 4K, replacement disabled')
+    pixels.return_value=(1920,1080)
     normal=Path(d)/'ordinary'
     (normal/'sub').mkdir(parents=True)
     env.update(WATCH_NORMAL_DIR=str(normal),WATCH_LTX='yes')
@@ -734,12 +810,23 @@ with TemporaryDirectory() as d:
     assert b.recheck(old)==1 and post('tasks')[0]['src']=='JavDB'
     b.cycle()
     assert post('tasks')[0]['phase']=='skipped'
+    r=requests.post(base+'/settings/keep-both',headers=auth,json={'h':old},timeout=5)
+    assert r.ok,r.text
+    with patch.object(subprocess,'run',offline):b.cycle()
+    extra=b.lib/('TEST-828 - JavDB-'+old[:10])/'TEST-828.mp4'
+    assert extra.read_bytes()==b'file'
+    Fake.items=[indexed('8281','TEST-828',extra,4)]
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done'
+    print('PASS explicit independent import, original path untouched')
     Fake.items=[]
     b.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox','done','')",('e'*64,'TEST-829','JavDB'))
+    b.db.execute("INSERT INTO tasks VALUES(?,?,?,'new','waiting','下载任务已被移除')",('5'*40,'TEST-829','JavDB'))
     (normal/'TEST-829.mp4').write_bytes(b'abcd')
     scan_now()
     assert post('tasks')[0]['code']=='TEST-829' and post('tasks')[0]['phase']=='local'
-    print('PASS reclassified root and historical done without live media')
+    assert requests.post(base+'/settings/resubmit',headers=auth,json={'h':'5'*40},timeout=5).status_code==400
+    print('PASS reclassified root, historical done and missing qB do not block fresh import')
     with b.apply_lock:
         panel.update(api,dict(revision=b.revision,changes={'POLL':'37'}),env,Stop)
         assert env['POLL']=='37'

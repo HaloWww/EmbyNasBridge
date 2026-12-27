@@ -96,6 +96,12 @@ def best_cover(client,movie,dest):
 
 def parse_detail(""")
 out=out.replace('client.download(movie.cover_url, cover)','best_cover(client,movie,cover)')
+# Keep special prefixes intact in search, parsed metadata and cache IDs.
+out=out.replace('    value = re.sub(r"(?<=[A-Z])(?=\\d)", "-", value)',r"""    value = re.sub(r'^FC2-?(?:PPV-?)?(\d{5,9})$',r'FC2-\1',value)
+    value = re.sub(r'^(\d{0,4}[A-Z]{2,12})(\d{2,9})$',r'\1-\2',value) if not value.startswith('FC2-') else value""")
+out=out.replace(r'[A-Za-z]{2,10}[-_ ]?\d{2,6}',r'(?i)(?<![A-Z0-9])(?:FC2[-_ ]?(?:PPV[-_ ]?)?\d{5,9}|\d{0,4}[A-Z]{2,12}[-_ ]?\d{2,9})(?![A-Z0-9])')
+out=out.replace('if compact_code(shown_code).startswith(wanted):',r"""if compact_code(shown_code)==wanted or re.match(r'(?i)^'+re.escape(code)+r'(?![a-z0-9])',shown_code):""")
+assert 'FC2-' in out and 'compact_code(shown_code)==wanted' in out
 Path('badge.patch').write_text(''.join(difflib.unified_diff(src.splitlines(True),out.splitlines(True),'a/'+file,'b/'+file)),encoding='utf8',newline='\n')
 Path('scrape_cli.py').write_text(out,encoding='utf8',newline='\n')
 print('source',rev,hashlib.sha256(src.encode()).hexdigest())

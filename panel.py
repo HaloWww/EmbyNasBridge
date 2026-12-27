@@ -26,15 +26,20 @@ def current(env):
 def live(app,env,h=None):
     import time
     query="SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h) ORDER BY phase IN ('done','cancelled','skipped'),tasks.rowid DESC LIMIT 20"
+    disks,sizes=app.storage()
     tasks=[]
     for row in app.db.execute(query):
         task=dict(row)
+        if task['h'] in sizes:task['partial']=sizes[task['h']]
+        if task['mode']=='inbox' or task['src']=='LTX':
+            sub=app.db.execute("SELECT detail FROM events WHERE h=? AND detail LIKE '%字幕%' ORDER BY id DESC LIMIT 2",(task['h'],)).fetchall()
+            if sub:task['subs']=' · '.join(x[0] for x in sub)
         if task['phase']=='skipped' and task['mode']=='inbox':task['normalOnly']=app.normal_inbox(task['h'])
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
         tasks.append(task)
     sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if h else '')+'ORDER BY id DESC LIMIT 100'
-    return dict(tasks=tasks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
+    return dict(tasks=tasks,disks=disks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):
