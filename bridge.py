@@ -16,6 +16,27 @@ class Stop(Exception): pass
 class Deferred(Stop): pass
 ART=('movie.nfo','thumb.jpg','poster.jpg','fanart.jpg')
 
+def uhd(w,h):
+    return max(w,h)>=3840 or min(w,h)>=2160
+
+def resolution(path):
+    try:
+        res=subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file','-select_streams','V',
+            '-show_entries','stream=width,height','-of','json',str(path)],capture_output=True,timeout=25,check=True)
+        sizes=[(int(s['width']),int(s['height'])) for s in json.loads(res.stdout)['streams']
+               if s.get('width') and s.get('height')]
+        return max(sizes,key=lambda p:p[0]*p[1]) if sizes else None
+    except (ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError):
+        return None
+
+def mark_quality(nfo,size):
+    tree=ElementTree.parse(nfo)
+    root=tree.getroot()
+    for tag in root.findall('tag'):
+        if (tag.text or '').strip().upper()=='4K':root.remove(tag)
+    if uhd(*size):ElementTree.SubElement(root,'tag').text='4K'
+    write_nfo(tree,nfo)
+
 def mark_ltx(nfo):
     tree=ElementTree.parse(nfo)
     root=tree.getroot()
@@ -24,6 +45,9 @@ def mark_ltx(nfo):
     title.text=re.sub(r'(?:-LTX)+$','',title.text.strip(),flags=re.I)+'-LTX'
     if not any((x.text or '').upper()=='LTX' for x in root.findall('tag')):
         ElementTree.SubElement(root,'tag').text='LTX'
+    write_nfo(tree,nfo)
+
+def write_nfo(tree,nfo):
     tmp=nfo.with_name('.ltx-'+secrets.token_hex(8))
     try:
         with tmp.open('xb') as out:
@@ -92,6 +116,8 @@ class Bridge:
         self.db.execute('CREATE INDEX IF NOT EXISTS tasks_code ON tasks(code)')
         self.db.execute('CREATE TABLE IF NOT EXISTS imports(h TEXT PRIMARY KEY,path TEXT,identity TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS inbox_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS coexist(h TEXT PRIMARY KEY)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS moves(h TEXT PRIMARY KEY,stage TEXT,restored TEXT)')
         self.observed={}
         self.next_scan=0
         self.watch_info='等待首次检查'
@@ -233,11 +259,24 @@ class Bridge:
     def replacement(self,h):
         return self.db.execute('SELECT * FROM replacements WHERE h=?',(h,)).fetchone()
 
+    def separate(self,h):
+        return self.db.execute('SELECT 1 FROM coexist WHERE h=?',(h,)).fetchone() is not None
+
+    def protected(self,path,row):
+        # A positive hint is sufficient to protect, never sufficient to tag the incoming video.
+        if re.search(r'(?i)(?<![a-z0-9])(?:4k|8k|2160p|4320p|uhd)(?![a-z0-9])',
+                     str([path.name,path.parent.name,row.get('Tags'),row.get('Name')])):return True
+        for src in [row]+(row.get('MediaSources') or []):
+            for stream in src.get('MediaStreams') or []:
+                if stream.get('Type')=='Video' and uhd(int(stream.get('Width') or 0),int(stream.get('Height') or 0)):return True
+        size=resolution(path)
+        return not size or uhd(*size)
+
     def ordinary(self,code,hits):
         if env.get('LTX_REPLACE')!='yes' or len(hits)!=1 or hits[0]['ltx']:
             raise Stop('已跳过：策略关闭、已有 LTX 或匹配不唯一')
         item=str(hits[0]['id'])
-        rows=self.emby('Items',params=dict(Ids=item,StartIndex=0,Limit=2,Fields='Path,MediaSources,Tags')).json()['Items']
+        rows=self.emby('Items',params=dict(Ids=item,StartIndex=0,Limit=2,Fields='Path,MediaSources,Tags,MediaStreams')).json()['Items']
         if len(rows)!=1 or str(rows[0]['Id'])!=item:raise Stop('Emby 条目已变更')
         row=rows[0]
         sources=row.get('MediaSources') or []
@@ -246,6 +285,8 @@ class Bridge:
             raise Stop('不覆盖多版本或无法核对路径的影片')
         if re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',str([row.get('Name'),row.get('Tags'),sources[0].get('Name'),str(raw)])):
             raise Stop('已有 LTX，不覆盖')
+        if raw.is_symlink() or not raw.is_file():raise Stop('原片路径异常')
+        if self.protected(raw,row):return None
         roots=[]
         for group in self.emby('Library/VirtualFolders').json():
             paths=[Path(x).resolve() for x in group.get('Locations') or [] if x]
@@ -271,6 +312,7 @@ class Bridge:
     def target(self,t):
         plan=self.replacement(t['h'])
         if plan:return Path(plan['path'])
+        if self.separate(t['h']):return self.lib/(t['code']+' - LTX')
         return self.lib/(t['code']+(' - '+t['src']+'-'+t['h'][:10] if t['mode']=='version' else ''))
 
     def enqueue(self,p):
@@ -286,6 +328,7 @@ class Bridge:
             if old and old['phase']=='cancelled' and old['code']==c:
                 self.db.execute("DELETE FROM tasks WHERE h=? AND phase='cancelled'",(h,))
                 self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
+                self.db.execute('DELETE FROM coexist WHERE h=?',(h,))
                 old=None
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
@@ -301,9 +344,16 @@ class Bridge:
                 mode='new'
             elif mode=='new' and (hits or owned.exists() or self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase='done'",(c,)).fetchone()):
                 return dict(conflict=True,hits=hits[:5],upgrade=self.upgradable(owned,c))
-            if mode=='upgrade' and not self.upgradable(owned,c): raise Stop('不可替换非托管目录')
+            if mode=='upgrade':
+                if not self.upgradable(owned,c):raise Stop('不可替换非托管目录')
+                if self.protect_owned(owned,c):mode='version'
             self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,'queued','')",(h,c,p['src'],mode))
         return dict(h=h,phase='queued')
+
+    def protect_owned(self,path,code):
+        movies=[x for x in path.iterdir() if x.stem==code and x.suffix.lower() in
+                ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')]
+        return len(movies)!=1 or movies[0].is_symlink() or self.protected(movies[0],{})
 
     def upgradable(self,path,code):
         marker=path/'.bridge'
@@ -585,6 +635,40 @@ class Bridge:
             old.rmdir()
             syncdir(old.parent)
 
+    def recover_move(self,t):
+        row=self.db.execute('SELECT m.stage,i.path,i.identity FROM moves m JOIN imports i USING(h) WHERE h=?',(t['h'],)).fetchone()
+        if not row:return
+        stage=Path(row['stage'])
+        source=Path(row['path'])
+        if not os.path.lexists(stage):return
+        if (stage.is_symlink() or stage.parent.is_symlink() or not stage.is_file()
+            or stage.parent.name not in ('.bridge-backup-'+t['h'],'.bridge-new-'+t['h'])
+            or not source.is_relative_to(Path(env['WATCH_DIR']).resolve()) or source.parent.resolve()!=source.parent
+            or self.identity(stage).rsplit(':',1)[0]!=row['identity'].rsplit(':',1)[0]):
+            raise Stop('同盘移动中断，暂存文件异常，需人工核对')
+        if os.path.lexists(source):raise Stop('源路径已被占用，保留移动暂存文件，请核对')
+        exchange(stage,source,1)
+        self.db.execute('UPDATE moves SET restored=? WHERE h=?',(self.identity(source),t['h']))
+        syncdir(source.parent)
+        syncdir(stage.parent)
+        self.note(t,'已将未发布的视频移回导入目录')
+
+    def try_move(self,t,video,out,original):
+        if video.stat().st_dev!=out.parent.stat().st_dev:return False
+        if self.identity(video)!=original:raise Stop('移动前源文件已变化')
+        self.db.execute('INSERT OR REPLACE INTO moves VALUES(?,?,?)',(t['h'],str(out),original))
+        try:exchange(video,out,1)
+        except OSError as exc:
+            if exc.errno!=errno.EXDEV:raise
+            self.db.execute('DELETE FROM moves WHERE h=?',(t['h'],))
+            return False
+        if self.identity(out).rsplit(':',1)[0]!=original.rsplit(':',1)[0]:
+            raise Stop('移动时源文件已变化，请核对暂存目录')
+        self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',(t['h'],out.name,self.identity(out)))
+        syncdir(video.parent)
+        self.note(t,'同盘移动完成，未复制视频数据',100)
+        return True
+
     def publish(self,t,video,meta):
         dest=self.target(t)
         plan=self.replacement(t['h'])
@@ -596,7 +680,10 @@ class Bridge:
                 raise Stop('备份目录已存在')
             if temp.parent.stat().st_dev!=dest.stat().st_dev:raise Stop('旧版备份必须与原片同盘')
         if temp.is_symlink() or dest.is_symlink(): raise Stop('路径不可为符号链接')
-        if not plan and t['mode'] in ('new','inbox') and self.matches(t['code']): raise Stop('下载期间已入库，停止写入')
+        if not plan and t['mode'] in ('new','inbox'):
+            hits=self.matches(t['code'])
+            if hits and (not self.separate(t['h']) or any(x['ltx'] for x in hits)):
+                raise Stop('下载期间已入库，停止写入')
         if t['mode']=='upgrade':
             if not self.upgradable(dest,t['code']): raise Stop('原目录已变更')
         elif not plan and dest.exists(): raise Stop('目标已存在')
@@ -607,7 +694,10 @@ class Bridge:
         if t['src']=='LTX' and legacy.is_file() and not legacy.is_symlink():
             exchange(legacy,temp/next(iter(files)),1)
         original=self.identity(video)
-        if t['mode']=='inbox':self.local_file(t)
+        size_px=resolution(video)
+        if not size_px or min(size_px)<=0:raise Stop('无法确认视频分辨率，请检查 ffprobe 和源视频')
+        self.note(t,'视频分辨率 %d × %d'%size_px+(' · 4K' if uhd(*size_px) else ''))
+        if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if any(p.name not in {*files,'.bridge','.part'} or p.is_symlink() for p in temp.iterdir()):
             raise Stop('暂存目录存在意外内容')
@@ -616,12 +706,18 @@ class Bridge:
         self.note(t,'检查目标盘空间和写入条件')
         sidecars=sum(p.stat().st_size for p in files.values() if p!=video)
         if shutil.disk_usage(temp).free<reserve+sidecars: raise Stop('目标盘空间不足')
-        for name,source in files.items():
+        moved=False
+        # Prepare all sidecars before moving the sole copy of the video.
+        for name,source in sorted(files.items(),key=lambda pair:pair[1]==video):
             out=temp/name
             inbox_video=t['mode']=='inbox' and source==video
             if out.exists() and out.stat().st_size==source.stat().st_size:
                 # A leftover file of the same length is not proof that we copied this source.
                 if not inbox_video or self.inbox_copy(t['h'],temp)==out:continue
+            if inbox_video and not out.exists():
+                moved=self.try_move(t,video,out,original)
+                if moved:continue
+                self.note(t,'跨盘移动：顺序写入，收录后清理源视频')
             part=temp/'.part'
             with source.open('rb') as a,part.open('xb') as b:
                 if inbox_video and self.stat_identity(os.fstat(a.fileno()))!=original:
@@ -656,8 +752,11 @@ class Bridge:
             if inbox_video:
                 self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',
                                 (t['h'],name,self.identity(out)))
+        mark_quality(temp/'movie.nfo',size_px)
         if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
-        if self.identity(video)!=original:
+        if moved:
+            if self.inbox_copy(t['h'],temp)!=temp/next(iter(files)):raise Stop('移动结果异常')
+        elif self.identity(video)!=original:
             (temp/next(iter(files))).unlink(missing_ok=True)
             raise Stop('源视频在写入期间变化，未入库')
         with (temp/'.bridge').open('w') as mark:
@@ -674,7 +773,8 @@ class Bridge:
             exchange(temp,dest)
             syncdir(temp.parent)
         elif t['mode']=='upgrade':
-            if not self.upgradable(dest,t['code']):raise Stop('原目录已变更')
+            if not self.upgradable(dest,t['code']) or self.protect_owned(dest,t['code']):
+                raise Stop('原版已变化或为 4K，禁止覆盖')
             self.track_old(t,dest,temp/next(iter(files)))
             exchange(temp,dest)
         else: exchange(temp,dest,1)  # RENAME_NOREPLACE
@@ -730,11 +830,18 @@ class Bridge:
                 if hits:
                     if any(x['ltx'] for x in hits) or env.get('LTX_REPLACE')!='yes':return 'skipped'
                     details=self.ordinary(t['code'],hits)
-                    self.db.execute('INSERT INTO replacements VALUES(?,?,?,?)',(t['h'],*details))
-                    dest=Path(details[0])
+                    if details is None or self.separate(t['h']):
+                        self.db.execute('INSERT OR IGNORE INTO coexist VALUES(?)',(t['h'],))
+                        self.note(t,'原版为 4K 或清晰度无法确认，LTX 单独入库')
+                        dest=self.target(t)
+                    else:
+                        self.db.execute('INSERT INTO replacements VALUES(?,?,?,?)',(t['h'],*details))
+                        dest=Path(details[0])
             elif t['mode']=='inbox' and t['src']!='LTX' and self.matches(t['code'],True):
                 return 'skipped'
-            if t['mode']=='inbox':self.note(t,'检查导入文件是否完整')
+            if t['mode']=='inbox':
+                self.recover_move(t)
+                self.note(t,'检查导入文件是否完整')
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
             meta=None
@@ -743,7 +850,12 @@ class Bridge:
                 meta=self.reuse(t)
             if not meta:meta=self.scrape(t)
             self.note(t,'检查入库位置和重复影片')
-            self.publish(t,video,meta)
+            try:self.publish(t,video,meta)
+            except Exception:
+                published=dest/'.bridge'
+                if t['mode']=='inbox' and not (published.is_file() and published.read_text()==t['h']):
+                    self.recover_move(t)
+                raise
             self.catalog_until=0
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
@@ -787,6 +899,9 @@ class Bridge:
 
     def remove_import_source(self,t,dest):
         h=t['h']
+        if self.db.execute('SELECT 1 FROM moves WHERE h=?',(h,)).fetchone():
+            self.note(t,'Emby 已确认同盘移动，不再操作原路径')
+            return
         record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(h,)).fetchone()
         if not record or not env.get('WATCH_DIR') or not re.fullmatch('[0-9a-f]{64}',h):
             raise Stop('导入记录缺失，未删除源文件')
@@ -846,7 +961,7 @@ class Bridge:
         self.note(t,'已删除导入源视频')
 
     def local_file(self,t):
-        record=self.db.execute('SELECT path,identity FROM imports WHERE h=?',(t['h'],)).fetchone()
+        record=self.db.execute('SELECT path,coalesce(restored,identity) AS identity FROM imports LEFT JOIN moves USING(h) WHERE h=?',(t['h'],)).fetchone()
         if not record or not env.get('WATCH_DIR'):raise Stop('未启用导入目录')
         path=Path(record['path'])
         if (not path.is_file() or path.resolve()!=path or

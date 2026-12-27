@@ -85,6 +85,11 @@ with TemporaryDirectory() as d:
         TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
     api,base=serve(API)
     b=api.app=Bridge()
+    # Byte fixtures are not playable media; exercise cross-device behavior by default.
+    probe=patch('bridge.resolution',return_value=(1920,1080))
+    pixels=probe.start()
+    real_move=b.try_move
+    b.try_move=lambda *args:False
     b.next_probe=time.time()+3600
     def post(route,**p):
         r=requests.post(base+'/'+route,json=p,headers={'Authorization':'Bearer '+env['TOKEN']},timeout=5)
@@ -435,6 +440,120 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert src.read_bytes()==b'input' and post('tasks')[0]['error']
     print('PASS same-size replacement, symlink, missing source and changed library copy')
+    folder=Path(d)/'move-inbox'
+    folder.mkdir()
+    env['WATCH_DIR']=str(folder)
+    b.try_move=real_move
+    assert all(uhd(*x) for x in [(3840,2160),(4096,1716),(2160,3840),(7680,4320)])
+    assert not uhd(1920,1080) and not uhd(2560,1440)
+    def run_local(code,content=b'file'):
+        p=folder/(code+'.mp4')
+        p.write_bytes(content)
+        st=p.stat()
+        scan_now()
+        with patch.object(subprocess,'run',offline):b.cycle()
+        return p,st,post('tasks')[0]
+    Fake.items=[]
+    pixels.return_value=(3840,2160)
+    src,st,t=run_local('TEST-820')
+    target=b.lib/'TEST-820'/'TEST-820.mp4'
+    assert t['phase']=='indexing' and not src.exists() and os.path.samestat(st,target.stat()),t
+    assert ElementTree.parse(target.parent/'movie.nfo').findtext('tag')=='4K'
+    Fake.items=[indexed('820','TEST-820',target,4)]
+    src.write_bytes(b'new arrival')
+    b.cycle()
+    assert src.read_bytes()==b'new arrival' and post('tasks')[0]['phase']=='done'
+    print('PASS 4K tag and true same-filesystem move (same inode), new arrival preserved')
+    pixels.side_effect=lambda path:(3840,2160) if path==target else (1920,1080)
+    env['WATCH_LTX']='yes'
+    src.unlink()
+    src,st,t=run_local('TEST-820',b'ltx')
+    alt=b.lib/'TEST-820 - LTX'/'TEST-820-LTX.mp4'
+    assert t['phase']=='indexing' and alt.read_bytes()==b'ltx' and target.read_bytes()==b'file',t
+    assert not b.replacement(t['h']) and os.path.samestat(st,alt.stat())
+    assert [x.text for x in ElementTree.parse(alt.parent/'movie.nfo').findall('tag')]==['LTX']
+    Fake.items.append(indexed('821','TEST-820',alt,3))
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done' and target.exists()
+    print('PASS existing UHD remains untouched, independent 1080p LTX, no leaked 4K tag')
+    pixels.side_effect=None
+    pixels.return_value=(1920,1080)
+    assert b.protected(target,dict(Tags=['4K']))
+    assert b.protected(target,dict(MediaStreams=[dict(Type='Video',Width=3840,Height=2160)]))
+    pixels.return_value=None
+    assert b.protected(target,{})
+    pixels.return_value=(1920,1080)
+    Fake.items=[]
+    def fail_publish(a,z,*opts):
+        if Path(a).is_dir():raise PermissionError('simulated publish failure')
+        return exchange(a,z,*opts)
+    with patch('bridge.exchange',side_effect=fail_publish):
+        src,st,t=run_local('TEST-822')
+    assert t['error'] and os.path.samestat(src.stat(),st) and src.read_bytes()==b'file',t
+    post('retry',h=t['h'])
+    b.cycle()
+    assert post('tasks')[0]['phase']=='indexing' and not src.exists(),post('tasks')[0]
+    Fake.items=[indexed('822','TEST-822','/movies/TEST-822/TEST-822-LTX.mp4',4)]
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done'
+    def exdev(a,z,*opts):
+        if Path(a).parent==folder:raise OSError(errno.EXDEV,'cross-device rename')
+        return exchange(a,z,*opts)
+    Fake.items=[]
+    with patch('bridge.exchange',side_effect=exdev),patch('fcntl.ioctl',side_effect=OSError(errno.EXDEV,'cross-device')):
+        src,st,t=run_local('TEST-823')
+    dest=b.lib/'TEST-823'/'TEST-823-LTX.mp4'
+    assert t['phase']=='indexing' and src.exists() and not os.path.samestat(st,dest.stat()),t
+    Fake.items=[indexed('823','TEST-823',dest,4)]
+    b.cycle()
+    assert not src.exists() and dest.read_bytes()==b'file'
+    print('PASS interrupted publish restored source, retry, EXDEV sequential move and confirmed cleanup')
+    Fake.items=[]
+    env['WATCH_LTX']='yes'
+    pixels.return_value=(4096,1716)
+    def crash_before_publish(a,z,*opts):
+        if Path(a).is_dir():raise KeyboardInterrupt()
+        return exchange(a,z,*opts)
+    with patch('bridge.exchange',side_effect=crash_before_publish):
+        try:run_local('TEST-824')
+        except KeyboardInterrupt:pass
+        else:raise AssertionError('missed simulated crash')
+    b.cycle()
+    assert post('tasks')[0]['phase']=='indexing',post('tasks')[0]
+    dest=b.lib/'TEST-824'/'TEST-824-LTX.mp4'
+    tags=[x.text for x in ElementTree.parse(dest.parent/'movie.nfo').findall('tag')]
+    assert set(tags)=={'4K','LTX'} and len(tags)==2 and dest.read_bytes()==b'file'
+    Fake.items=[indexed('824','TEST-824',dest,4)]
+    b.cycle()
+    assert post('tasks')[0]['phase']=='done'
+    print('PASS crash between moves, resumed publishing and independent LTX + 4K tags')
+    pixels.return_value=(1920,1080)
+    Fake.items=[indexed('820','TEST-820',target,4)]
+    Fake.items[0]['Tags']=['4K']
+    qhash='8'*40
+    assert b.enqueue(dict(code='TEST-820',src='LTX',magnet='magnet:?xt=urn:btih:'+qhash))['phase']=='queued'
+    b.cycle()
+    assert b.separate(qhash) and not b.replacement(qhash)
+    Fake.rows.pop(qhash,None)
+    b.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(qhash,))
+    print('PASS qB cannot schedule destructive replacement of a 4K title')
+    Fake.items=[]
+    if Path('/dev/shm').stat().st_dev!=b.lib.stat().st_dev:
+        with TemporaryDirectory(dir='/dev/shm') as cross:
+            oldfolder=folder
+            folder=Path(cross)
+            env['WATCH_DIR']=cross
+            src,st,t=run_local('TEST-825')
+            dest=b.lib/'TEST-825'/'TEST-825-LTX.mp4'
+            assert t['phase']=='indexing' and src.read_bytes()==dest.read_bytes()
+            assert dest.stat().st_dev!=st.st_dev
+            Fake.items=[indexed('825','TEST-825',dest,4)]
+            b.cycle()
+            assert not src.exists() and dest.read_bytes()==b'file'
+            folder=oldfolder
+            env['WATCH_DIR']=str(folder)
+            print('PASS real two-filesystem move /dev/shm -> /tmp')
+
     env['WATCH_LTX']='yes'
     (folder/'TEST-773.mp4').write_bytes(b'no suffix')
     scan_now()
@@ -456,5 +575,6 @@ with TemporaryDirectory() as d:
         cli.best_cover(client,cli.Movie(code='TEST-888',originals=['https://sample/hd','https://sample/wrong']),art)
     with Image.open(art) as selected:assert selected.size==(1500,1000)
     print('PASS prefer higher resolution, reject different image')
+    probe.stop()
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')
