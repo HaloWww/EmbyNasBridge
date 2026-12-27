@@ -3,6 +3,7 @@ import hashlib,hmac,json,os,re,secrets,shutil,threading,time
 from pathlib import Path
 
 MAX=4*1024**2
+BATCH=8*MAX
 VIDEO={'.mp4','.mkv','.avi','.mov','.wmv','.ts','.m4v','.webm'}
 SUB={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
 def require(ok):
@@ -14,6 +15,7 @@ class Thunder:
         self.env=env
         self.lock=threading.Lock()
         self.writer=threading.Lock()
+        self.inflight=threading.BoundedSemaphore(2)
         self.last=None
         key=app.state/'thunder.key'
         self.key=key.read_text().strip() if key.exists() else ''
@@ -223,6 +225,8 @@ class Thunder:
             return {}
         files=json.loads(row['files'])
         require(p['op'] in ('next','chunk') and bool(data)==(p['op']=='chunk'))
+        # Legacy agents and fallback range reads retain their 4 MiB limit.
+        limit=BATCH if p.get('batch') is True else MAX
         total=sum(f['size'] for f in files)
         pos=0
         for i,f in enumerate(files):
@@ -240,7 +244,7 @@ class Thunder:
             require(offset<=f['size'])
             if data:
                 require(p['op']=='chunk' and i==p['index'] and offset==p['offset'])
-                require(len(data)==min(MAX,f['size']-offset))
+                require(len(data)==min(limit,f['size']-offset))
                 require(hashlib.sha256(data).hexdigest()==p['digest'])
                 if shutil.disk_usage(folder).free<=len(data)+reserve:
                     db.execute("UPDATE thunder_jobs SET detail='错误：接收盘空间不足，已暂停写入' WHERE h=?",(h,))
@@ -259,7 +263,10 @@ class Thunder:
                 data=None
                 pct=(pos+offset)*100//total
                 if pct!=row['pct']:db.execute('UPDATE thunder_jobs SET pct=? WHERE h=?',(pct,h))
-            if offset<f['size']:return dict(index=i,offset=offset,size=min(MAX,f['size']-offset))
+            if offset<f['size']:
+                response=dict(index=i,offset=offset,size=min(MAX,f['size']-offset))
+                if limit==BATCH:response['batchSize']=min(BATCH,f['size']-offset)
+                return response
             os.rename(temp,dest)
             pos+=offset
         require(not data)
@@ -278,14 +285,21 @@ class Thunder:
 
     def handle(self,api):
         status=400
+        guarded=False
         out={}
         try:
             n=int(api.headers.get('Content-Length',0))
-            require(0<n<=MAX+32768)
+            require(0<n<=BATCH+32768)
             header=api.rfile.readline(min(n,32768))
+            require(header.endswith(b'\n'))
             p=json.loads(header)
             require(isinstance(p,dict))
             require(len(self.key)==64 and hmac.compare_digest(self.key,p.pop('key','')))
+            limit=BATCH if p.get('op')=='chunk' and p.get('batch') is True else MAX
+            require(n-len(header)<=limit)
+            if n>MAX:
+                guarded=self.inflight.acquire(timeout=1)
+                require(guarded)
             data=api.rfile.read(n-len(header))
             require(len(data)==n-len(header))
             with self.lock:
@@ -296,6 +310,8 @@ class Thunder:
                 else:out=self.dispatch(p,data)
             status=200
         except (ValueError,KeyError,TypeError,IndexError,OSError,AttributeError):pass
+        finally:
+            if guarded:self.inflight.release()
         body=json.dumps(out).encode()
         api.send_response(status)
         api.send_header('Content-Type','application/json')

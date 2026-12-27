@@ -91,10 +91,12 @@ async function job(p){
     return api({...p,op:'error'});
   }
   await api({...p,op:'plan',files});
-  let q=await api({...p,op:'next'});
+  let q=await api({...p,op:'next',batch:true});
   // The NAS is the only authority for the next offset. Keep uploads serial;
   // overlap local reads with the preceding window, never two NAS writes.
   const block=4194304;
+  const started=Date.now();
+  let sent=0;
   let span=block*8;
   function readWindow(f,start){
     const length=Math.min(span,f.size-start);
@@ -114,12 +116,18 @@ async function job(p){
       if(result.error)throw result.error;
       const end=start+result.bytes.byteLength;
       pending=end<f.size?readWindow(f,end):null;
-      for(let pos=start;pos<end;pos+=block){
-        const size=Math.min(block,f.size-pos);
-        if(q.done||q.index!==index||q.offset!==pos||q.size!==size)throw Error('Unexpected NAS offset');
+      for(let pos=start;pos<end;){
+        const batch=span>block&&q.batchSize!==undefined;
+        const size=Math.min(batch?span:block,f.size-pos);
+        if(q.done||q.index!==index||q.offset!==pos||(batch?q.batchSize:q.size)!==size)
+          throw Error('Unexpected NAS offset');
         const data=new Uint8Array(result.bytes,pos-start,size);
         log('NAS transfer '+Math.floor(100*pos/f.size)+'%');
-        q=await api({...p,op:'chunk',index,offset:pos,digest:await digest(data)},data);
+        q=await api({...p,op:'chunk',batch,index,offset:pos,digest:await digest(data)},data);
+        pos+=size;
+        sent+=size;
+        const rate=(sent/1000/Math.max(1,Date.now()-started)).toFixed(1);
+        log('NAS transfer '+Math.floor(100*pos/f.size)+'% | '+rate+' MB/s | '+(batch?'32':'4')+' MiB mode');
       }
       start=end;
     }

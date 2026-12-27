@@ -23,6 +23,6 @@ with tempfile.TemporaryDirectory() as tmp:
         threading.Thread(target=http.serve_forever,daemon=True).start()
         subprocess.run(['node','test_agent.cjs','http://127.0.0.1:'+str(http.server_port)+'/thunder',key,h],check=True,timeout=20)
         http.shutdown()
-    assert (t.folder(h)/'ABC-123.mp4').read_bytes()==b'A'*4194337
+    assert (t.folder(h)/'ABC-123.mp4').read_bytes()==b'A'*33554465
     assert (t.folder(h)/'ABC-123.zh.srt').read_bytes()==b'B'*41
     print('HTTP round trip OK')

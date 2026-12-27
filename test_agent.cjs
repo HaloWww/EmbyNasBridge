@@ -1,7 +1,7 @@
 const fs=require('fs'),assert=require('node:assert/strict'),vm=require('node:vm');
 const [url,key,h]=process.argv.slice(2);
 let reads=0,path,count=0,breakOnce=true,retryAt=0;
-const files=[{name:"ABC-123.mp4",size:4194337,status:'done'},{name:"ABC-123.zh.srt",size:41,status:'done'}];
+const files=[{name:"ABC-123.mp4",size:33554465,status:'done'},{name:"ABC-123.zh.srt",size:41,status:'done'}];
 const items=new Map();
 const sandbox={crypto:globalThis.crypto,TextEncoder,AbortController,Uint8Array,setTimeout,clearTimeout,
   document:{querySelector:()=>({})},localStorage:{getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v),removeItem:k=>items.delete(k)},
@@ -27,7 +27,8 @@ vm.runInNewContext(agent,sandbox);
  const poll=()=>sandbox.api({op:'poll'});
  await assert.rejects(sandbox.job(await poll()),/test interruption/);
  await sandbox.job(await poll());
- assert.equal(reads,3);assert.equal(count,1);assert.equal(retryAt,4194304);assert.equal((await poll()).h,undefined);
+ // Interrupted tail is fetched once more, the committed 32 MiB is never re-read.
+ assert.equal(reads,4);assert.equal(count,1);assert.equal(retryAt,33554432);assert.equal((await poll()).h,undefined);
  const total=4194304*9+17;
  files.splice(0,files.length,{name:'TEST-123.mp4',size:total,status:'done'});
  reads=0;
@@ -44,5 +45,5 @@ vm.runInNewContext(agent,sandbox);
  assert.equal(received,total);
  assert.equal(reads,2);
  console.log('PASS 10 sequential uploads from 2 contiguous reads');
- console.log('One task, resumed after interruption at 4 MiB, video + subtitle passed')
+ console.log('One task, resumed after interruption at 32 MiB, video + subtitle passed')
 })().catch(e=>{console.error(e);process.exitCode=1});
