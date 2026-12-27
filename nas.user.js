@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.3
+// @version      0.7.4
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -306,7 +306,17 @@ async function lookup(code,web){
 }
 const field=document.querySelector('.video-meta-panel .first-block .value');
 if(!field||document.getElementById('nasBridgeStatus'))return;
-const code=field.innerText.trim().toUpperCase();
+function pageCode(){
+  return field.innerText.normalize('NFKC').trim().toUpperCase().replace(/\s*[-_]\s*/g,'-');
+}
+function rowSize(row){
+  const meta=row?.querySelector?.('.meta')?.textContent||row?.innerText||'';
+  const m=meta.match(/(?:^|\s)(\d+(?:\.\d+)?)\s*([KMGT])i?B\b/i);
+  if(!m)return;
+  const bytes=Math.ceil(Number(m[1])*1024**('KMGT'.indexOf(m[2].toUpperCase())+1));
+  return Number.isSafeInteger(bytes)&&bytes>0?bytes:undefined;
+}
+const code=pageCode();
 if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(code))return;
 const make=(tag,text='')=>{const e=document.createElement(tag);e.textContent=text;return e};
 const bar=make('div'),library=make('span'),ltx=make('span'),actions=make('span'),refresh=make('button','重新检查');
@@ -375,7 +385,7 @@ function showThunder(rows,local=false){
     fallback.type='button';fallback.className='button is-small is-light';
     fallback.title='迅雷没打开？查看原始 ED2K 地址并手动复制。';
     const current=e=>e.isTrusted&&link.isConnected&&link.href===href&&
-      field.innerText.trim().toUpperCase()===code&&availability()==='available';
+      pageCode()===code&&availability()==='available';
     link.onclick=e=>{
       e.stopPropagation();
       if(!current(e))e.preventDefault();
@@ -393,7 +403,7 @@ function showThunder(rows,local=false){
   });
 }
 async function send(event,button,src,item){
-  if(!event.isTrusted||busy||button.disabled||!button.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+  if(!event.isTrusted||busy||button.disabled||!button.isConnected||pageCode()!==code)return;
   if(src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))return;
   if(src==='LTX'&&availability()!=='available')return;
 
@@ -409,7 +419,7 @@ async function send(event,button,src,item){
       button.textContent='获取链接中…';
       const web=item?.web===true;
       const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
-      if(!button.isConnected||field.innerText.trim().toUpperCase()!==code||availability()!=='available')return;
+      if(!button.isConnected||pageCode()!==code||availability()!=='available')return;
       if(!hit.rows?.length){
         if(!web&&hit.noAddress){
           const options=pageChoices();
@@ -438,9 +448,10 @@ async function send(event,button,src,item){
       item=hit.rows[index];
       if(!item)return;
     }
-    if(field.innerText.trim().toUpperCase()!==code)return;
+    if(pageCode()!==code)return;
     if(!GM_getValue('token'))throw Error('请先在油猴菜单中设置 NAS 接口');
     const p=item.uri?{code,src,ed2k:ed2k(item.uri,matchesCode)}:{code,src,magnet:item.magnet};
+    if(item.row)p.sizeBytes=rowSize(item.row);
     let r=await api('/add',p);
     if(r.conflict){
       const upgrade=r.upgrade&&src==='LTX';
@@ -504,7 +515,7 @@ async function inspect(force=false){
   library.textContent='Emby：查询中…';
   let info,previous;
   function render(){
-    if(!bar.isConnected||field.innerText.trim().toUpperCase()!==code)return;
+    if(!bar.isConnected||pageCode()!==code)return;
     const state=availability();
     if(state===previous)return;
     previous=state;

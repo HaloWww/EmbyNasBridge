@@ -125,3 +125,33 @@ with tempfile.TemporaryDirectory() as d:
     t.dispatch(dict(old,op='cleaned',deleted=True),None)
     assert t.cleanup(task,t.row(h),target,ValueError)=='done'
     print('PASS worker fallback, authorized whole-task cleanup and idempotent NAS cleanup')
+
+    # An unfinished earlier job must not delay the second or third.
+    batch=['1'*40,'2'*40,'3'*40]
+    for key in batch:
+        t.assign(key,estimate=2**30)
+        db.execute("insert into tasks values(?,'waiting','')",(key,))
+    def pollmany():return t.dispatch(dict(op='poll',many=True),None)['jobs']
+    def reserve(free,held):return t.dispatch(dict(op='reserve',free=free,held=held),None)['wanted']
+    assert not pollmany()
+    assert list(reserve(2**31,{}))==batch[:1]
+    assert not pollmany()
+    want=reserve(4*2**30,{})
+    assert len(want)==3
+    assert reserve(4*2**30-sum(want.values()),want)==want
+    jobs=pollmany()
+    assert [j['h'] for j in jobs]==batch
+    for i,j in enumerate(jobs):
+        j.update(tid=str(100+i))
+        t.dispatch(dict(j,op='progress',pct=1,total=2**30,received=0),None)
+    assert not reserve(4*2**30-sum(want.values()),want)
+    assert t.dispatch(dict(jobs[2],op='finish'),None)['turn']
+    assert not t.dispatch(dict(jobs[1],op='finish'),None)['turn']
+    assert t.dispatch(dict(jobs[1],op='plan'),None)['wait']
+    t.worker_seen=None
+    t.dispatch(dict(jobs[2],op='plan',files=[dict(name='first.mp4',size=1)]),None)
+    assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
+    assert t.dispatch(dict(jobs[2],op='chunk',index=0,offset=0,digest=hashlib.sha256(b'x').hexdigest()),b'x')['done']
+    assert t.dispatch(dict(jobs[1],op='finish'),None)['turn']
+    assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
+    print('PASS bounded reservations, parallel admission, completion order 3-2-1')

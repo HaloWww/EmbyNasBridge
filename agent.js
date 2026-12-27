@@ -98,7 +98,7 @@ async function job(p){
   if(d.status!=='done'){
     const pct=d.size?Math.floor(100*d.progress.downloaded/d.size):0;
     log(d.status+' '+pct+'%');
-    return api({...p,op:'progress',pct});
+    return api({...p,op:'progress',pct,total:d.size,received:d.progress?.downloaded});
   }
   const expected=p.ed2k?decodeURIComponent(p.ed2k.split('|')[2]):null;
   const candidates=d.meta.res.files.map((f,i)=>{
@@ -113,7 +113,9 @@ async function job(p){
     log('Unexpected files '+String(d.meta.res.files.length));
     return api({...p,op:'error'});
   }
+  if(p.scheduler&&!(await api({...p,op:'finish'})).turn)return;
   const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates});
+  if(plan?.wait)return;
   if(plan?.native){log('NAS native transfer '+plan.pct+'%');return}
   let q=await api({...p,op:'next',batch:true});
   // A v2 NAS can receive adjacent ranges while committing the previous
@@ -180,14 +182,23 @@ async function job(p){
     }
   }
 }
+const running=new Map();
+async function tick(){
+  const p=await api({op:'poll',many:true});
+  const jobs=p.jobs||(p.h?[p]:[]);
+  for(const item of jobs){
+    if(running.has(item.h))continue;
+    const work=job({...item,scheduler:!!p.jobs})
+      .catch(e=>log('Check task: '+String(e).slice(0,140)))
+      .finally(()=>running.delete(item.h));
+    running.set(item.h,work);
+  }
+  if(!running.size)log('Online | Waiting for NAS tasks');
+}
 async function run(){
   while(true){
-    try{
-      const p=await api({op:'poll'});
-      if(p.h)await job(p);
-      else log('Online  |  Waiting for NAS tasks');
-    }catch(e){log('Check connection or task: '+String(e).slice(0,140))}
-    await delay(5000);
+    try{await tick()}catch(e){log('Check connection: '+String(e).slice(0,140))}
+    await delay(2000);
   }
 }
 run();

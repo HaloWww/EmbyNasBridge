@@ -342,7 +342,7 @@ with fixture() as (root,b):
  h=b.enqueue(dict(code='TEST-123',src='LTX',ed2k='ed2k://|file|TEST-123-LTX.mp4|65536|'+'c'*32+'|/'))['h']
  t=task(b)
  x=b.thunder
- assert b.step(t)=='waiting' and b.scrape.called
+ assert b.step(t)=='waiting' and not b.scrape.called
  assert x.folder(h).parent==b.lib and not (b.ssd/'thunder'/h).exists()
  def phase(name):
   b.db.execute('update tasks set phase=? where h=?',(name,h))
@@ -369,3 +369,34 @@ with fixture() as (root,b):
   x.dispatch(dict(p,op='cleaned',deleted=True),None)
   assert b.step(task(b))=='done' and not x.folder(h).exists() and dst.read_bytes()==data
   print('PASS direct write, real FICLONE, indexed receipt and cleanup')
+
+with fixture() as (root,b):
+ os.environ['MAX_DOWNLOADS']='3'
+ b.thunder.key='k'*64
+ x=b.thunder
+ x.dispatch(dict(op='poll',many=True),None)
+ b.matches=lambda code:[]
+ b.initial_hits=lambda code:[]
+ items=[]
+ for i in range(1,5):
+  items.append(b.enqueue(dict(code=f'SCHED-10{i}',src='JavDB',
+     magnet='magnet:?xt=urn:btih:'+str(i)*40,sizeBytes=10))['h'])
+ def waiting():
+  return [r[0] for r in b.db.execute("select h from tasks where phase='waiting' and error='' order by rowid")]
+ b.cycle()
+ assert waiting()==items[:3] and not b.scrape.called, list(b.db.execute('select * from tasks'))
+ want=x.dispatch(dict(op='reserve',free=50*2**30),None)['wanted']
+ assert set(want)==set(items[:3])
+ x.dispatch(dict(op='reserve',free=49*2**30,held=want),None)
+ jobs=x.dispatch(dict(op='poll',many=True),None)['jobs']
+ assert len(jobs)==3
+ for i,j in enumerate(jobs):
+  j.update(tid=str(i+100))
+  x.dispatch(dict(j,op='progress',pct=5),None)
+ j=jobs[-1]
+ assert x.dispatch(dict(j,op='finish'),None)['turn']
+ x.dispatch(dict(j,op='plan',files=[dict(name='SCHED-103.mp4',size=10)]),None)
+ b.cycle()
+ assert waiting()==items and not b.scrape.called
+ assert items[3] in x.dispatch(dict(op='reserve',free=49*2**30),None)['wanted']
+ print('PASS configured concurrency, fourth admitted while third writes, no premature scraping')

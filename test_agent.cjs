@@ -93,5 +93,18 @@ vm.runInNewContext(agent,sandbox);
  await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
  assert.deepEqual(pulled,[2]);
  console.log('PASS 5-file torrent, read only the largest video, reject unfinished main');
+ const creates=[],gates=[];
+ const jobs=['1','2','3'].map(c=>({h:c.repeat(40),nonce:c.repeat(32),tid:''}));
+ sandbox.xunlei.tasks.create=async opts=>{
+   creates.push(opts.opts.path);
+   return await new Promise(resolve=>gates.push(resolve));
+ };
+ sandbox.api=async p=>p.op==='poll'?{jobs}:{};
+ sandbox.xunlei.tasks.detail=async()=>({status:'running'});
+ await sandbox.tick();await sandbox.tick();
+ assert.equal(creates.length,3);assert.equal(new Set(creates).size,3);
+ gates.forEach((release,i)=>release({id:String(31+i)}));
+ await new Promise(resolve=>setImmediate(resolve));
+ console.log('PASS three parallel creations and no re-submission while running');
  console.log('One task, resumed after interruption at 32 MiB, video + subtitle passed')
 })().catch(e=>{console.error(e);process.exitCode=1});

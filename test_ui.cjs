@@ -3,8 +3,8 @@ const source=require('node:fs').readFileSync('nas.user.js','utf8');
 const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
-  const negative=['wish','wishOnly','wishAndTag','absent','late'].includes(type);
-  const code=type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const negative=['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
+  const code=type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative||type==='wishAndTag',watch;
@@ -47,7 +47,7 @@ async function run(type){
       r.onload({responseText:JSON.stringify(value)})
     },
     location:{hostname:'javdb.com',origin:'https://javdb.com'},alert(){},prompt:(q,v)=>{prompts.push([q,v]);return '2'},
-    document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
+    document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
       querySelectorAll:q=>{reads++;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.equal(q,'.magnet-links a[href^="magnet:"]');return items},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
         querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:rawEd}}]:[]):
@@ -75,6 +75,14 @@ async function run(type){
   const refresh=bar.children[3];
   assert.equal(direct,0);assert.equal(opened,0,'never visit LTXLib on page load');
   assert.equal(launched,'');
+  if(type==='under'){
+    assert.equal(calls[0].body.code,'043026-100');
+    items[0].innerText='043026_100 1.86GB, 16 files';
+    await items[0].button.onclick(event);
+    assert.equal(calls.at(-1).body.code,'043026-100');
+    assert.equal(calls.at(-1).body.sizeBytes,Math.ceil(1.86*1024**3));
+    return;
+  }
   if(negative){
     assert.equal(active().length,0);assert(items[0].button.isConnected);
     assert(!ltx.textContent.includes('有版本'));
@@ -287,5 +295,5 @@ function testLinkHelpers(){
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
-  for(const k of ['page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
+  for(const k of ['under','page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
 })();

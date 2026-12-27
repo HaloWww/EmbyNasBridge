@@ -19,6 +19,10 @@ class Thunder:
         self.inflight=threading.BoundedSemaphore(3)
         self.last=None
         self.worker_seen=None
+        self.holds=set()
+        self.hold_time=None
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_space(
+            h TEXT PRIMARY KEY,estimate INTEGER,received INTEGER DEFAULT 0,finished INTEGER DEFAULT 0)""")
         self.offer=None
         self.leases={}
         self.fallback=set()
@@ -55,9 +59,12 @@ class Thunder:
     def row(self,h):
         return self.app.db.execute('SELECT * FROM thunder_jobs WHERE h=?',(h,)).fetchone()
 
-    def assign(self,h,ed=None):
+    def assign(self,h,ed=None,estimate=0):
         # Called only for freshly enqueued magnets, never during retries or recovery.
         if ed or (self.key and self.env.get('THUNDER_FIRST','yes')=='yes' and self.online()):
+            if ed:estimate=int(ed.split('|')[3])
+            self.app.db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
+                                (h,estimate or 8*2**30))
             self.app.db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
             self.app.db.execute('INSERT OR IGNORE INTO thunder_jobs(h,nonce) VALUES(?,?)',(h,secrets.token_hex(16)))
 
@@ -144,9 +151,50 @@ class Thunder:
             folder.rmdir()
         return 'done'
 
+
+    def reservations(self,p,now):
+        db=self.app.db
+        held=p.get('held',{})
+        free=p['free']
+        require(type(free)==int and free>=0 and isinstance(held,dict))
+        require(all(type(v)==int and v>=0 for v in held.values()))
+        floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+        budget=free+sum(held.values())-floor
+        rows=db.execute('''SELECT j.h,j.tid,j.detail,coalesce(s.estimate,8589934592) size,
+            coalesce(s.received,0) received FROM thunder_jobs j JOIN tasks t USING(h)
+            LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
+            AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
+            ORDER BY j.tid!='' DESC,t.rowid''').fetchall()
+        wanted={}
+        self.holds=set()
+        self.hold_time=now
+        for r in rows:
+            if r['detail'].startswith('错误'):continue
+            h=r['h']
+            if r['tid']:
+                budget-=max(0,r['size']-r['received'])
+                continue
+            amount=r['size']+max(16*2**20,r['size']//100)
+            if amount<=budget:
+                budget-=amount
+                wanted[h]=amount
+                if held.get(h)==amount:self.holds.add(h)
+                msg='迅雷已预留空间，等待接单' if h in self.holds else '正在预留迅雷下载空间'
+            else:msg='迅雷下载盘可用空间不足，等待释放'
+            if msg!=r['detail']:db.execute('UPDATE thunder_jobs SET detail=? WHERE h=?',(msg,h))
+        return dict(wanted=wanted,floor=floor)
+
+    def transfer_turn(self,h):
+        row=self.app.db.execute('''SELECT j.h FROM thunder_jobs j JOIN tasks t USING(h)
+          LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
+          AND j.ready=0 AND (j.files!='' OR s.finished>0) AND j.detail NOT LIKE '错误%'
+          ORDER BY j.files='' ASC,s.finished,t.rowid LIMIT 1''').fetchone()
+        return not row or row[0]==h
+
     def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
         now=time.monotonic()
+        if p['op']=='reserve':return self.reservations(p,now)
         if p['op']=='worker':
             self.worker_seen=now
             h,self.offer=self.offer,None
@@ -168,11 +216,20 @@ class Thunder:
             if pending:
                 return dict(action='cleanup',h=pending['h'],nonce=pending['nonce'],
                             tid=pending['tid'],files=json.loads(pending['files']))
-            row=db.execute("""SELECT j.* FROM thunder_jobs j JOIN tasks t USING(h)
-                WHERE t.phase='waiting' AND t.error='' AND j.ready=0 ORDER BY t.rowid LIMIT 1""").fetchone()
-            if not row:return {}
-            src=db.execute('SELECT uri FROM thunder_source WHERE h=?',(row['h'],)).fetchone()
-            return dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=src[0] if src else None)
+            rows=db.execute('''SELECT j.*,s.uri FROM thunder_jobs j JOIN tasks t USING(h)
+                LEFT JOIN thunder_source s USING(h)
+                WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND j.detail NOT LIKE '错误%'
+                ORDER BY t.rowid''').fetchall()
+            jobs=[]
+            for row in rows:
+                if not row['tid'] and p.get('many') is True:
+                    if self.hold_time is None or now-self.hold_time>12:
+                        db.execute("UPDATE thunder_jobs SET detail='等待迅雷磁盘预留程序上线' WHERE h=?",(row['h'],))
+                        continue
+                    if row['h'] not in self.holds:continue
+                jobs.append(dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri']))
+            if p.get('many') is True:return dict(jobs=jobs)
+            return jobs[0] if jobs else {}
         h=p['h']
         row=self.row(h)
         if p['op']=='cleaned':
@@ -191,11 +248,25 @@ class Thunder:
             return {}
         require(re.fullmatch(r'[0-9]{1,24}',tid))
         if p['op']=='progress':
+            if row['files']:return {}
+            total,received=p.get('total'),p.get('received')
+            if type(total)==int and 0<total<2**50 and type(received)==int and 0<=received<=total:
+                db.execute('UPDATE thunder_space SET estimate=?,received=? WHERE h=? AND (estimate!=? OR received!=?)',
+                           (total,received,h,total,received))
             pct=max(0,min(100,int(p['pct'])))
             if row['tid']!=tid or row['pct']!=pct or row['detail']!='迅雷下载中':
                 db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
             return {}
         require(row['tid']==tid)
+        if p['op']=='finish':
+            db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,0)',(h,))
+            if db.execute('UPDATE thunder_space SET finished=? WHERE h=? AND finished=0',(time.time_ns(),h)).rowcount:
+                self.app.wake.set()
+            turn=self.transfer_turn(h)
+            if not turn and not row['files'] and row['detail']!='下载完成，等待顺序回传':
+                db.execute("UPDATE thunder_jobs SET detail='下载完成，等待顺序回传',pct=100 WHERE h=?",(h,))
+            return dict(turn=turn)
+        if p['op']=='plan' and not self.transfer_turn(h):return dict(wait=True)
         lease=self.leases.get(h)
         if lease and now>=lease[1]:
             self.leases.pop(h)

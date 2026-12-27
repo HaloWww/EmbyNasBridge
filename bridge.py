@@ -121,6 +121,7 @@ def filename_code(stem):
     return prefix+'-'+num
 
 def code_of(s):
+    if isinstance(s,str):s=s.replace('_','-')
     if not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9]{2,18}(?:-[A-Z0-9]{1,12}){1,3}',s):
         raise Stop('番号格式无效')
     return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
@@ -598,7 +599,9 @@ class Bridge:
                 raise Stop('请先让 Emby 收录原版，再提交升级')
             elif mode=='new' and (hits or owned.exists()):
                 return dict(conflict=True,hits=hits[:5],upgrade=False)
-            self.thunder.assign(h,ed)
+            estimate=p.get('sizeBytes')
+            if type(estimate)!=int or not 0<estimate<120*2**30:estimate=0
+            self.thunder.assign(h,ed,estimate)
             self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,'queued','')",(h,c,p['src'],mode))
         return dict(h=h,phase='queued')
 
@@ -1571,9 +1574,6 @@ class Bridge:
             if t['mode']!='inbox' and t['phase'] in ('queued','deferred'):
                 job=self.thunder.row(t['h'])
                 if job and not job['tid'] and not job['files'] and not self.thunder.direct(t['h']):
-                    if not self.replacement(t['h']):
-                        self.note(t,'按番号预先刮削元数据')
-                        self.scrape(t)
                     self.thunder.prepare(t['h'],self.stage_dir(t).parent)
             video=self.local_file(t) if t['mode']=='inbox' else self.download(t)
             if not video: return 'waiting'
@@ -1794,18 +1794,22 @@ class Bridge:
                 self.note(dict(h='',code='目录扫描'),self.watch_info,level='error')
         local_busy=False
         self.retry_turn=not getattr(self,'retry_turn',True)
-        active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error='' AND (? OR NOT EXISTS(SELECT 1 FROM thunder_jobs WHERE thunder_jobs.h=tasks.h AND ready=0))",(self.thunder.online(),)).fetchone()[0]
+        active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error='' AND NOT EXISTS(SELECT 1 FROM thunder_jobs j LEFT JOIN thunder_space s USING(h) WHERE j.h=tasks.h AND (j.ready=1 OR s.finished>0 OR NOT ?))",(self.thunder.online(),)).fetchone()[0]
         tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
             WHERE tasks.phase NOT IN ('done','cancelled','skipped') AND tasks.error=''
             AND (phase!='deferred' OR coalesce(due,0)<=?)
-            ORDER BY (phase='deferred')!=?,coalesce(due,0),mode='inbox',tasks.rowid''',
+            ORDER BY CASE WHEN phase='waiting' AND EXISTS(SELECT 1 FROM thunder_jobs j WHERE j.h=tasks.h AND ready=1) THEN 0
+                     WHEN phase='queued' THEN 1 ELSE 2 END,
+                     coalesce((SELECT finished FROM thunder_space s WHERE s.h=tasks.h),0),
+                     (phase='deferred')!=?,coalesce(due,0),mode='inbox',tasks.rowid''',
             (int(time.time()),int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
-            if self.thunder.online() and t['phase'] in ('local','waiting','deferred','queued') and self.db.execute(
+            if (self.thunder.online() and t['phase'] in ('local','waiting','deferred','queued')
+                    and not (self.thunder.row(t['h']) and t['phase'] in ('queued','waiting')) and self.db.execute(
                     "SELECT 1 FROM thunder_targets JOIN thunder_jobs j USING(h) JOIN tasks t USING(h) "
                     "WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error='' AND t.h!=? LIMIT 1",
-                    (t['h'],)).fetchone():
+                    (t['h'],)).fetchone()):
                 self.note(t,'等待迅雷完成目标盘顺序写入')
                 continue
             if t['mode']=='inbox' and t['phase']!='indexing':

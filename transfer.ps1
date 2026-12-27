@@ -29,6 +29,39 @@ function Invoke-Bridge($p){
   $body=[Net.Http.ByteArrayContent]::new((New-Header $p))
   try{Receive-Reply ($client.PostAsync($url,$body))}finally{$body.Dispose()}
 }
+# Keep physical holds only until Thunder claims a job. The server continues
+# accounting for the outstanding bytes after the local file takes over.
+function Sync-Reservations {
+  if($Once -or [DateTime]::UtcNow -lt $script:nextCapacity){return}
+  $script:nextCapacity=[DateTime]::UtcNow.AddSeconds(2)
+  $dir='T:\Downloads\.bridge-space'
+  if(![IO.Directory]::Exists($dir)){[void][IO.Directory]::CreateDirectory($dir)}
+  foreach($root in 'T:\Downloads',$dir){
+    if([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe reservation directory'}
+  }
+  $held=@{}
+  foreach($path in [IO.Directory]::EnumerateFiles($dir,'*.hold')){
+    $f=[IO.FileInfo]::new($path)
+    if($f.Name -cnotmatch '^[a-f0-9]{40}\.hold$'){continue}
+    if($f.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::SparseFile -bor [IO.FileAttributes]::Compressed)){throw 'Invalid hold'}
+    $held[$f.Name.Substring(0,40)]=$f.Length
+  }
+  $drive=[IO.DriveInfo]::new('T')
+  $plan=Invoke-Bridge @{op='reserve';held=$held;free=$drive.AvailableFreeSpace}
+  if($null -eq $plan.wanted -or $null -eq $plan.floor){throw 'Invalid reservation reply'}
+  foreach($id in $held.Keys){
+    if($plan.wanted.$id -ne $held[$id]){[IO.File]::Delete("$dir\$id.hold")}
+  }
+  foreach($entry in $plan.wanted.PSObject.Properties){
+    $id=$entry.Name
+    $len=[long]$entry.Value
+    if($id -cnotmatch '^[a-f0-9]{40}$' -or $len -le 0 -or $len -gt 125GB){continue}
+    if($held[$id] -eq $len -or $drive.AvailableFreeSpace -lt ($len+$plan.floor)){continue}
+    $file=[IO.File]::Open("$dir\$id.hold",[IO.FileMode]::CreateNew)
+    try{$file.SetLength($len)}finally{$file.Dispose()}
+  }
+}
+$script:nextCapacity=[DateTime]::MinValue
 function Find-Source($job,$file){
   if($job.h -cnotmatch '^[a-f0-9]{40}$'){throw 'Invalid directory'}
   $folder="T:\Downloads\$($job.h)"
@@ -75,6 +108,9 @@ function Send-FileJob($job){
             if($entry.end -lt $stream.Length -and ($q.index -ne $idx -or $q.offset -ne $entry.end)){throw 'Invalid reply'}
             continue
           }
+          if(!$Once -and [DateTime]::UtcNow -ge $script:nextCapacity){
+            try{Sync-Reservations}catch{[Console]::Error.WriteLine('Reservation check: '+$_.Exception.Message)}
+          }
           $len=[int][Math]::Min([long]33554432,($stream.Length-$pos))
           if(!$buffers.ContainsKey($slot)){$buffers[$slot]=[byte[]]::new(33554432+2048)}
           $buf=$buffers[$slot]
@@ -107,6 +143,7 @@ function Send-FileJob($job){
 do{
   $job=$null
   try{
+    try{Sync-Reservations}catch{[Console]::Error.WriteLine('Reservation check: '+$_.Exception.Message)}
     $job=Invoke-Bridge @{op='worker'}
     if($job.h){Send-FileJob $job}
   }catch{
