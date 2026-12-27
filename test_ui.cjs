@@ -177,7 +177,10 @@ async function probe(caseName,code='SONE-892'){
   let executed=false;
   const uri='ed2k://|file|'+encodeURIComponent(code+'.mp4 LTX')+'|654321|'+'b'.repeat(32)+'|/';
   const json=JSON.stringify({link:caseName==='wrong'?uri.replace(code,code+'0'):uri});
-  const body=caseName==='encoded'?JSON.stringify(encodeURIComponent(uri)):
+  const body=caseName==='label'?'ED2K':
+    caseName==='truncated'?uri.slice(0,-7):
+    caseName==='suffix'?json.replace('.mp4','.exe'):
+    caseName==='encoded'?JSON.stringify(encodeURIComponent(uri)):
     caseName==='escaped'?json.replaceAll('/','\\/').replaceAll('|','\\u007c'):
     caseName==='challenge'?'<script>challenge</script>':caseName==='empty'?'':caseName==='real200'?'<title>Just a moment...</title>'+json:
     caseName==='keyword'?JSON.stringify({challenge:false,link:uri}):json;
@@ -199,7 +202,11 @@ async function probe(caseName,code='SONE-892'){
   assert(!messages[0].includes('ed2k://')&&!messages[0].includes('thunder://'));
   if(caseName==='challenge')assert.match(messages[0],/验证页.*403/);
   else if(caseName==='real200'||caseName==='header')assert.match(messages[0],/验证页.*200/);
-  else if(['wrong','empty'].includes(caseName))assert(!messages[0].includes('已核对 ED2K'));
+  else if(caseName==='label')assert.match(messages[0],/未检测到地址.*未提交任务/);
+  else if(caseName==='truncated')assert.match(messages[0],/地址不完整.*未提交任务/);
+  else if(caseName==='suffix')assert.match(messages[0],/文件扩展名.*未提交任务/);
+  else if(caseName==='wrong')assert.match(messages[0],/番号不符.*未提交任务/);
+  else if(caseName==='empty')assert(!messages[0].includes('已核对 ED2K'));
   else assert(messages[0].includes(code+'-LTX.mp4'),messages[0]);
   console.log('PASS mock read-only session probe',code,caseName);
 }
@@ -260,6 +267,7 @@ function testLinkHelpers(){
 (async()=>{
   testLinkHelpers();
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
+  for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
   for(const k of ['wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
 })();

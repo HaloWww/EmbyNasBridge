@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.1
+// @version      0.7.2
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -217,22 +217,36 @@ function directResult(r,code,url,probe=false){
   if(/ACCESSDENIED|JUSTAMOMENT|请验证您是真人/.test(text))return {error:'LTXLib 访问受限'};
   if(text.includes('未找到与「'+code+'」匹配的作品'))return {missing:true,error:'LTXLib：没有对应资源'};
   const match=codeMatch(code);
-  const rows=links(root).filter(x=>namedMagnet(x.magnet,match,x.label));
+  const magnets=links(root);
+  const rows=magnets.filter(x=>namedMagnet(x.magnet,match,x.label));
   if(!probe&&rows.length)return {rows};
-  const files=edFiles(root,match);
+  // Report how far validation got without logging filenames or URLs.
+  let checked=false,matched=false;
+  const fileMatch={test(name){
+    checked=true;
+    const ok=match.test(name);
+    if(ok)matched=true;
+    return ok;
+  }};
+  const files=edFiles(root,fileMatch);
   if(!files.size){
-    embeddedFiles(root.textContent,match,files);
-    for(const node of scripts)if(node.tagName==='SCRIPT')embeddedFiles(node.textContent,match,files);
+    embeddedFiles(root.textContent,fileMatch,files);
+    for(const node of scripts)if(node.tagName==='SCRIPT')embeddedFiles(node.textContent,fileMatch,files);
     for(const node of root.querySelectorAll('[data-url],[data-link],[data-copy],[data-clipboard-text],textarea')){
       for(const value of [node.dataset?.url,node.dataset?.link,node.dataset?.copy,node.dataset?.clipboardText,node.value])
-        embeddedFiles(value,match,files);
+        embeddedFiles(value,fileMatch,files);
     }
   }
   if(files.size)return {rows:[...files.values()]};
   if(rows.length)return {rows};
-  const reason=/ed2k|magnet:/i.test(raw)?'链接格式或番号未通过核对':
-    root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':'响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason};
+  const reason=matched?'ED2K 番号匹配，但文件扩展名或尾标未通过核对':
+    checked?'ED2K 文件名与当前番号不符，未通过核对':
+    /ed2k(?::|%3a|\\u003a)/i.test(raw)?'ED2K 地址不完整或编码、文件名未通过核对':
+    magnets.length||/magnet:\?/i.test(raw)?'磁力未通过核对，未取得有效 ED2K':
+    root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
+    /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
+    '响应未包含可核对的链接，可能需要动态加载';
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务'};
 }
 function directLookup(code,probe=false){
   const url='https://ltxlib.dpdns.org/movie/'+code;
@@ -250,7 +264,7 @@ GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
   if(!/^[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(value))return alert('番号格式不正确');
   alert(await probeOnly(value));
 });
-GM_registerMenuCommand('只读双例核对 0.7.1',async()=>{
+GM_registerMenuCommand('只读双例核对 0.7.2',async()=>{
   const results=[];
   for(const code of ['HMN-707','SONE-892'])results.push(await probeOnly(code));
   alert(results.join('\n\n'));
