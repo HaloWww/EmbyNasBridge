@@ -82,18 +82,24 @@ async function job(p){
     if(!id){
       localStorage.setItem(slot,'pending');
       if(p.ed2k&&!/^ed2k:\/\/\|file\|[^|]+\|[1-9]\d*\|[a-f0-9]{32}\|\/$/.test(p.ed2k))throw Error('Bad ED2K');
-      const t=await xunlei.tasks.create({req:{url:p.ed2k||'magnet:?xt=urn:btih:'+p.h},opts:p.ed2k?{path,name:decodeURIComponent(p.ed2k.split('|')[2])}:{path}});
+      let t;
+      try{
+        t=await xunlei.tasks.create({req:{url:p.ed2k||'magnet:?xt=urn:btih:'+p.h},opts:p.ed2k?{path,name:decodeURIComponent(p.ed2k.split('|')[2])}:{path}});
+      }catch(e){
+        if(/\bstorage_failed\b/.test(String(e)))return api({...p,op:'error',reason:'storage'});
+        throw e;
+      }
       id=t.id;
       localStorage.setItem(slot,id);
     }
-    if(id==='pending')return api({...p,op:'error'});
+    if(id==='pending')return api({...p,op:'error',reason:'pending'});
     p.tid=String(id);
     await api({...p,op:'progress',pct:0});
   }
   const d=await xunlei.tasks.detail({id:p.tid});
   if(!d.meta?.opts?.path && d.status!=='error' && d.status!=='done')return api({...p,op:'progress',pct:0});
   if(!d.meta?.opts?.path || !inTaskFolder(d.meta.opts.path,path,!p.ed2k)||d.status==='error'){
-    return api({...p,op:'error'});
+    return api({...p,op:'error',reason:d.status==='error'?(p.ed2k?'ed2k':'torrent'):'path'});
   }
   if(d.status!=='done'){
     const pct=d.size?Math.floor(100*d.progress.downloaded/d.size):0;
@@ -111,7 +117,7 @@ async function job(p){
   if(files.filter(f=>/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i.test(f.name)).length!==1||
      files.length>32||files.some(f=>f.status!=='done'||!f.size||/[\\/]/.test(f.name))){
     log('Unexpected files '+String(d.meta.res.files.length));
-    return api({...p,op:'error'});
+    return api({...p,op:'error',reason:'files'});
   }
   if(p.scheduler&&!(await api({...p,op:'finish'})).turn)return;
   const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates});

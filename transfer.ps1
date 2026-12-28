@@ -31,6 +31,12 @@ function Invoke-Bridge($p){
 }
 # Keep physical holds only until Thunder claims a job. The server continues
 # accounting for the outstanding bytes after the local file takes over.
+function Initialize-TaskFolder($id){
+    # Prepare each download folder before its hold is acknowledged.
+    $folder="T:\Downloads\$id"
+    [void][IO.Directory]::CreateDirectory($folder)
+    if([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe task directory'}
+}
 function Sync-Reservations {
   if($Once -or [DateTime]::UtcNow -lt $script:nextCapacity){return}
   $script:nextCapacity=[DateTime]::UtcNow.AddSeconds(2)
@@ -44,6 +50,7 @@ function Sync-Reservations {
     $f=[IO.FileInfo]::new($path)
     if($f.Name -cnotmatch '^[a-f0-9]{40}\.hold$'){continue}
     if($f.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::SparseFile -bor [IO.FileAttributes]::Compressed)){throw 'Invalid hold'}
+    Initialize-TaskFolder ($f.Name.Substring(0,40))
     $held[$f.Name.Substring(0,40)]=$f.Length
   }
   $drive=[IO.DriveInfo]::new('T')
@@ -57,6 +64,7 @@ function Sync-Reservations {
     $len=[long]$entry.Value
     if($id -cnotmatch '^[a-f0-9]{40}$' -or $len -le 0 -or $len -gt 125GB){continue}
     if($held[$id] -eq $len -or $drive.AvailableFreeSpace -lt ($len+$plan.floor)){continue}
+    Initialize-TaskFolder $id
     $file=[IO.File]::Open("$dir\$id.hold",[IO.FileMode]::CreateNew)
     try{$file.SetLength($len)}finally{$file.Dispose()}
   }

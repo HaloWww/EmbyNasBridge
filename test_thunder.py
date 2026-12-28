@@ -155,3 +155,9 @@ with tempfile.TemporaryDirectory() as d:
     assert t.dispatch(dict(jobs[1],op='finish'),None)['turn']
     assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
     print('PASS bounded reservations, parallel admission, completion order 3-2-1')
+
+    t.dispatch(dict(jobs[0],op='error',reason='ed2k'),None)
+    assert 'ED2K' in t.row(jobs[0]['h'])['detail']
+    t.dispatch(dict(jobs[1],op='error',reason=['untrusted']),None)
+    assert 'untrusted' not in t.row(jobs[1]['h'])['detail']
+    print('PASS typed download errors and safe fallback')

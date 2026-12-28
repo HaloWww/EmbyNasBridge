@@ -244,7 +244,17 @@ class Thunder:
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
         if p['op']=='error':
-            db.execute("UPDATE thunder_jobs SET detail='错误：迅雷任务异常或文件不明确，请核对后重试' WHERE h=?",(h,))
+            # Do not copy arbitrary client messages or resource URLs into the panel.
+            reason=p.get('reason')
+            messages={'ed2k':'迅雷报告 ED2K 下载失败，请检查迅雷中的任务详情',
+                      'torrent':'迅雷报告磁力下载失败，请检查迅雷中的任务详情',
+                      'path':'迅雷下载路径与任务目录不符，已停止回传',
+                      'files':'未找到唯一可回传的完整主视频，请检查文件列表',
+                      'storage':'迅雷无法创建下载目录，请检查下载盘空间和目录权限',
+                      'pending':'迅雷创建结果未确认，请检查任务是否存在，避免重复下载'}
+            msg=messages.get(reason if isinstance(reason,str) else '', '迅雷任务异常或文件不明确，请核对后重试')
+            db.execute("UPDATE thunder_jobs SET detail=? WHERE h=?",('错误：'+msg,h))
+            self.app.wake.set()
             return {}
         require(re.fullmatch(r'[0-9]{1,24}',tid))
         if p['op']=='progress':

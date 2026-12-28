@@ -89,10 +89,22 @@ vm.runInNewContext(agent,sandbox);
  await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
  assert.deepEqual(pulled,[2]);
  files[2].status='wait';
- sandbox.api=async p=>{assert.equal(p.op,'error')};
+ sandbox.api=async p=>{assert.equal(p.op,'error');assert.equal(p.reason,'files')};
  await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
  assert.deepEqual(pulled,[2]);
  console.log('PASS 5-file torrent, read only the largest video, reject unfinished main');
+ const failures=[];
+ sandbox.api=async p=>{assert.equal(p.op,'error');failures.push(p.reason)};
+ for(const ed2k of [true,false]){
+   sandbox.xunlei.tasks.detail=async()=>({status:'error'});
+   await sandbox.job({h,nonce:'a'.repeat(32),tid:'15',ed2k});
+ }
+ sandbox.xunlei.tasks.detail=async()=>({status:'done',meta:{opts:{path:'wrong'}}});
+ await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
+ assert.deepEqual(failures,['ed2k','torrent','path']);
+ sandbox.xunlei.tasks.create=async()=>{throw Error('storage_failed: unavailable')};
+ await sandbox.job({h,nonce:'e'.repeat(32),tid:''});
+ assert.equal(failures.at(-1),'storage');
  const creates=[],gates=[];
  const jobs=['1','2','3'].map(c=>({h:c.repeat(40),nonce:c.repeat(32),tid:''}));
  sandbox.xunlei.tasks.create=async opts=>{
