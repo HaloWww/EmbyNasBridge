@@ -97,6 +97,13 @@ function install(location, document, unsafeWindow, tab) {
       '<button class="copy-btn" title="添加到 aria2">添加到下载</button>'+
       '<button class="res-btn copy-btn" title="JQJ-016 [LTX模型破解]">复制 磁力</button></div></main>';
     const [code,download,copy]=doc.querySelectorAll('button');
+    if(test.startsWith('auto-')||test==='gated'){
+      copy.removeAttribute('title');
+      const related=doc.createElement('button');
+      related.className='copy-btn';related.title='';related.textContent='复制 磁力';
+      related.onclick=()=>errors.push('recommendation clicked');
+      doc.querySelector('main').append(related);
+    }
     code.onclick=download.onclick=()=>errors.push('clicked unrelated control');
     copy.onclick=async()=>{
       copies++;
@@ -170,7 +177,10 @@ class Fixture(BaseHTTPRequestHandler):
         self.send_header('Content-Type','text/html; charset=utf-8')
         self.send_header('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'")
         self.end_headers()
-        self.wfile.write(page.encode())
+        content=page
+        if self.path.startswith('/auto-') or self.path=='/gated':
+            content=content.replace('JQJ','IPX').replace('-016','-177')
+        self.wfile.write(content.encode())
 
 cases=('/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
        '/attached','/writeText','/readonly','/wrong-tab')
@@ -187,7 +197,7 @@ with tempfile.TemporaryDirectory() as tmp,ThreadingHTTPServer(('127.0.0.1',0),Fi
             run=subprocess.run(args,capture_output=True,timeout=35,check=True)
             body=re.search(r'<body[^>]*>',run.stdout.decode('utf8','replace'))
             assert body and 'data-result="pass"' in body[0],(case,body and body[0])
-            print('PASS Chromium JQJ-016',case)
+            print('PASS Chromium',case)
     finally:
         server.shutdown()
         thread.join()

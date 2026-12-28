@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.10
+// @version      0.7.11
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -86,7 +86,7 @@ function links(root) {
 }
 // Capture only the site's selected copy operation. Never read the OS clipboard.
 // LTXLib can pass a pending text/plain Blob to write() before the link exists.
-async function buttonMagnet(button,match,wait=4500){
+async function buttonMagnet(button,match,wait=4500,detailCode){
   let finish,timer,settled=false,clicking=true,waitingBlob=false;
   const ready=new Promise(resolve=>{finish=resolve});
   const restore=[];
@@ -94,7 +94,7 @@ async function buttonMagnet(button,match,wait=4500){
     if(typeof text!=='string'||settled||waitingBlob)return false;
     const raw=text.trim();
     if(!/^(?:ed2k(?::|%3a)|magnet:\?)/i.test(raw))return false;
-    const value=ed2k(raw,match)||namedMagnet(raw,match,button.title);
+    const value=ed2k(raw,match)||namedMagnet(raw,match,clicking&&detailCode||button.title);
     if(!value&&!clicking)return false;
     settled=true;
     finish(value);
@@ -133,7 +133,7 @@ async function buttonMagnet(button,match,wait=4500){
         const text=(await blob.text()).trim();
         if(!settled){
           settled=true;
-          finish(ed2k(text,match)||namedMagnet(text,match,button.title));
+          finish(ed2k(text,match)||namedMagnet(text,match,detailCode||button.title));
         }
       }finally{waitingBlob=false}
     });
@@ -194,8 +194,13 @@ async function readMovie(key,req){
 
     const codePattern=codeMatch(req.code);
     const files=edFiles(page,codePattern);
+    // The detail action may have no filename at all (IPX-177). Related cards
+    // use a different button class and must never inherit the page's code.
+    const detail=b=>b.matches?.('.resource-acts button.res-btn.copy-btn')&&
+      codePattern.test(document.title)&&location.pathname==='/movie/'+req.code;
     const copies=[...page.querySelectorAll('.resource-acts button.copy-btn,button.copy-btn[title]')]
       .filter(b=>{
+        if(b.matches&&!detail(b)&&!codePattern.test(b.title||''))return false;
         const caption=[b.innerText,b.title,b.getAttribute?.('aria-label')].filter(Boolean).join(' ');
         // Only a dedicated copy control, never a protocol/download or form action.
         if(b.disabled||b.form||b.closest?.('a[href]')||/下载|下載|迅雷|download|打开|開啟|open\b/i.test(caption))return false;
@@ -211,7 +216,8 @@ async function readMovie(key,req){
       for(const button of copies){
         if(location.pathname!='/movie/'+req.code||!GM_getValue(key)||Date.now()>req.expires)return;
         try{
-          const magnet=await buttonMagnet(button,codePattern,Math.min(5000,req.expires-Date.now()-250));
+          const context=detail(button)?req.code:undefined;
+          const magnet=await buttonMagnet(button,codePattern,Math.min(5000,req.expires-Date.now()-250),context);
           if(magnet?.startsWith('ed2k:'))addFile(files,magnet);
           // buttonMagnet already checked the original dn before stripping URL parameters.
           else if(magnet)found.set(magnet.toLowerCase(),{magnet,label:(codePattern.test(button.title)?button.title:req.code)+' · '+magnet.slice(-8)});
