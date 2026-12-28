@@ -49,7 +49,7 @@ async function run(type){
   const event={isTrusted:true,preventDefault(){},stopPropagation(){}};
   const write=()=>{throw Error('unexpected clipboard write')};
   const clipboard={writeText:write};
-  const ctx={URL,TextEncoder,btoa,MutationObserver:class{constructor(f){this.f=f}observe(node){if(node===panel)watch=this.f;else sync=this.f}disconnect(){}},unsafeWindow:{navigator:type==='copyfallbacked'?{}:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),
+  const ctx={URL,TextEncoder,btoa,MutationObserver:class{constructor(f){this.f=f}observe(node){if(node===panel)watch=this.f;else sync=this.f}disconnect(){}},unsafeWindow:{navigator:type==='copyfallbacked'?{}:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),clearTimeout:clearImmediate,
     GM_getValue:k=>data[k],GM_setValue:(k,v)=>data[k]=v,GM_deleteValue:k=>delete data[k],
     GM_registerMenuCommand(){},GM_xmlhttpRequest:r=>{
       if(r.method==='GET'){
@@ -88,6 +88,8 @@ async function run(type){
       querySelectorAll:q=>{reads++;if(q.includes('magnet:'))return items;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.fail(q)},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
         querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:rawEd}}]:[]):
+          q.includes('magnet:')&&jq&&!['jqrowafter','jqrowpending'].includes(type)?
+          [row(code+'-LTX','e'),...(['jqrowmultiple','jqrowcancel'].includes(type)?[row(code+'-LTX-4K','f')]:[])]:
           q.includes('magnet:')&&['hit','wrong','different','changed'].includes(type)?[row(type==='wrong'?code+'0':code,'c')]:[]
       }}:el(tag)}};
   ctx.GM_openInTab=(url,opts)=>{
@@ -129,39 +131,34 @@ async function run(type){
   if(jq){
     const quick=active()[0];
     assert.equal(active().length,1);
-    if(type==='jqrowlate')items.push(late); // Click before any DOM observer notification.
+    assert.match(quick.textContent,/从 LTXLib 获取并发送/);
+    if(type==='jqrowlate')items.push(late);
     else if(late){
       await quick.onclick(event);
       assert.equal(direct,1);assert.equal(calls.length,1);
-      if(type==='jqrowafter'){
-        assert.match(ltx.textContent,/HTTP 200.*未包含/);
-        items.push(late);sync();
-      }
-      assert.equal(active().length,1);
-      assert(!ltx.textContent.includes('HTTP 200'));
-    }
-    if(type!=='jqrowlate'){
+      if(type==='jqrowafter'){items.push(late);sync()}
+      assert.match(ltx.textContent,/HTTP 200.*未包含/);
       assert.match(items[2].button.textContent,/LTX/);
-      assert.match(quick.textContent,/本页 LTX/);
-    }
-    if(type==='jqrowmultiple'||type==='jqrowcancel'){
       await quick.onclick(event);
-      assert.equal(prompts.length,1);assert.equal(direct,0);
-      if(type==='jqrowcancel'){assert.equal(calls.length,1);assert(!quick.disabled);return}
-      assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+'c'.repeat(40));return;
+      assert.equal(direct,2);assert.equal(calls.length,1);
+      return;
     }
     if(type==='jqrowstale'){
-      items[2].href=items[0].href;await quick.onclick(event);sync();
-      assert(quick.disabled);assert.equal(calls.length,1);assert.equal(direct,0);return;
+      items[2].href=items[0].href;
+      const stale=items[2].button;
+      await stale.onclick(event);sync();
+      assert(stale.disabled);assert.equal(calls.length,1);assert.equal(direct,0);return;
     }
-    const plain=type==='jqrowplain';
-    await (plain?items[0].button:type==='jqrowinline'?items[2].button:quick).onclick(event);
+    const plain=type==='jqrowplain',inline=type==='jqrowinline';
+    await (plain?items[0].button:inline?items[2].button:quick).onclick(event);
+    if(type==='jqrowcancel'){assert.equal(calls.length,1);assert(!quick.disabled);return}
     assert.equal(calls.length,2);
-    assert.equal(prompts.length,0);
+    assert.equal(prompts.length,type==='jqrowmultiple'?1:0);
     assert.equal(calls[1].body.src,plain?'JavDB':'LTX');
-    assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+(plain?'a':'d').repeat(40));
-    if(!plain)assert.equal(calls[1].body.sizeBytes,Math.ceil(4.8*1024**3));
-    assert.equal(direct,['jqrowpending','jqrowafter'].includes(type)?1:0);assert.equal(opened,0);
+    const hash=plain?'a':inline?'d':type==='jqrowmultiple'?'f':'e';
+    assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+hash.repeat(40));
+    if(inline)assert.equal(calls[1].body.sizeBytes,Math.ceil(4.8*1024**3));
+    assert.equal(direct,plain||inline?0:1);assert.equal(opened,0);
     console.log('PASS JavDB local LTX and ordinary magnets stay separate',type);
     return;
   }
@@ -241,18 +238,10 @@ async function run(type){
   assert.equal(direct,1);assert.equal(opened,0);assert.equal(closed,0);
   if(type.startsWith('page')){
     assert.equal(calls.length,beforeLookup);
-    const choices=active().filter(b=>b.textContent.includes('虚拟机迅雷'));
-    if(type==='pageempty'){assert.equal(choices.length,0);assert(active().some(b=>b.textContent==='改用网页获取'));return}
-    assert.equal(choices.length,2);assert(choices[1].textContent.includes('4K'));
-    await choices[1].onclick({...event,isTrusted:false});assert.equal(calls.length,beforeLookup);
-    if(type==='pagestale')local.at(-1).isConnected=false;
-    await choices[1].onclick(event);
-    if(type==='pagestale'){assert.equal(calls.length,beforeLookup);return}
-    assert.equal(calls.at(-1).body.ed2k,local.at(-1).getAttribute());
-    assert.equal(calls.at(-1).body.src,'LTX');
-    await choices[0].onclick(event);await choices[1].onclick(event);
-    assert.equal(calls.length,beforeLookup+1);assert.equal(opened,0);
-    console.log('PASS explicit page selection, no automatic submission or duplicates');return;
+    assert(active().some(b=>b.textContent==='改用网页获取'));
+    assert(!active().some(b=>b.textContent.includes('虚拟机迅雷')));
+    assert.match(ltx.textContent,/LTXLib HTTP 200/);
+    console.log('PASS no JavDB substitution when LTXLib has no address',type);return;
   }
   if(type.startsWith('copy')||type==='unavailable'){
     const web=active().find(x=>x.textContent==='改用网页获取');
@@ -355,7 +344,7 @@ async function probe(caseName,code='SONE-892'){
   console.log('PASS mock read-only session probe',code,caseName);
 }
 
-function testLinkHelpers(){
+async function testLinkHelpers(){
   const start=source.indexOf('function ed2k('), end=source.indexOf('if(location.hostname===',start);
   assert(start>=0&&end>start);
   let handler,blocked=0;
@@ -365,7 +354,7 @@ function testLinkHelpers(){
   };
   const {ed2k,codeMatch,buttonMagnet,namedMagnet,addFile}=vm.runInNewContext(
     source.slice(start,end)+';({ed2k,codeMatch,buttonMagnet,namedMagnet,addFile})',
-    {URL,TextEncoder,document:doc,unsafeWindow:{navigator:nav}});
+    {URL,TextEncoder,document:doc,unsafeWindow:{navigator:nav},setTimeout,clearTimeout});
   const match=codeMatch('SONE-892'),uri=name=>'ed2k://|file|'+name+'|9876543210|'+'a'.repeat(32)+'|/';
   const video='样例+空 格 100% SONE-892';
   const input=uri(encodeURIComponent(video+'.mp4 LTX'));
@@ -409,26 +398,46 @@ function testLinkHelpers(){
     doc.activeElement={tagName:'TEXTAREA',value:input};
     handler({preventDefault(){blocked++}});
   }};
-  assert.equal(buttonMagnet(textarea,match),expected);
+  assert.equal(await buttonMagnet(textarea,match),expected);
   nav.clipboard=Object.freeze({writeText(){throw Error('read only')}});
-  assert.equal(buttonMagnet(textarea,match),expected);
+  assert.equal(await buttonMagnet(textarea,match),expected);
   assert.equal(blocked,2);assert.equal(handler,null);
   const writes=[],prototype={writeText(x){writes.push(x)}};
   for(const clip of [Object.create(prototype),{...prototype}]){
     nav.clipboard=clip;
     const desc=Object.getOwnPropertyDescriptor(clip,'writeText');
-    assert.equal(buttonMagnet({click(){clip.writeText(input)}},match),expected);
-    assert.equal(buttonMagnet({click(){clip.writeText('other text')}},match),undefined);
-    assert.throws(()=>buttonMagnet({click(){throw Error('fixture')}},match),/fixture/);
+    assert.equal(await buttonMagnet({click(){clip.writeText(input)}},match),expected);
+    assert.equal(await buttonMagnet({click(){clip.writeText('other text')}},match,2),undefined);
+    await assert.rejects(()=>buttonMagnet({click(){throw Error('fixture')}},match),/fixture/);
     assert.deepEqual(Object.getOwnPropertyDescriptor(clip,'writeText'),desc);
     assert.equal(handler,null);
   }
   assert.deepEqual(writes,['other text','other text']);
+  const clip=nav.clipboard={write(items){writes.push(items)},writeText:prototype.writeText};
+  const before=Object.getOwnPropertyDescriptors(clip);
+  const pending=(value,ms)=>({types:['text/plain'],async getType(t){
+    assert.equal(t,'text/plain');
+    return new Promise(r=>setTimeout(()=>r(new Blob([value],{type:t})),ms));
+  }});
+  let late;
+  const copy=(text,ms=4)=>({title:'SONE-892',click(){
+    late=clip.write([pending(text,ms)]);
+    queueMicrotask(()=>clip.writeText('background text'));
+  }});
+  assert.equal(await buttonMagnet(copy(link),match),namedMagnet(link));
+  assert.equal(await buttonMagnet(copy(row('SONE-8920','c').href),match),undefined);
+  assert.equal(await buttonMagnet(copy(input),match),expected);
+  assert.equal(await buttonMagnet(copy(input,30),match,3),undefined);
+  assert.deepEqual(Object.getOwnPropertyDescriptors(clip),before);
+  assert.equal(handler,null);
+  await late;
+  assert.deepEqual(writes.slice(2),Array(4).fill('background text'));
+  assert.deepEqual(Object.getOwnPropertyDescriptors(clip),before);
   console.log('PASS ED2K name, encoding, unsafe suffixes, number boundaries and clipboard restoration');
 }
 
 (async()=>{
-  testLinkHelpers();
+  await testLinkHelpers();
   await testNasBoundary();
   await testSubmissionStatus();
   for(const k of ['fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',

@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.8
+// @version      0.7.9
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
@@ -79,49 +80,97 @@ function links(root) {
   }
   return [...seen.values()];
 }
-// Only observe the selected button's synchronous output. Never read the OS clipboard.
-function buttonMagnet(button, match){
-  let value;
-  let clip,old,patched=false;
+// Capture only the site's selected copy operation. Never read the OS clipboard.
+// LTXLib can pass a pending text/plain Blob to write() before the link exists.
+async function buttonMagnet(button,match,wait=4500){
+  let finish,timer,settled=false,clicking=true,waitingBlob=false;
+  const ready=new Promise(resolve=>{finish=resolve});
+  const restore=[];
   function receive(text){
-    if(typeof text==='string'&&/^ed2k(?::|%3a)/i.test(text.trim())){value=ed2k(text,match);return true}
-    if(typeof text!=='string'||!/^magnet:\?/i.test(text))return false;
-    value=namedMagnet(text,match,button.title);
+    if(typeof text!=='string'||settled||waitingBlob)return false;
+    const raw=text.trim();
+    if(!/^(?:ed2k(?::|%3a)|magnet:\?)/i.test(raw))return false;
+    const value=ed2k(raw,match)||namedMagnet(raw,match,button.title);
+    if(!value&&!clicking)return false;
+    settled=true;
+    finish(value);
     return true;
+  }
+  function intercept(clip,key,handler){
+    try{
+      if(typeof clip?.[key]!=='function')return;
+      const old=Object.getOwnPropertyDescriptor(clip,key);
+      const write=clip[key].bind(clip);
+      const hook=value=>handler(value,write);
+      Object.defineProperty(clip,key,{configurable:true,value:hook});
+      restore.push(()=>{
+        if(clip[key]!==hook)return;
+        if(old)Object.defineProperty(clip,key,old);
+        else delete clip[key];
+      });
+    }catch{ /* The site also supports textarea copy. */ }
   }
   const onCopy=e=>{
     const el=document.activeElement;
     if(el?.tagName==='TEXTAREA'&&receive(el.value))e.preventDefault();
   };
   try{
-    try{
-      clip=unsafeWindow.navigator.clipboard;
-      if(typeof clip?.writeText==='function'){
-        old=Object.getOwnPropertyDescriptor(clip,'writeText');
-        const write=clip.writeText.bind(clip);
-        Object.defineProperty(clip,'writeText',{configurable:true,value:text=>
-          receive(text)?Promise.resolve():write(text)});
-        patched=true;
-      }
-    }catch{ /* A missing or read-only Clipboard API must not disable textarea copy. */ }
+    let clip;
+    try{clip=unsafeWindow.navigator.clipboard}catch{}
+    intercept(clip,'writeText',(text,write)=>receive(text)?Promise.resolve():write(text));
+    intercept(clip,'write',async(items,write)=>{
+      // Only inspect the single plain-text item created in this click, not
+      // unrelated clipboard calls made while the Blob is being resolved.
+      const item=items?.length===1&&items[0];
+      if(!clicking||settled||waitingBlob||item?.types?.length!==1||item.types[0]!=='text/plain')return write(items);
+      waitingBlob=true;
+      try{
+        const blob=await item.getType('text/plain');
+        const text=(await blob.text()).trim();
+        if(!settled){
+          settled=true;
+          finish(ed2k(text,match)||namedMagnet(text,match,button.title));
+        }
+      }finally{waitingBlob=false}
+    });
     document.addEventListener('copy',onCopy,true);
-    button.click();
+    timer=setTimeout(()=>finish(),wait);
+    try{button.click()}finally{clicking=false}
+    return await ready;
   }finally{
+    settled=true;
+    clearTimeout(timer);
     document.removeEventListener('copy',onCopy,true);
-    if(patched){
-      if(old)Object.defineProperty(clip,'writeText',old);
-      else delete clip.writeText;
-    }
+    for(const reset of restore)reset();
   }
-  return value;
 }
 if(location.hostname==='ltxlib.dpdns.org'){
+  let active=false;
+  async function answer(id){
+    if(active||typeof id!=='string'||!/^[0-9a-f-]{36}$/.test(id))return;
+    const key='lookup:'+id,req=GM_getValue(key);
+    if(!req||req.accepted||req.result||!(req.expires>Date.now())||
+       location.pathname!=='/movie/'+req.code)return;
+    active=true;
+    try{
+      GM_setValue(key,{...req,accepted:true});
+      const result=await readMovie(key,req);
+      if(result&&GM_getValue(key)&&req.expires>Date.now()&&location.pathname==='/movie/'+req.code)
+        GM_setValue(key,{...req,result});
+    }finally{active=false}
+  }
   const id=location.hash.match(/^#bridge=([0-9a-f-]{36})$/)?.[1];
-  if(!id) return;
-  const key='lookup:'+id, req=GM_getValue(key);
-  if(!req||req.expires<Date.now()||location.pathname!='/movie/'+req.code)return;
-  let result={error:'页面未能确认，请检查登录、访问限制或手动选择'};
-  for(let i=0;i<30&&Date.now()<req.expires;i++){
+  if(id)await answer(id);
+  else if(typeof GM_addValueChangeListener==='function'){
+    GM_addValueChangeListener('ltx:request',(_key,_old,id,remote)=>{
+      if(remote)answer(id).catch(()=>{});
+    });
+  }
+  return;
+}
+async function readMovie(key,req){
+  let result={error:'LTXLib 详情页未出现同番号的复制按钮或链接'};
+  for(let i=0;i<60&&Date.now()<req.expires;i++){
     if(i)await sleep(100);
     if(!GM_getValue(key))return;
     if(location.pathname!='/movie/'+req.code) return;
@@ -158,11 +207,11 @@ if(location.hostname==='ltxlib.dpdns.org'){
       for(const button of copies){
         if(location.pathname!='/movie/'+req.code||!GM_getValue(key)||Date.now()>req.expires)return;
         try{
-          const magnet=buttonMagnet(button,codePattern);
+          const magnet=await buttonMagnet(button,codePattern,Math.min(5000,req.expires-Date.now()-250));
           if(magnet?.startsWith('ed2k:'))addFile(files,magnet);
           // buttonMagnet already checked the original dn before stripping URL parameters.
           else if(magnet)found.set(magnet.toLowerCase(),{magnet,label:(codePattern.test(button.title)?button.title:req.code)+' · '+magnet.slice(-8)});
-        }catch{ /* fall back to verified links or explicit JavDB selection */ }
+        }catch{ /* Only consider other verified LTXLib links. */ }
       }
       if(found.size){result={rows:[...found.values()]};break;}
     }
@@ -172,10 +221,10 @@ if(location.hostname==='ltxlib.dpdns.org'){
       if(exact.length){result={rows:exact};break;}
     }
     if(files.size){result={rows:[...files.values()]};break;}
-    if(rows.length||copies.length){result={error:'LTX：未能核对链接和番号'};break;}
+    if(copies.length){result={error:'LTXLib 已找到复制按钮，未收到可核对的同番号链接'};break;}
+    if(rows.length)result={error:'LTXLib 未能核对链接和番号'};
   }
-  if(GM_getValue(key)) GM_setValue(key,{...req,result});
-  return;
+  return result;
 }
 function nasUrl(value){
   // A missing base URL must never turn an authenticated request into a relative JavDB URL.
@@ -230,7 +279,7 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(Number.isInteger(i)&&i>0&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h},target);
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:0611:'+code;
+const cacheKey=code=>'ltxlib:079:'+code;
 // Read only complete URI literals. Never evaluate a remote script or fetch its dependencies.
 function embeddedFiles(text,match,files){
   if(!text||text.length>4000000||!/ed2k/i.test(text))return;
@@ -240,6 +289,34 @@ function embeddedFiles(text,match,files){
     const uri=ed2k(token[0],match);
     addFile(files,uri);
   }
+}
+// LTXLib embeds initial movie records as JSON, sometimes with pending links.
+// Bind a hash-only magnet to a matching item, never to an adjacent search hit.
+function movieRecords(data,code){
+  if(!data||typeof data!=='object'||(data.mode&&data.mode!=='movie')||
+     (data.code&&data.code!==code))return {};
+  const items=data.firstPage?.items??data.items;
+  if(!Array.isArray(items))return {};
+  const match=codeMatch(code),magnets=new Map(),files=new Map();
+  let pending=false,found=false;
+  for(const item of items){
+    if(item?.code!==code)continue;
+    found=true;
+    const resources=Array.isArray(item.resources)&&item.resources.length?item.resources:[item];
+    for(const entry of resources){
+      const raw=entry?.link;
+      if(entry?.pending||item.linkPending||!raw)pending=true;
+      if(typeof raw!=='string'||raw.length>16384)continue;
+      const name=entry.name||item.linkName;
+      if(typeof name==='string'&&!match.test(name)&&/(?:^|[^a-z0-9])(?:[a-z]{2,18}[-_ ]?\d{2,9}|\d{6}[-_]\d{3})(?![a-z0-9])/i.test(name))continue;
+      const label=typeof name==='string'&&match.test(name)?name:code;
+      const magnet=namedMagnet(raw,match,label);
+      if(magnet)magnets.set(magnet.toLowerCase(),{magnet,label:label.slice(0,135)+' · '+magnet.slice(-8)});
+      else addFile(files,ed2k(raw,match));
+    }
+  }
+  if(magnets.size||files.size)return {rows:[...(magnets.size?magnets:files).values()]};
+  return {pending,query:found&&pending&&data.gated===false&&data.mode==='movie'&&data.code===code};
 }
 function directResult(r,code,url,probe=false){
   const raw=r.responseText||'';
@@ -263,6 +340,13 @@ function directResult(r,code,url,probe=false){
   if(/ACCESSDENIED|JUSTAMOMENT|请验证您是真人/.test(text))return {error:'LTXLib 访问受限'};
   if(text.includes('未找到与「'+code+'」匹配的作品'))return {missing:true,error:'LTXLib：没有对应资源'};
   const match=codeMatch(code);
+  let records={};
+  const init=scripts.find(n=>n.tagName==='SCRIPT'&&n.id==='__LTX_INIT__');
+  const payload=init?.textContent||(/^\s*\{/.test(raw)?raw:'');
+  if(payload&&payload.length<=4000000){
+    try{records=movieRecords(JSON.parse(payload),code)}catch{}
+    if(records.rows)return records;
+  }
   const magnets=links(root);
   const rows=magnets.filter(x=>namedMagnet(x.magnet,match,x.label));
   if(!probe&&rows.length)return {rows};
@@ -277,7 +361,7 @@ function directResult(r,code,url,probe=false){
   const files=edFiles(root,fileMatch);
   if(!files.size){
     embeddedFiles(root.textContent,fileMatch,files);
-    for(const node of scripts)if(node.tagName==='SCRIPT')embeddedFiles(node.textContent,fileMatch,files);
+    for(const node of scripts)if(node.tagName==='SCRIPT'&&node!==init)embeddedFiles(node.textContent,fileMatch,files);
     for(const node of root.querySelectorAll('[data-url],[data-link],[data-copy],[data-clipboard-text],textarea')){
       for(const value of [node.dataset?.url,node.dataset?.link,node.dataset?.copy,node.dataset?.clipboardText,node.value])
         embeddedFiles(value,fileMatch,files);
@@ -285,24 +369,38 @@ function directResult(r,code,url,probe=false){
   }
   if(files.size)return {rows:[...files.values()]};
   if(rows.length)return {rows};
-  const reason=matched?'ED2K 番号匹配，但文件扩展名或尾标未通过核对':
+  const reason=records.pending?'详情数据只有资源状态，链接需要网页加载':
+    matched?'ED2K 番号匹配，但文件扩展名或尾标未通过核对':
     checked?'ED2K 文件名与当前番号不符，未通过核对':
     /ed2k(?::|%3a|\\u003a)/i.test(raw)?'ED2K 地址不完整或编码、文件名未通过核对':
     magnets.length||/magnet:\?/i.test(raw)?'磁力未通过核对，未取得有效 ED2K':
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',
-    noAddress:/ed2k/i.test(raw)&&!checked&&!magnets.length&&!/ed2k(?::|%3a|\\u003a)|magnet:\?/i.test(raw)};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query};
 }
-function directLookup(code,probe=false){
-  const url='https://ltxlib.dpdns.org/movie/'+code;
+function directRequest(url,options,parse){
   return new Promise(resolve=>{
     const fail=()=>resolve({error:'LTXLib 直连失败'});
-    GM_xmlhttpRequest({method:'GET',url,anonymous:false,redirect:'error',timeout:5000,
-      onload:r=>{try{resolve(directResult(r,code,url,probe))}catch{fail()}},
+    GM_xmlhttpRequest({url,anonymous:false,redirect:'error',timeout:5000,...options,
+      onload:r=>{try{resolve(parse(r))}catch{fail()}},
       onerror:fail,onabort:fail,ontimeout:()=>resolve({error:'LTXLib 直连超时'})});
   });
+}
+async function directLookup(code,probe=false){
+  const url='https://ltxlib.dpdns.org/movie/'+code;
+  const hit=await directRequest(url,{method:'GET'},r=>directResult(r,code,url,probe));
+  if(!hit.query)return hit;
+  // Only ask for the current movie on an explicitly ungated detail page.
+  const apiUrl='https://ltxlib.dpdns.org/api/items/query';
+  const details=await directRequest(apiUrl,{method:'POST',headers:{'Content-Type':'application/json'},
+    data:JSON.stringify({wantCodes:[code],status:'all',metadata:true,limit:1})},r=>{
+    if(r.status!==200||(r.finalUrl&&r.finalUrl!==apiUrl))return {};
+    const data=JSON.parse(r.responseText);
+    if(data?.gated)return {};
+    return movieRecords(data,code);
+  });
+  return details.rows?{...details,source:'LTXLib 影片接口'}:hit;
 }
 // A separate read-only path: no cache, web fallback, NAS API, clipboard or navigation.
 GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
@@ -323,32 +421,45 @@ async function probeOnly(value){
   return value+' · HTTP 200 · '+(ed.length?'已核对 ED2K：'+ed.length+'\n'+ed.map(x=>x.label).join('\n'):
     '只找到匹配磁力，未取得 ED2K')+'\n未启动迅雷或提交下载';
 }
+// A request is scoped to a single code, one fresh id and a short lifetime.
+// Never navigate or close a tab the user already had open.
+async function pageLookup(code,open){
+  if(!open&&typeof GM_addValueChangeListener!=='function')return null;
+  const id=crypto.randomUUID(),key='lookup:'+id;
+  const expires=Date.now()+12000;
+  GM_setValue(key,{code,expires});
+  let tab;
+  try{
+    if(open)tab=GM_openInTab('https://ltxlib.dpdns.org/movie/'+code+'#bridge='+id,{active:false,insert:true});
+    else GM_setValue('ltx:request',id);
+    for(let i=0;i<140&&Date.now()<expires;i++){
+      await sleep(i<10?45:100);
+      const val=GM_getValue(key);
+      if(val?.code!==code)return null;
+      if(val.result)return {...val.result,source:open?'LTXLib 临时详情页':'LTXLib 已打开的详情页'};
+      if(!open&&!val.accepted&&i>=9)return null;
+    }
+    return {error:'LTXLib 详情页取链超时，未提交任务'};
+  }finally{
+    GM_deleteValue(key);
+    if(!open&&GM_getValue('ltx:request')===id)GM_deleteValue('ltx:request');
+    tab?.close();
+  }
+}
+async function resolveLtx(code){
+  const page=await pageLookup(code,false);
+  if(page?.rows?.length||page?.missing)return page;
+  const hit=await directLookup(code);
+  if(page?.error&&!hit.rows?.length)return {error:page.error+' · '+hit.error};
+  return {...hit,source:hit.source||'LTXLib 直连'};
+}
 async function lookup(code,web){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
   if(!web&&prev?.expires>Date.now())return prev.hit;
-  if(!web){
-    const hit=await directLookup(code);
-    if(hit.rows?.length||hit.missing)GM_setValue(cache,{hit,expires:Date.now()+60000});
-    return hit;
-  }
-  const id=crypto.randomUUID(),key='lookup:'+id;
-  const expires=Date.now()+3000;
-  GM_setValue(key,{code,expires});
-  let tab;
-  try{
-    tab=GM_openInTab('https://ltxlib.dpdns.org/movie/'+code+'#bridge='+id,{active:false,insert:true});
-    for(let i=0;i<60&&Date.now()<expires;i++){
-      await sleep(50);
-      const val=GM_getValue(key);
-      if(val?.result){
-        const hit=val.result;
-        if(hit.rows?.length||hit.missing)GM_setValue(cache,{hit,expires:Date.now()+60000});
-        return hit;
-      }
-    }
-    return {error:'LTX 查询超时，未确认是否有版本'};
-  }finally{GM_deleteValue(key);tab?.close()}
+  const hit=web?await pageLookup(code,true):await resolveLtx(code);
+  if(hit?.rows?.length)GM_setValue(cache,{hit,expires:Date.now()+60000});
+  return hit||{error:'LTXLib 未返回结果'};
 }
 const path=location.pathname;
 const field=document.querySelector('.video-meta-panel .first-block .value');
@@ -373,7 +484,10 @@ bar.title='Emby NAS Bridge '+(typeof GM_info==='object'?GM_info.script?.version|
 bar.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;font-size:14px';
 bar.setAttribute('aria-live','polite');
 refresh.type='button';refresh.className='button is-small is-light';
-bar.append(library,ltx,actions,refresh);
+const verify=make('button','只读核对 LTXLib');
+verify.type='button';verify.className='button is-small is-light';
+verify.title='从 LTXLib 取链并核对番号，不提交任务，也不打开新网页';
+bar.append(library,ltx,actions,refresh,verify);
 (field.closest?.('.panel-block')||field).after(bar);
 const panel=field.closest?.('.video-meta-panel')||document.querySelector('.video-meta-panel');
 function availability(){
@@ -421,67 +535,16 @@ function listResources(){
   }
   return rows;
 }
-function pageMagnets(rows=listResources()){
-  const choices=new Map();
-  for(const item of rows.values()){
-    if(item.src!=='LTX'||!item.magnet)continue;
-    const id=magnetId(item.magnet,matchesCode,item.label)?.toLowerCase();
-    if(id&&!choices.has(id))choices.set(id,item);
-  }
-  return choices;
-}
-const offered=new WeakMap();
-const choiceKey=choices=>[...choices.keys()].sort().join(',');
-const describe=item=>[item.label,item.row.querySelector?.('.meta')?.textContent?.trim()].filter(Boolean).join(' · ');
 let webFallback;
-function updatePrimary(button,choices){
-  if(!button?.isConnected||button.disabled)return;
-  const key=choiceKey(choices);
-  if(choices.size&&webFallback?.isConnected){
-    webFallback.remove();buttons.delete(webFallback);
-  }
-  const caption=choices.size===1?'发送本页 LTX 磁力到 NAS':choices.size?
-    '选择本页 LTX 磁力（'+choices.size+'）':'发送 LTX 版本到 NAS';
-  if(offered.get(button)!==key){
-    if(choices.size)ltx.textContent='LTX：有版本 · 本页已核对 '+choices.size+' 条磁力';
-    else if(offered.has(button))ltx.textContent='LTX：有版本';
-    offered.set(button,key);
-    if(button.textContent!==caption)button.textContent=caption;
-  }
-  button.title=choices.size?[...choices.values()].map(describe).join('\n'):
-    '优先使用本页明确匹配的 LTX 磁力。没有匹配时查询 LTXLib，可将 ED2K 发送到虚拟机迅雷。';
-}
-// An empty response never authorizes a submission. Offer only named, visible
-// alternatives in the current detail list and require a separate user choice.
-function pageChoices(){
-  const seen=new Map();
-  for(const a of document.querySelectorAll('.magnet-links a[href^="ed2k:" i],#magnets-content a[href^="ed2k:" i]')){
-    if(!a.isConnected||!a.getClientRects().length)continue;
-    const uri=ed2k(a.getAttribute('href'),matchesCode);
-    if(!uri)continue;
-    const encoded=uri.split('|')[2];
-    const name=decodeURIComponent(encoded);
-    const label=a.innerText||'';
-    if(!ltxName(name)||!ltxName(label))continue;
-    addFile(seen,uri);
-  }
-  return [...seen.values()];
-}
-function showThunder(rows,local=false){
+function showThunder(rows){
   // ed2k://|file|... is not a valid browser host. Preserve its ASCII, encoded filename
   // and hash inside a Thunder URI. Navigation must come from a real, separate click.
   const files=rows.map(row=>ed2k(row.uri,matchesCode));
   if(!files.length||files.some(uri=>!uri))throw Error('ED2K 文件名与番号不匹配');
   clearActions();
-  ltx.textContent=local?'LTXLib 未返回地址 · 请从本页选择，尚未提交':'LTX：有版本 · ED2K（'+files.length+'）';
+  ltx.textContent='LTXLib · ED2K（'+files.length+'）';
   files.forEach((uri,i)=>{
     const suffix=files.length===1?'':' '+(i+1);
-    if(local){
-      const remote=action('LTX',{uri,local:true},'发送到虚拟机迅雷 · '+rows[i].label+' · '+(Number(uri.split('|')[3])/2**30).toFixed(2)+' GiB');
-      remote.style.whiteSpace='normal';remote.style.height='auto';remote.style.overflowWrap='anywhere';
-      actions.append(remote);
-      return;
-    }
     const link=make('a','用本机迅雷下载'+suffix);
     const fallback=make('button','查看 ED2K'+suffix);
     const href='thunder://'+btoa('AA'+uri+'ZZ');
@@ -549,8 +612,7 @@ async function send(event,button,src,item){
   function current(){
     if(!button.isConnected||pageCode()!==code||
        (item?.row&&!sameResource(item,listResource(item.row,availability()==='available')))||
-       (src==='LTX'&&availability()!=='available')||
-       (item?.local&&!pageChoices().some(row=>row.uri===item.uri))){
+       (src==='LTX'&&availability()!=='available')){
       button.textContent='资源已变化，请重新检查';button.disabled=true;return false;
     }
     return true;
@@ -558,23 +620,8 @@ async function send(event,button,src,item){
   if(!current())return;
   busy=true;
   const old=button.textContent,server=target;
-  const primary=src==='LTX'&&item==null;
   button.disabled=true;button.textContent='发送中…';
   try{
-    if(primary){
-      // Re-read on the trusted click even when the DOM observer hasn't run yet.
-      const choices=pageMagnets(),before=offered.get(button);
-      if(before&&before!==choiceKey(choices)){
-        button.textContent='资源已变化，请重新检查';return;
-      }
-      if(choices.size){
-        const rows=[...choices.values()];
-        const index=rows.length===1?0:Number(prompt('选择本页 LTX 磁力序号\n'+rows.map((x,i)=>
-          (i+1)+' '+describe(x)+' · '+magnetId(x.magnet).slice(0,8)).join('\n')))-1;
-        item=rows[index];
-        if(!item)return;
-      }
-    }
     if(src==='LTX'&&!item?.uri&&!item?.row){
       // Resolve the actual resource only on a user click, never while displaying availability.
       button.textContent='获取链接中…';
@@ -582,17 +629,6 @@ async function send(event,button,src,item){
       const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
       if(!current())return;
       if(!hit.rows?.length){
-        // A tab may finish loading while the remote request is in flight.
-        // Keep the primary action and let the user confirm the new choice.
-        if(primary&&pageMagnets().size)return;
-        if(!web&&hit.noAddress){
-          const options=pageChoices();
-          if(options.length){
-            showThunder(options,true);
-            actions.append(action('LTX',{web:true},'改用网页获取'));
-            return;
-          }
-        }
         ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
         if(!web&&!hit.missing&&!webFallback?.isConnected){
           webFallback=action('LTX',{web:true},'改用网页获取');
@@ -634,7 +670,7 @@ async function send(event,button,src,item){
       clearActions(button);
     }else if(item.uri){
       clearActions(button);
-      ltx.textContent=(item.local?'本页':'LTXLib')+' ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
+      ltx.textContent='LTXLib ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
     }
     button.title='';
     button.textContent='中转已接收 · '+phaseText(r.phase);
@@ -650,7 +686,6 @@ async function send(event,button,src,item){
   finally{
     if(button.textContent==='发送中…'||button.textContent==='获取链接中…'){button.textContent=old;button.disabled=false}
     busy=false;
-    if(primary&&button.isConnected&&!button.disabled)updatePrimary(button,pageMagnets());
   }
 }
 function action(src,item,label){
@@ -662,7 +697,7 @@ function action(src,item,label){
   return b;
 }
 const added=new Map();
-function manual(lookupButton){
+function manual(){
   observer?.disconnect();
   function sync(){
     const rows=listResources();
@@ -680,7 +715,6 @@ function manual(lookupButton){
       host.after(btn);
       added.set(a,{btn,item});
     }
-    if(lookupButton)updatePrimary(lookupButton,pageMagnets(rows));
   }
   sync();
   observer=new MutationObserver(records=>{
@@ -710,6 +744,7 @@ async function inspect(force=false){
   function render(){
     if(!bar.isConnected||pageCode()!==code)return;
     const state=availability();
+    verify.hidden=state!=='available';
     if(state===previous)return;
     previous=state;
     clearActions();
@@ -717,10 +752,11 @@ async function inspect(force=false){
     if(info===undefined)return;
     if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
-      const b=action('LTX',null,'发送 LTX 版本到 NAS');
+      const b=action('LTX',null,'从 LTXLib 获取并发送');
+      b.title='仅使用 LTXLib 的资源。磁力发送到 NAS，ED2K 可选择虚拟机迅雷。';
       actions.append(b);
-      manual(b);
-    }else manual();
+    }
+    manual();
   }
   render();
   if(panel){
@@ -737,6 +773,19 @@ async function inspect(force=false){
   render();
   refresh.disabled=false;
 }
+verify.onclick=async e=>{
+  e.preventDefault();e.stopPropagation();
+  if(!e.isTrusted||busy||refresh.disabled||pageCode()!==code||availability()!=='available')return;
+  busy=true;verify.disabled=true;
+  ltx.textContent='LTXLib 核对中…';
+  try{
+    const hit=await resolveLtx(code);
+    if(pageCode()!==code||availability()!=='available')return;
+    ltx.textContent=hit.rows?.length?code+' · '+hit.source+' · 已核对'+
+      (hit.rows[0].uri?' ED2K':'磁力')+' '+hit.rows.length+' 条 · 未提交任务':hit.error;
+  }catch{ltx.textContent='LTXLib 核对失败 · 未提交任务'}
+  finally{busy=false;verify.disabled=false}
+};
 refresh.onclick=e=>{if(e.isTrusted&&!busy&&!refresh.disabled)return inspect(true)};
 await inspect();
 })();
