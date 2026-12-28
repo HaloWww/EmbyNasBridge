@@ -1884,7 +1884,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2022,6 +2022,12 @@ class API(BaseHTTPRequestHandler):
                     n=app.db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND mode!='inbox' AND error='下载任务已被移除'",(h,)).rowcount
                     result={'retried':n}
                     if n:app.wake.set()
+                finally:app.apply_lock.release()
+            elif self.path=='/settings/resubmit-ed2k':
+                if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后再试')
+                try:
+                    result={'retried':app.thunder.resubmit_ed2k(p['h'],p['tid'])}
+                    if result['retried']:app.progress.pop(p['h'],None)
                 finally:app.apply_lock.release()
             elif self.path in ('/retry','/settings/retry'):
                 app.db.execute("DELETE FROM index_wait WHERE h=? AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))

@@ -41,6 +41,35 @@ class Thunder:
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_parts(
             h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
 
+    @staticmethod
+    def failed_ed2k(db,h):
+        # Only an unstarted, failed ED2K claim can be detached. Never discard files.
+        return db.execute("""SELECT j.tid FROM thunder_jobs j JOIN tasks t USING(h)
+            JOIN thunder_source s USING(h) JOIN thunder_space d USING(h)
+            WHERE j.h=? AND t.phase='waiting' AND t.error=j.detail
+            AND j.detail LIKE '错误：迅雷报告 ED2K 下载失败%' AND s.uri LIKE 'ed2k://%'
+            AND j.tid!='' AND j.files='' AND j.ready=0 AND j.pct=0
+            AND d.received=0 AND d.finished=0 AND s.authorized=0 AND s.ack=0
+            AND NOT EXISTS (SELECT 1 FROM thunder_parts WHERE h=j.h)""",(h,)).fetchone()
+
+    def resubmit_ed2k(self,h,tid):
+        db=self.app.db
+        with self.lock:
+            row=self.failed_ed2k(db,h)
+            if not row or row[0]!=tid:return 0
+            db.execute('SAVEPOINT new_ed2k_claim')
+            try:
+                db.execute("UPDATE thunder_jobs SET nonce=?,tid='',detail='' WHERE h=?",
+                           (secrets.token_hex(16),h))
+                db.execute("UPDATE tasks SET error='' WHERE h=?",(h,))
+                self.holds.discard(h)
+            except BaseException:
+                db.execute('ROLLBACK TO new_ed2k_claim')
+                raise
+            finally:db.execute('RELEASE new_ed2k_claim')
+        self.app.wake.set()
+        return 1
+
     def direct(self,h):
         return self.app.db.execute('SELECT parent,dev,ino FROM thunder_targets WHERE h=?',(h,)).fetchone()
 

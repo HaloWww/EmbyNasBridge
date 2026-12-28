@@ -71,6 +71,9 @@ def live(app,env,h=None,page=0,search=''):
     tasks=[]
     for row in app.db.execute(query,(term,running,20*page)):
         task=dict(row)
+        if task['error'].startswith('错误：迅雷报告 ED2K 下载失败') and hasattr(app,'thunder'):
+            old=app.thunder.failed_ed2k(app.db,task['h'])
+            if old:task['failedEd2kId']=old[0]
         if task['h'] in sizes:task['partial']=sizes[task['h']]
         if task['mode']=='inbox' or task['src']=='LTX':
             sub=app.db.execute("SELECT detail FROM events WHERE h=? AND detail LIKE '%字幕%' ORDER BY id DESC LIMIT 2",(task['h'],)).fetchall()

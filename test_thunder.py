@@ -161,3 +161,23 @@ with tempfile.TemporaryDirectory() as d:
     t.dispatch(dict(jobs[1],op='error',reason=['untrusted']),None)
     assert 'untrusted' not in t.row(jobs[1]['h'])['detail']
     print('PASS typed download errors and safe fallback')
+
+    e='8'*40
+    uri='ed2k://|file|LAB-813-LTX.mp4|12410181|'+'a'*32+'|/'
+    db.execute("insert into tasks values(?,'waiting','')",(e,))
+    t.assign(e,uri)
+    old=t.row(e)['nonce']
+    claim=dict(h=e,tid='37',nonce=old)
+    t.dispatch(dict(claim,op='progress',pct=0),None)
+    t.dispatch(dict(claim,op='error',reason='ed2k'),None)
+    db.execute('update tasks set error=? where h=?',(t.row(e)['detail'],e))
+    assert not t.resubmit_ed2k(e,'38')
+    for col in ('received','finished'):
+        db.execute(f'update thunder_space set {col}=1 where h=?',(e,))
+        assert not t.resubmit_ed2k(e,'37')
+        db.execute(f'update thunder_space set {col}=0 where h=?',(e,))
+    assert t.resubmit_ed2k(e,'37') and not t.resubmit_ed2k(e,'37')
+    assert t.row(e)['nonce']!=old and not t.row(e)['tid']
+    reject(lambda:t.dispatch(dict(claim,op='progress',pct=0),None))
+    assert not any(j['h']==e for j in pollmany())
+    print('PASS explicit ED2K resubmit, stale claim, partial bytes and reservation guards')
