@@ -297,3 +297,23 @@ function testLinkHelpers(){
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
   for(const k of ['under','page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
 })();
+
+async function testSubmissionStatus(){
+  const h='a'.repeat(40),code='LAB-802';
+  const pending={h,thunder:1,online:true,phase:'waiting',detail:'迅雷下载中',pct:11};
+  const steps=[pending,{...pending,online:false},{...pending,detail:'错误：迅雷报告 ED2K 下载失败'}];
+  const labels=[];
+  const button={isConnected:true,set textContent(s){labels.push(s)}};
+  const run=vm.runInNewContext(source.slice(source.indexOf('async function trackSubmission'),source.indexOf('async function send(event'))+';trackSubmission',{
+    pageCode:()=>code,code,setTimeout:fn=>fn(),api:async(path,p)=>{
+      assert.equal(path,'/tasks');assert.equal(p.h,h);return [{h:'wrong',phase:'done'},steps.shift()];
+    }
+  });
+  await run(button,h);
+  assert.match(labels[0],/11%/);
+  assert.match(labels[1],/离线/);
+  assert.match(labels[2],/ED2K/);
+  assert.equal(labels.length,3);
+  console.log('PASS submission progress, offline and ED2K failure feedback');
+}
+testSubmissionStatus().catch(e=>{console.error(e);process.exitCode=1});

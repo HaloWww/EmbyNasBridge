@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.4
+// @version      0.7.5
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -172,7 +172,7 @@ function api(path,data){
     method:'POST',url:GM_getValue('url')+path,anonymous:true,redirect:'error',
     timeout:path==='/status'?10000:90000,headers:{Authorization:'Bearer '+GM_getValue('token'),'Content-Type':'application/json'},
     data:JSON.stringify(data),onload:r=>{
-      try{const v=JSON.parse(r.responseText);if(v.error)reject(Error(v.error));else resolve(v)}
+      try{const v=JSON.parse(r.responseText);if(v.error)reject(Error(v.error));else if(r.status>=400)reject(Error('NAS HTTP '+r.status));else resolve(v)}
       catch{reject(Error('NAS HTTP '+r.status))}
     },onerror:()=>reject(Error('无法连接 NAS')),ontimeout:()=>reject(Error(path==='/status'?'查询超时，请点刷新重试':'请求超时，请查看任务'))
   }));
@@ -402,10 +402,29 @@ function showThunder(rows,local=false){
     }
   });
 }
+async function trackSubmission(button,h){
+  for(let i=0;i<15;i++){
+    await new Promise(resolve=>setTimeout(resolve,2000));
+    if(!button.isConnected||pageCode()!==code)return;
+    const rows=await api('/tasks',{h});
+    const t=rows.find(row=>row.h===h);
+    if(!t){button.textContent='未查到任务，请核对中转面板';return}
+    if(t.error||t.detail?.startsWith('错误')){
+      button.textContent='任务失败 · '+(t.error||t.detail)+' · 请在中转面板重试';return;
+    }
+    if(t.phase==='done'){button.textContent='已入库';return}
+    if(!['queued','waiting'].includes(t.phase)){button.textContent='已接收 · '+t.phase;return}
+    button.textContent=t.thunder?(!t.online?'中转已接收 · 虚拟机迅雷离线':
+      (t.detail||'等待迅雷接单')+(t.pct?' '+t.pct+'%':'')):'中转已接收 · 等待 qBittorrent';
+  }
+  button.textContent+=' · 后续进度见中转面板';
+}
 async function send(event,button,src,item){
   if(!event.isTrusted||busy||button.disabled||!button.isConnected||pageCode()!==code)return;
-  if(src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))return;
-  if(src==='LTX'&&availability()!=='available')return;
+  if((src==='JavDB'&&(item.row.isConnected===false||item.row.href!==item.magnet))||
+     (src==='LTX'&&availability()!=='available')){
+    button.textContent='资源已变化，请刷新检查';button.disabled=true;return;
+  }
 
   if(item?.local&&!pageChoices().some(row=>row.uri===item.uri)){
     button.disabled=true;button.textContent='本页资源已变化，请重新检查';return;
@@ -464,8 +483,12 @@ async function send(event,button,src,item){
       clearActions(button);
       ltx.textContent='本页 ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
     }
-    button.textContent=r.phase==='skipped'?'已有普通版，已跳过':r.phase==='done'?'已入库':'已提交 · '+r.phase;
-  }catch(e){alert(e.message)}
+    if(!r.phase)throw Error('中转未确认任务，请检查中转面板');
+    button.textContent=r.phase==='skipped'?'已有普通版，已跳过':r.phase==='done'?'已入库':'中转已接收 · '+r.phase;
+    if(r.h&&['queued','waiting'].includes(r.phase)){
+      trackSubmission(button,r.h).catch(()=>{button.textContent='中转已接收 · 查询失败，请查看面板'});
+    }
+  }catch(e){button.title=e.message;button.textContent='发送未确认 · 点击重试';button.disabled=false;alert(e.message)}
   finally{
     if(button.textContent==='发送中…'||button.textContent==='获取链接中…'){button.textContent=old;button.disabled=false}
     busy=false;

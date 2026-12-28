@@ -1912,6 +1912,11 @@ class API(BaseHTTPRequestHandler):
                     elif self.path=='/settings/read':result=panel.view(reader,cfg)
                     elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
                     elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)
+                    elif self.path=='/tasks' and p.get('h'):
+                        rows=reader.db.execute('''SELECT t.h,t.phase,t.error,j.detail,j.pct,
+                            j.h IS NOT NULL AS thunder FROM tasks t LEFT JOIN thunder_jobs j USING(h)
+                            WHERE t.h=?''',(p['h'],))
+                        result=[dict(x,online=app.thunder.online()) for x in rows]
                     else:result=[dict(x) for x in reader.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path=='/settings/preview':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理任务，请稍后再试')
@@ -1950,7 +1955,11 @@ class API(BaseHTTPRequestHandler):
                 except Exception as exc:
                     panel.audit(app,'保存未确认 · '+type(exc).__name__)
                     raise
-            elif self.path=='/add': result=app.enqueue(p)
+            elif self.path=='/add':
+                result=app.enqueue(p)
+                if result.get('phase')=='queued':app.wake.set()
+                print('bridge /add', 'ed2k' if p.get('ed2k') else 'magnet',
+                      str(result.get('h',''))[:10],result.get('phase','conflict'),flush=True)
             elif self.path in ('/cancel','/settings/cancel'):
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后取消')
                 try:
@@ -2030,6 +2039,7 @@ class API(BaseHTTPRequestHandler):
             status=200
         except Exception as e:
             status=400
+            if self.path=='/add':print('bridge /add rejected',type(e).__name__,flush=True)
             result={'error':str(e) if isinstance(e,Stop) else type(e).__name__}
         finally:
             if locked:app.control_lock.release()
