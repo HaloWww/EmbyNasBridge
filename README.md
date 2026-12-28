@@ -114,4 +114,13 @@ JavDB 详情页根据“想看破解版”按钮更新 LTX 状态；点击发送
 - 「配置变更」仅管理面板密码可读，最近 500 条，记录面板保存、预览开关切换及未确认结果。密码、令牌、Cookie、路径和地址不记录原值。不会追溯更早的配置，也不审计外部命令行或 Emby 自身操作。新增危险开关需单独确认，旧版面板请刷新。
 - 安装程序对已启用的服务用独立版本目录暂存，检查任务库空闲，停服后再次核对，使用 Linux renameat2 交换目录，再核验运行版本与页面；健康检查失败自动换回原版。不需要重启 Emby。当前在线版本可从面板 HTTP 响应头 X-Bridge-Build 获取。升级时请勿同时放入待导入文件。
 - 预览开关不要求每日触发器才能查看。切换到仅计划任务前会检查日、周或间隔计划。此更新不会自动改变 Emby 预览策略。
-- 隔离回归：准备好原有刮削器测试依赖后，运行 python3 -B test_safety.py、python3 -B test_bridge.py、python3 -B test_panel.py、python3 -B test_preview_mode.py、node test_tips.cjs、node test_ui.cjs；Windows 另运行 python -B test_installer.py。测试不依赖线上 NAS 或真实下载。
+- 两个自动导入目录都会带上同名外挂字幕，例如 `影片.chs.srt`。导入后保留源字幕。若一个字幕可能属于两部影片、与原版字幕冲突或写入中发生变化，任务会暂停等待核对。
+- 发布前通过 Linux inotify 监测视频在最后核对期间的写入，避免重复读取整部影片。没有匹配写入记录的暂存视频会留在原处，等待核对。
+
+### 隔离回归
+
+准备好原有刮削器测试依赖后，可在 Linux 运行 `python3 -B` 加下列脚本名。测试使用独立目录、临时数据库和本机回环端口，无需提交真实下载。
+
+- `test_safety.py`、`test_bridge.py`、`test_panel.py`、`test_preview_mode.py` 和 `test_thunder.py`。将 TMPDIR 指向支持 FICLONE 的测试盘可以覆盖实际克隆流程。
+- 使用 Node 运行 `test_tips.cjs`、`test_ui.cjs` 和 `test_cleanup.cjs`。使用 Python 运行 `test_http.py` 会一并执行 `test_agent.cjs`。
+- Windows 上用 Python 运行 `test_installer.py` 和 `test_transfer.py`。后者在独立目录用 Windows PowerShell 验证原生回传、续传和重名保护。

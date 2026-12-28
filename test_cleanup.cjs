@@ -40,10 +40,39 @@ sandbox.api=async p=>{
  const list=[other,main,{name:'info.html',status:'done',size:12}];
  sandbox.xunlei.tasks.detail=async()=>({id:'712',status:'done',meta:{opts:{path:path+'\\BT'},res:{files:list}}});
  const job={h,nonce,tid:'712',action:'cleanup',files:[{...main,mainOnly:true}]};
- other.path='..\\outside';
- await sandbox.job(job);assert.equal(deleted,1);
+ for(const bad of ['..\\outside','.. \\outside','foo\\..\\ads','\\root','D:\\temp','..','foo.','foo:stream']){
+   other.path=bad;
+   await sandbox.job(job);assert.equal(deleted,1);assert.equal(report,false);
+ }
  other.path='';
- await sandbox.job(job);assert.equal(deleted,2);assert.equal(report,true);
+ const realApi=sandbox.api;
+ sandbox.api=async p=>{assert.equal(p.deleted,true);throw Error('lost acknowledgement')};
+ await assert.rejects(sandbox.job(job),/lost acknowledgement/);
+ assert.equal(claim.get(slot),'deleted:712');assert.equal(deleted,2);
+ sandbox.xunlei.tasks.detail=async()=>assert.fail('must not inspect deleted task');
+ sandbox.api=realApi;
+ await sandbox.job(job);assert.equal(deleted,2);assert.equal(report,true);assert(!claim.has(slot));
+ console.log('PASS lost cleanup acknowledgement retried once without deleting again');
+ const errors=[];
+ sandbox.api=async p=>{assert.equal(p.op,'error');errors.push(p.reason)};
+ for(const name of ['..%2Ffoo.mp4','bad%00name.mp4','broken%ZZ.mp4','.hidden.mp4','bad%5Cname.mp4']){
+   await sandbox.job({h,nonce,ed2k:ed2k.replace('ABC-103-LTX.mp4',name)});
+   assert.equal(errors.at(-1),'files');assert.equal(created,1);assert(!claim.has(slot));
+ }
+ for(const files of [
+   [{name:'index.html',size:6249}],
+   [{name:'ABC-103-LTX.mp4',size:6251}],
+   [{name:'ABC-104-LTX.mp4',size:6250}],
+   [{name:'ABC-103-LTX.mp4',size:6250,download:false}],
+   [{name:'ABC-103-LTX.mp4',size:6250},{name:'ad.txt',size:23}],
+ ]){
+   sandbox.xunlei.tasks.detail=async()=>({id:'712',status:'done',
+     meta:{opts:{path},res:{files:files.map(f=>({...f,status:'done'}))}}});
+   await sandbox.job({h,nonce,tid:'712',scheduler:true,ed2k});
+   assert.equal(errors.at(-1),'files');
+ }
+ assert.equal(errors.length,10);
+ console.log('PASS malformed ED2K links, size or name mismatch refused before reservation or transfer');
  console.log('PASS authorized torrent with extra files, traversal rejected');
  console.log('PASS ED2K alias, ownership, changed files and duplicate cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1});

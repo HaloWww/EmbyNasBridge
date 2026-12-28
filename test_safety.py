@@ -193,6 +193,107 @@ with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080
  b.quarantine_part(task(b))
  assert not (stage/'.part').exists() and list(b.lib.glob('.bridge-quarantine-*')) and f.exists()
  print('PASS orphan quarantined without deletion')
+
+# No task can claim a staged movie by name or byte length alone.
+for fault in ('same-size','different-size','marker-link','marker-owner','race','changed-source','changed-target'):
+ with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
+  video=root/'WATCH_DIR'/'TEST-123.mp4';video.write_bytes(b'video')
+  scan(b);t=task(b);b.initial_hits=Mock(return_value=[])
+  stage=b.stage_dir(t);stage.mkdir()
+  out=stage/'TEST-123-LTX.mp4';marker=stage/'.bridge'
+  protected=root/'untouched';protected.write_bytes(b'keep')
+  if fault=='same-size':out.write_bytes(b'other')
+  if fault=='different-size':out.write_bytes(b'longer')
+  if fault=='marker-link':os.link(protected,marker)
+  if fault=='marker-owner':marker.write_text('a'*64)
+  b.try_move=Mock(return_value=False)
+  rename,quality=mod.exchange,mod.mark_quality
+  def intercept(src,dst,*opts):
+   if fault=='race' and dst==out:out.write_bytes(b'racing file')
+   return rename(src,dst,*opts)
+  def changed(*args):
+   quality(*args)
+   if fault=='changed-source':video.write_bytes(b'new source')
+   if fault=='changed-target':out.write_bytes(b'other')
+  with patch.object(mod,'exchange',side_effect=intercept),patch.object(mod,'mark_quality',side_effect=changed):
+   b.cycle()
+  assert task(b)['error'] and not b.target(t).exists() and video.exists(),(fault,task(b))
+  assert protected.read_bytes()==b'keep'
+  if fault=='marker-owner':assert marker.read_text()=='a'*64
+  if fault in ('same-size','changed-target'):assert out.read_bytes()==b'other'
+  if fault=='different-size':assert out.read_bytes()==b'longer'
+  if fault=='race':assert out.read_bytes()==b'racing file'
+  if fault=='changed-source':assert out.read_bytes()==b'video' and video.read_bytes()==b'new source'
+print('PASS protected stage collisions, marker hardlink, receipt and source changes')
+
+for folder,suffix in [('WATCH_DIR','-LTX'),('WATCH_NORMAL_DIR','')]:
+ with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
+  movie=root/folder/'TEST-123.mp4';movie.write_bytes(b'video')
+  sibling=root/'retained-copy';os.link(movie,sibling)
+  sub=movie.with_suffix('.chs.srt');sub.write_bytes(b'caption')
+  other=movie.with_name('TEST-1234.srt');other.write_bytes(b'other')
+  scan(b);b.initial_hits=Mock(return_value=[]);b.cycle()
+  t=task(b);assert t['phase']=='indexing',t
+  dest=b.target(t);main=dest/('TEST-123'+suffix+'.mp4')
+  assert not movie.exists() and main.samefile(sibling)
+  assert (main.with_suffix('.zh-Hans.srt')).read_bytes()==sub.read_bytes()
+  assert len(list(dest.glob('*.srt')))==1 and other.exists()
+  indexed(b,main);b.cycle()
+  assert task(b)['phase']=='done' and sub.read_bytes()==b'caption' and sibling.read_bytes()==b'video'
+print('PASS both inboxes import matching subtitles only; hardlinked videos retain their inode')
+for fault in ('symlink','conflict','changed'):
+ with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
+  movie=root/'WATCH_DIR'/'TEST-123.mp4';movie.write_bytes(b'video')
+  sub=movie.with_suffix('.chs.srt')
+  if fault=='symlink':sub.symlink_to(movie)
+  else:sub.write_bytes(b'caption')
+  if fault=='conflict':movie.with_suffix('.zh-Hans.srt').write_bytes(b'other')
+  scan(b);b.initial_hits=Mock(return_value=[])
+  quality=mod.mark_quality
+  def change_sub(*args):
+   quality(*args)
+   if fault=='changed':sub.write_bytes(b'changed')
+  with patch.object(mod,'mark_quality',side_effect=change_sub):b.cycle()
+  assert task(b)['error'] and sub.exists() and movie.read_bytes()==b'video' and not b.target(task(b)).exists()
+print('PASS inbox subtitle symlink, conflict and mid-copy change stop publishing and restore the video')
+
+for route in ('online','offline','disabled','ed2k'):
+ with fixture() as (root,b):
+  os.environ.update(LTX_REPLACE='no',THUNDER_FIRST='no' if route=='disabled' else 'yes')
+  b.matches=Mock(return_value=[dict(id='71',ltx=False)])
+  b.indexed_uhd=Mock(return_value=False)
+  b.thunder.key='local-test';b.thunder.online=Mock(return_value=route in ('online','disabled'))
+  source={'ed2k':'ed2k://|file|TEST-123.mp4|456|'+'a'*32+'|/'} if route=='ed2k' else {'magnet':'magnet:?xt=urn:btih:'+'a'*40}
+  result=b.enqueue(dict(code='TEST-123',src='LTX',sizeBytes=123,**source))
+  h=result['h'];assert result['phase']=='skipped'
+  assert not b.thunder.dispatch(dict(op='poll'),b'')
+  os.environ['LTX_REPLACE']='yes'
+  assert b.recheck()==1 and task(b)['phase']=='queued'
+  if route in ('online','ed2k'):
+   assert b.thunder.row(h)
+   assert b.db.execute('SELECT estimate FROM thunder_space WHERE h=?',(h,)).fetchone()[0]==(456 if route=='ed2k' else 123)
+  else:assert not b.thunder.row(h)
+print('PASS deferred LTX policy recheck keeps the downloader and estimate without assigning a skipped job')
+with fixture() as (root,b):
+ b.matches=Mock(return_value=[])
+ b.thunder.key='test'
+ b.thunder.online=Mock(return_value=True)
+ p=dict(code='TEST-123',src='JavDB',magnet='magnet:?xt=urn:btih:'+'a'*40)
+ h=b.enqueue(p)['h']
+ b.db.execute("UPDATE tasks SET phase='cancelled', error='old error' WHERE h=?",(h,))
+ b.db.execute("UPDATE thunder_jobs SET tid='777',detail='错误：上一次回传' WHERE h=?",(h,))
+ old=b.thunder.row(h)
+ b.matches=Mock(return_value=[dict(id='21',ltx=False)])
+ assert b.enqueue(p)['conflict'] and task(b)['phase']=='cancelled'
+ try:b.enqueue(dict(p,src='LTX'))
+ except Stop:pass
+ else:raise AssertionError('relabelled a cancelled download')
+ b.matches=Mock(return_value=[])
+ assert b.enqueue(p)['phase']=='queued'
+ claim=b.thunder.row(h)
+ assert not task(b)['error'] and not claim['detail']
+ assert claim['nonce']==old['nonce'] and claim['tid']=='777'
+ print('PASS cancelled requeue keeps the original claim and survives a conflict without duplicating downloads')
 # No real network request: mocked process returns the actual normalized scraper ID.
 import scrape_cli
 with fixture() as (root,b):
@@ -288,6 +389,22 @@ with tempfile.TemporaryDirectory() as tmp:
   except RuntimeError as exc:assert 'Pending' in str(exc)
   else:raise AssertionError('busy guard failed')
  print('PASS installer rejects pending task before swap')
+with fixture() as (root,b):
+ b.thunder.key='k'*64
+ b.matches=lambda code:[]
+ uri='ed2k://|file|FC2-PPV-1234567.mp4|50|'+'e'*32+'|/'
+ for name in ['FC2-PPV-12345678.mp4','.FC2-PPV-1234567.mp4']:
+  try:b.enqueue(dict(code='FC2-1234567',src='LTX',ed2k=uri.replace('FC2-PPV-1234567.mp4',name)))
+  except Stop:pass
+  else:raise AssertionError('unsafe FC2 name')
+ assert b.enqueue(dict(code='FC2-1234567',src='LTX',ed2k=uri))['phase']=='queued'
+ mag='magnet:?xt=urn:btih:'+'c'*40
+ assert mod.infohash(mag+'&xt=urn:btmh:1220'+'a'*64)=='c'*40
+ for duplicate in ('bad','a'*40):
+  try:mod.infohash(mag+'&xt=urn:btih:'+duplicate)
+  except Stop:pass
+  else:raise AssertionError('ambiguous BTIH')
+ print('PASS FC2 aliases, mismatched ED2K digits, hidden files and ambiguous magnets')
 with fixture() as (root,b):
  b.thunder.key='k'*64
  b.matches=lambda code:[]

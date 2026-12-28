@@ -19,7 +19,8 @@ const sandbox={crypto:globalThis.crypto,TextEncoder,AbortController,Uint8Array,s
     reads++;
     if(start)retryAt=start;
     const data=new Uint8Array(end-start+1).fill(target==='mock:0'?65:66);
-    return new Response(data,{status:206,headers:{'Content-Length':data.length,'Content-Range':'bytes '+start+'-'+end+'/9999999'}})
+    const total=files[Number(target.split(':')[1])].size;
+    return new Response(data,{status:206,headers:{'Content-Length':data.length,'Content-Range':'bytes '+start+'-'+end+'/'+total}})
   }};
 const agent=fs.readFileSync('agent.js','utf8').replace('http://192.168.8.10:8765/thunder',url).replace('__AGENT_KEY__',key).replace('run();','');
 vm.runInNewContext(agent,sandbox);
@@ -105,6 +106,62 @@ vm.runInNewContext(agent,sandbox);
  sandbox.xunlei.tasks.create=async()=>{throw Error('storage_failed: unavailable')};
  await sandbox.job({h,nonce:'e'.repeat(32),tid:''});
  assert.equal(failures.at(-1),'storage');
+ assert(!items.has('claim-'+'e'.repeat(32)));
+ sandbox.xunlei.tasks.create=async()=>{throw {code:'storage_failed'}};
+ await sandbox.job({h,nonce:'e'.repeat(32),tid:''});
+ assert.equal(failures.at(-1),'storage');
+ assert(!items.has('claim-'+'e'.repeat(32)));
+ let attempted=0;
+ sandbox.xunlei.tasks.create=async()=>{attempted++;throw Error('unknown outcome')};
+ for(let i=0;i<2;i++)await sandbox.job({h,nonce:'e'.repeat(32),tid:''});
+ assert.equal(attempted,1);assert.equal(failures.at(-1),'pending');
+ console.log('PASS explicit storage failure unlocks retry, unconfirmed creation does not');
+ const task={h,nonce:'a'.repeat(32),tid:'15'};
+ const reports=[];
+ sandbox.api=async p=>{reports.push(p)};
+ for(const downloaded of [0,5,null,undefined,-1,NaN]){
+   sandbox.xunlei.tasks.detail=async()=>({status:'error',size:10,progress:{downloaded}});
+   await sandbox.job({...task,ed2k:true});
+   const r=reports.at(-1);
+   assert.equal(r.reason,'ed2k');assert.equal(r.total,10);
+   if([0,5].includes(downloaded))assert.equal(r.received,downloaded);
+   else assert(!('received' in r));
+ }
+ sandbox.xunlei.tasks.detail=async()=>{throw {code:'task_not_found'}};
+ await sandbox.job(task);
+ assert.equal(reports.at(-1).reason,'missing');
+ const transient=async()=>{throw Error('unavailable')};
+ for(let i=0;i<2;i++){
+   sandbox.xunlei.tasks.detail=transient;
+   for(let n=0;n<2;n++)await assert.rejects(sandbox.job(task),/unavailable/);
+   if(!i){
+     sandbox.xunlei.tasks.detail=async()=>({status:'running',size:100,meta:{opts:{path}}});
+     await sandbox.job(task);
+     assert.equal(reports.at(-1).pct,0);
+   }
+ }
+ await sandbox.job(task);
+ assert.equal(reports.at(-1).reason,'detail');
+ console.log('PASS error byte reporting, missing task and transient detail retries');
+ const main={name:'TEST-123.mp4',status:'done',size:23};
+ sandbox.xunlei.tasks.detail=async()=>({status:'done',meta:{opts:{path},res:{files:[main]}}});
+ sandbox.fetch=async()=>new Response(new Uint8Array(23),{status:206,
+   headers:{'Content-Length':'23','Content-Range':'bytes 0-22/24'}});
+ const stage=async p=>{
+   if(p.op==='plan')return {};
+   if(p.op==='next')return {index:0,offset:0,size:23};
+   if(p.op==='error')reports.push(p);
+   else assert.fail('unexpected '+p.op);
+ };
+ sandbox.api=stage;
+ for(let i=0;i<2;i++)await assert.rejects(sandbox.job(task),/Invalid file range/);
+ await sandbox.job(task);
+ assert.equal(reports.at(-1).reason,'transfer');
+ sandbox.fetch=async()=>new Response(new Uint8Array(23),{status:206,
+   headers:{'Content-Length':'23','Content-Range':'bytes 0-22/23'}});
+ sandbox.api=async p=>p.op==='chunk'?transient():stage(p);
+ for(let i=0;i<4;i++)await assert.rejects(sandbox.job(task),/unavailable/);
+ console.log('PASS range total mismatch stopped, NAS disconnection kept retryable');
  const creates=[],gates=[];
  const jobs=['1','2','3'].map(c=>({h:c.repeat(40),nonce:c.repeat(32),tid:''}));
  sandbox.xunlei.tasks.create=async opts=>{

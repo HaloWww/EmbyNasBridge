@@ -20,20 +20,31 @@ async function api(p,data){
 async function digest(bytes){
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
 }
-async function pull(id,i,offset,size){
-  const a=await xunlei.tasks.file.access({taskId:id,fileIndex:i});
+async function pull(id,file,offset,size){
+  const a=await xunlei.tasks.file.access({taskId:id,fileIndex:file.i});
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),60000);
   try{
-  const r=await fetch(a.url,{signal:controller.signal,headers:{Range:'bytes='+offset+'-'+(offset+size-1)}});
-  if(r.status!==206||Number(r.headers.get('Content-Length'))!==size||
-     !r.headers.get('Content-Range')?.startsWith('bytes '+offset+'-'+(offset+size-1)+'/')){
-    await r.body?.cancel();throw Error('Invalid file range');
-  }
-  const bytes=await r.arrayBuffer();
-  if(bytes.byteLength!==size)throw Error('Short file range');
-  return bytes;
+    const range=offset+'-'+(offset+size-1);
+    const r=await fetch(a.url,{signal:controller.signal,redirect:'error',headers:{Range:'bytes='+range}});
+    if(r.status!==206||Number(r.headers.get('Content-Length'))!==size||
+       r.headers.get('Content-Range')!=='bytes '+range+'/'+file.size){
+      await r.body?.cancel();throw Error('Invalid file range');
+    }
+    const bytes=await r.arrayBuffer();
+    if(bytes.byteLength!==size)throw Error('Short file range');
+    return bytes;
   }finally{clearTimeout(timer)}
+}
+function safePart(s){
+  return typeof s==='string'&&!!s&&!/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(s);
+}
+function safeFile(f){
+  return safePart(f?.name)&&(f.path==null||f.path===''||
+    (typeof f.path==='string'&&f.path.replace(/[\\/]$/,'').split(/[\\/]/).every(safePart)));
+}
+function validName(s){
+  return safePart(s)&&!s.startsWith('.')&&text.encode(s).length<=240;
 }
 function inTaskFolder(actual,root,bt){
   if(typeof actual!=='string')return false;
@@ -42,10 +53,20 @@ function inTaskFolder(actual,root,bt){
   if(dir===root)return true;
   // Multi-file torrents may report the BT folder under our dedicated hash.
   const child=dir.slice(root.length+1);
-  return bt&&dir.startsWith(root+'\\')&&!!child&&!/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(child);
+  return bt&&dir.startsWith(root+'\\')&&safePart(child);
+}
+const video=/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i;
+const subtitle=/\.(srt|ass|ssa|vtt|sub|idx)$/i;
+const validSize=n=>Number.isSafeInteger(n)&&n>0&&n<120*2**30;
+function ed2kFile(uri){
+  const match=typeof uri==='string'&&/^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d*)\|[a-f0-9]{32}\|\/$/i.exec(uri);
+  if(!match)return null;
+  try{
+    const name=decodeURIComponent(match[1]),size=Number(match[2]);
+    return validName(name)&&video.test(name)&&validSize(size)?{name,size}:null;
+  }catch{return null}
 }
 function chooseFiles(list,expected){
-  const video=/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i;
   const videos=list.filter(f=>video.test(f.name));
   if(expected||videos.length<2)return list;
   // Keep the original Thunder index. Never substitute a completed trailer
@@ -55,68 +76,114 @@ function chooseFiles(list,expected){
   if(videos[0].size===videos[1].size||videos[0].download===false)return [];
   return [videos[0]];
 }
+// Count failures at the same Thunder operation only. NAS outages and
+// interruptions after a successful range read are not local download errors.
+const failures=new Map();
+function failedAgain(nonce,step){
+  const prior=failures.get(nonce);
+  const count=prior?.step===step?prior.count+1:1;
+  if(failures.size>=256&&!prior)failures.delete(failures.keys().next().value);
+  failures.set(nonce,{step,count});
+  return count>=3;
+}
+function errorIs(e,pattern){
+  return pattern.test(e?.code)||pattern.test(String(e));
+}
+async function taskDetail(p){
+  let d,missing=false;
+  try{
+    d=await xunlei.tasks.detail({id:p.tid});
+    if(!d?.status)throw Error('No Thunder detail');
+    if(d.id==null||String(d.id)===p.tid){
+      if(failures.get(p.nonce)?.step==='detail')failures.delete(p.nonce);
+      return d;
+    }
+    missing=true;
+  }catch(e){
+    missing=errorIs(e,/\b(?:task_)?not_found\b/i);
+    if(!missing&&!failedAgain(p.nonce,'detail'))throw e;
+  }
+  if(p.action==='cleanup')await api({...p,op:'cleaned',deleted:false});
+  else await api({...p,op:'error',reason:missing?'missing':'detail'});
+  failures.delete(p.nonce);
+}
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
   const slot='claim-'+p.nonce;
   const path='T:\\Downloads\\'+p.h;
   if(p.action==='cleanup'){
-    if(localStorage.getItem(slot)==='deleted:'+p.tid)return api({...p,op:'cleaned',deleted:true});
-    const t=await xunlei.tasks.detail({id:p.tid});
+    async function acknowledge(){
+      await api({...p,op:'cleaned',deleted:true});
+      localStorage.removeItem(slot);
+    }
+    if(localStorage.getItem(slot)==='deleted:'+p.tid)return acknowledge();
+    if(localStorage.getItem(slot)!==p.tid)return api({...p,op:'cleaned',deleted:false});
+    const t=await taskDetail(p);
+    if(!t)return;
     const list=t.meta?.res?.files;
-    const safe=localStorage.getItem(slot)===String(p.tid)&&t.status==='done'&&String(t.id)===p.tid&&
-      inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&
-      list.every(f=>f.name&&!/[\\/\x00-\x1f:]/.test(f.name)&&!/^\.{1,2}$/.test(f.name)&&
-        !/(^|[\\/])\.\.([\\/]|$)|^[\\/]|:/.test(f.path||''))&&
-      p.files.length>0&&p.files.every(f=>list.filter(item=>item.status==='done'&&
+    const safe=localStorage.getItem(slot)===p.tid&&t.status==='done'&&String(t.id)===p.tid&&
+      inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&list.every(safeFile)&&
+      Array.isArray(p.files)&&p.files.length>0&&p.files.every(f=>list.filter(item=>item.status==='done'&&
         item.name===(f.original||f.name)&&item.size===f.size).length===1);
     if(!safe)return api({...p,op:'cleaned',deleted:false});
     const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
-    if(result.deleted!==true)throw Error('Thunder did not confirm cleanup');
+    if(result?.deleted!==true)return api({...p,op:'cleaned',deleted:false});
     localStorage.setItem(slot,'deleted:'+p.tid);
-    await api({...p,op:'cleaned',deleted:true});
-    localStorage.removeItem(slot);
-    return;
+    return acknowledge();
   }
   if(!p.tid){
     let id=localStorage.getItem(slot);
     if(!id){
+      const expected=p.ed2k&&ed2kFile(p.ed2k);
+      if(p.ed2k&&!expected)return api({...p,op:'error',reason:'files'});
       localStorage.setItem(slot,'pending');
-      if(p.ed2k&&!/^ed2k:\/\/\|file\|[^|]+\|[1-9]\d*\|[a-f0-9]{32}\|\/$/.test(p.ed2k))throw Error('Bad ED2K');
       let t;
       try{
-        t=await xunlei.tasks.create({req:{url:p.ed2k||'magnet:?xt=urn:btih:'+p.h},opts:p.ed2k?{path,name:decodeURIComponent(p.ed2k.split('|')[2])}:{path}});
+        t=await xunlei.tasks.create({req:{url:p.ed2k||'magnet:?xt=urn:btih:'+p.h},opts:expected?{path,name:expected.name}:{path}});
       }catch(e){
-        if(/\bstorage_failed\b/.test(String(e)))return api({...p,op:'error',reason:'storage'});
-        throw e;
+        if(errorIs(e,/\bstorage_failed\b/i)){
+          if(localStorage.getItem(slot)==='pending')localStorage.removeItem(slot);
+          return api({...p,op:'error',reason:'storage'});
+        }
+        // An ambiguous failure might already have created a task.
+        return api({...p,op:'error',reason:'pending'});
       }
-      id=t.id;
+      id=String(t?.id);
+      if(!/^[0-9]{1,24}$/.test(id))return api({...p,op:'error',reason:'pending'});
       localStorage.setItem(slot,id);
     }
-    if(id==='pending')return api({...p,op:'error',reason:'pending'});
+    if(!/^[0-9]{1,24}$/.test(id))return api({...p,op:'error',reason:'pending'});
     p.tid=String(id);
     await api({...p,op:'progress',pct:0});
   }
-  const d=await xunlei.tasks.detail({id:p.tid});
-  if(!d.meta?.opts?.path && d.status!=='error' && d.status!=='done')return api({...p,op:'progress',pct:0});
-  if(!d.meta?.opts?.path || !inTaskFolder(d.meta.opts.path,path,!p.ed2k)||d.status==='error'){
-    return api({...p,op:'error',reason:d.status==='error'?(p.ed2k?'ed2k':'torrent'):'path'});
-  }
+  const d=await taskDetail(p);
+  if(!d)return;
+  const bytes={};
+  if(Number.isSafeInteger(d.size)&&d.size>0)bytes.total=d.size;
+  const downloaded=d.progress?.downloaded;
+  if(Number.isSafeInteger(downloaded)&&downloaded>=0)bytes.received=downloaded;
+  if(d.status==='error')return api({...p,...bytes,op:'error',reason:p.ed2k?'ed2k':'torrent'});
+  if(!d.meta?.opts?.path&&d.status!=='done')return api({...p,...bytes,op:'progress',pct:0});
+  if(!inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return api({...p,op:'error',reason:'path'});
   if(d.status!=='done'){
-    const pct=d.size?Math.floor(100*d.progress.downloaded/d.size):0;
+    const pct=bytes.total?Math.min(100,Math.floor(100*(bytes.received||0)/bytes.total)):0;
     log(d.status+' '+pct+'%');
-    return api({...p,op:'progress',pct,total:d.size,received:d.progress?.downloaded});
+    return api({...p,op:'progress',pct,...bytes});
   }
-  const expected=p.ed2k?decodeURIComponent(p.ed2k.split('|')[2]):null;
-  const candidates=d.meta.res.files.map((f,i)=>{
-    const alias=expected&&d.meta.res.files.length===1&&f.name==='index.html'&&
-      Number(p.ed2k.split('|')[3])===f.size;
-    return {name:alias?expected:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download};
-  })
-      .filter(f=>/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm|srt|ass|ssa|vtt|sub|idx)$/i.test(f.name));
+  const expected=p.ed2k&&ed2kFile(p.ed2k);
+  const list=d.meta?.res?.files;
+  if(!Array.isArray(list)||!list.every(safeFile)||
+     (p.ed2k&&(!expected||list.length!==1||list[0].size!==expected.size||
+        ![expected.name,'index.html'].includes(list[0].name))))
+    return api({...p,op:'error',reason:'files'});
+  const candidates=list.map((f,i)=>({
+    name:expected?expected.name:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download
+  })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
   const files=chooseFiles(candidates,expected);
-  if(files.filter(f=>/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i.test(f.name)).length!==1||
-     files.length>32||files.some(f=>f.status!=='done'||!f.size||/[\\/]/.test(f.name))){
-    log('Unexpected files '+String(d.meta.res.files.length));
+  if(files.filter(f=>video.test(f.name)).length!==1||files.length>32||
+     files.some(f=>f.status!=='done'||f.download===false||!validSize(f.size)||!validName(f.name))||
+     new Set(files.map(f=>f.name.toLowerCase())).size!==files.length){
+    log('Unexpected files '+String(list.length));
     return api({...p,op:'error',reason:'files'});
   }
   if(p.scheduler&&!(await api({...p,op:'finish'})).turn)return;
@@ -132,12 +199,12 @@ async function job(p){
   let span=block*8;
   function readWindow(f,start){
     const length=Math.min(span,f.size-start);
-    return pull(p.tid,f.i,start,length).then(bytes=>({bytes}),error=>({error}));
+    return pull(p.tid,f,start,length).then(bytes=>({bytes}),error=>({error}));
   }
   while(!q.done){
     const {index,offset}=q;
     const f=files[index];
-    if(!f||!Number.isSafeInteger(offset)||offset<0||offset>=f.size)throw Error('Invalid slice');
+    if(!Number.isInteger(index)||!f||!Number.isSafeInteger(offset)||offset<0||offset>=f.size)throw Error('Invalid slice');
     let start=offset,pending=readWindow(f,start);
     const queue=[];
     async function confirm(){
@@ -146,6 +213,8 @@ async function job(p){
       if(error)throw error;
       if(pos+size<f.size&&(answer.done||answer.index!==index||answer.offset!==pos+size))
         throw Error('Unexpected NAS acknowledgement');
+      if(pos+size===f.size&&!answer.done&&!(Number.isInteger(answer.index)&&answer.index>index))
+        throw Error('Missing file acknowledgement');
       q=answer;
       sent+=size;
       const rate=(sent/1000/Math.max(1,Date.now()-started)).toFixed(1);
@@ -158,7 +227,14 @@ async function job(p){
           span=block;
           result=await readWindow(f,start);
         }
-        if(result.error)throw result.error;
+        if(result.error){
+          while(queue.length)await confirm();
+          if(!failedAgain(p.nonce,'range:'+index+':'+start))throw result.error;
+          await api({...p,op:'error',reason:'transfer'});
+          failures.delete(p.nonce);
+          return;
+        }
+        failures.delete(p.nonce);
         const end=start+result.bytes.byteLength;
         pending=end<f.size?readWindow(f,end):null;
         for(let pos=start;pos<end;){

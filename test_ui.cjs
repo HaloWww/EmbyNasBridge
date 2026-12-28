@@ -3,7 +3,7 @@ const source=require('node:fs').readFileSync('nas.user.js','utf8');
 const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
-  const negative=['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
+  const negative=type.startsWith('submit')||['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
   const code=type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
@@ -15,7 +15,7 @@ async function run(type){
     return marked?[marker]:[{textContent:'求LTX破解榜',getAttribute:()=>'/tags?c7=39'}];
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
-  const calls=[],prompts=[],items=[row(code+'-LTX','a'),row('B','b')];
+  const calls=[],prompts=[],alerts=[],items=[row(code+'-LTX','a'),row('B','b')];
   let direct=0;
   let bar,sync,opened=0,closed=0,launched='',reads=0;
   const ed='ed2k://|file|'+code+'-LTX.mp4|123456|'+ '1'.repeat(32)+'|/';
@@ -29,7 +29,7 @@ async function run(type){
   const event={isTrusted:true,preventDefault(){},stopPropagation(){}};
   const write=()=>{throw Error('unexpected clipboard write')};
   const clipboard={writeText:write};
-  const ctx={URL,btoa,MutationObserver:class{constructor(f){this.f=f}observe(node){if(node===panel)watch=this.f;else sync=this.f}disconnect(){}},unsafeWindow:{navigator:type==='copyfallbacked'?{}:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),
+  const ctx={URL,TextEncoder,btoa,MutationObserver:class{constructor(f){this.f=f}observe(node){if(node===panel)watch=this.f;else sync=this.f}disconnect(){}},unsafeWindow:{navigator:type==='copyfallbacked'?{}:{clipboard}},crypto:{randomUUID:()=>id},setTimeout:f=>setImmediate(f),
     GM_getValue:k=>data[k],GM_setValue:(k,v)=>data[k]=v,GM_deleteValue:k=>delete data[k],
     GM_registerMenuCommand(){},GM_xmlhttpRequest:r=>{
       if(r.method==='GET'){
@@ -41,12 +41,28 @@ async function run(type){
         const status=type==='503'?503:type==='blocked'?403:type==='404'?404:200;
         return r.onload({status,finalUrl:r.url,responseText:type.startsWith('page')?'ED2K':'mock'});
       }
-      const data=JSON.parse(r.data);
-      calls.push({path:r.url,body:data});
+      assert.equal(r.redirect,'error');
+      assert.equal(r.anonymous,true);
+      assert.equal(r.headers.Authorization,'Bearer '+data.token);
+      calls.push({path:r.url,body:JSON.parse(r.data)});
+      if(r.url.endsWith('/add')&&calls.length===2){
+        if(type==='submitabort')return r.onabort();
+        if(type==='submittimeout')return r.ontimeout();
+        if(type==='submitdenied')return r.onload({status:401,responseText:'Unauthorized'});
+        if(type==='submitfailed')return r.onload({status:200,responseText:'{"h":"existing","phase":"waiting","error":"fixture"}'});
+        if(type.startsWith('submitconflict'))return r.onload({status:200,responseText:'{"conflict":true,"hits":[]}'});
+      }
       let value=r.url.endsWith('/status')?{count:type==='hit'?0:1,versions:[type==='existing'?'LTX':'普通版'],ltx:type==='existing'}:{phase:'queued'};
-      r.onload({responseText:JSON.stringify(value)})
+      r.onload({status:200,responseText:JSON.stringify(value)})
     },
-    location:{hostname:'javdb.com',origin:'https://javdb.com'},alert(){},prompt:(q,v)=>{prompts.push([q,v]);return '2'},
+    location:{hostname:'javdb.com',origin:'https://javdb.com'},alert:s=>alerts.push(s),prompt:(q,v)=>{
+      prompts.push([q,v]);
+      if(type==='submitconflictrow')items[0].href=items[1].href;
+      if(type==='submitconflictpath')ctx.location.pathname='/v/other';
+      if(type==='submitconflictserver')data.url='http://localhost:8766';
+      if(type==='submitconflicttoken')data.token='z'.repeat(32);
+      return type.startsWith('submitconflict')?'1':'2';
+    },
     document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
       querySelectorAll:q=>{reads++;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.equal(q,'.magnet-links a[href^="magnet:"]');return items},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
@@ -61,7 +77,7 @@ async function run(type){
         activeElement:{tagName:'TEXTAREA',value:rawEd},body:{innerText:type==='503'?'Error 503 Backend.max_conn reached':type==='missing'?'x'.repeat(400)+'未找到与「'+code+'」匹配的作品':type==='different'?'未找到与「YMDD-5040」匹配的作品':''},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:encodeURIComponent(rawEd)}}]:[]):q.includes('copy-btn')?type.startsWith('copy')?[
         {title:code+'.mp4 LTX',innerText:'复制 ED2K 并打开迅雷',click(){unsafeClicks++}},
         {title:code+'0.mp4 LTX',innerText:'复制 ED2K',click(){unsafeClicks++}},
-        {title:type==='copyed'?code+'.mp4 LTX':code+'-LTX',innerText:type==='copyed'?'复制':type.endsWith('ed')?'复制 ED2K':'复制 磁力',
+        {title:type==='copygeneric'?'':type==='copyed'?code+'.mp4 LTX':code+'-LTX',innerText:type==='copyed'?'复制':type.endsWith('ed')?'复制 ED2K':'复制 磁力',
         click:()=>type==='copyfallbacked'?copyListener({preventDefault(){prevented=true}}):clipboard.writeText(type==='copyed'?rawEd:row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'||type==='ed'||type.startsWith('copy')?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){closed++}};
   };
@@ -75,6 +91,32 @@ async function run(type){
   const refresh=bar.children[3];
   assert.equal(direct,0);assert.equal(opened,0,'never visit LTXLib on page load');
   assert.equal(launched,'');
+  if(type.startsWith('submit')){
+    const btn=items[0].button;
+    await btn.onclick(event);
+    assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+'a'.repeat(40));
+    if(type==='submitfailed'){
+      assert.match(btn.textContent,/已有任务失败/);
+      assert.equal(btn.title,'fixture');assert.equal(btn.disabled,true);
+      await btn.onclick(event);assert.equal(calls.length,2);
+    }else if(type==='submitconflict'){
+      assert.equal(calls.length,3);
+      assert.equal(calls[2].body.mode,'version');
+      assert.equal(calls[2].body.magnet,calls[1].body.magnet);
+    }else if(type.startsWith('submitconflict')){
+      assert.equal(prompts.length,1);
+      assert.equal(calls.length,2,'no second submission after page, resource or NAS change');
+      assert.match(alerts[0]||btn.textContent,/变更|变化/);
+    }else{
+      assert.equal(calls.length,2,'never auto-retry /add');
+      assert.equal(btn.disabled,false);
+      assert.match(alerts[0],type==='submitabort'?/中断/:type==='submittimeout'?/超时/:/未授权/);
+      await btn.onclick(event);
+      assert.equal(calls.length,3);assert.equal(btn.disabled,true);
+      assert.match(btn.textContent,/已接收/);
+    }
+    console.log('PASS guarded submission',type);return;
+  }
   if(type==='under'){
     assert.equal(calls[0].body.code,'043026-100');
     items[0].innerText='043026_100 1.86GB, 16 files';
@@ -166,6 +208,7 @@ async function run(type){
     await active()[2].onclick(event);
     const remote=active()[0];assert.match(remote.textContent,/发送到虚拟机迅雷/);
     await remote.onclick(event);assert.equal(calls.at(-1).body.ed2k,ed);
+    assert.equal(active().length,1,'do not leave alternative download actions enabled');
     assert(calls.at(-1).path.endsWith('/add'));assert.equal(calls.at(-1).body.code,code);assert.equal(calls.at(-1).body.src,'LTX');
     assert.equal(prompts[0][1],ed);
     marked=false;watch();button.onclick(guard);
@@ -179,7 +222,7 @@ async function run(type){
   if(type==='timeout')assert(ltx.textContent.includes('超时'));
   if(type==='unavailable')assert.match(ltx.textContent,/无法打开/);
   if(type==='wrong'||type==='copywrong')assert.match(ltx.textContent,/核对/);
-  const useLtx=['hit','copyauto','different'].includes(type);
+  const useLtx=['hit','copyauto','copygeneric','different'].includes(type);
   if(useLtx){
     assert.match(ltx.textContent,/LTXLib.*磁力/);
     assert.equal(active().length,1);
@@ -212,7 +255,7 @@ async function probe(caseName,code='SONE-892'){
     caseName==='keyword'?JSON.stringify({challenge:false,link:uri}):json;
   const root={textContent:'',querySelector:()=>null,querySelectorAll:q=>q.startsWith('script,')?
     [{tagName:'SCRIPT',textContent:body,remove(){}}]:[]};
-  const ctx={location:{hostname:'javdb.com'},URL,GM_registerMenuCommand:(k,f)=>menus[k]=f,
+  const ctx={location:{hostname:'javdb.com'},URL,TextEncoder,GM_registerMenuCommand:(k,f)=>menus[k]=f,
     GM_xmlhttpRequest:r=>{
       gets.push(r);
       r.onload({status:caseName==='challenge'?403:200,responseHeaders:caseName==='header'?'cf-mitigated: challenge':'',finalUrl:r.url,responseText:body});
@@ -245,9 +288,9 @@ function testLinkHelpers(){
     addEventListener(kind,fn,capture){assert.equal(kind,'copy');assert(capture);assert(!handler);handler=fn},
     removeEventListener(kind,fn,capture){assert.equal(kind,'copy');assert(capture);assert.equal(handler,fn);handler=null}
   };
-  const {ed2k,codeMatch,buttonMagnet,namedMagnet}=vm.runInNewContext(
-    source.slice(start,end)+';({ed2k,codeMatch,buttonMagnet,namedMagnet})',
-    {URL,document:doc,unsafeWindow:{navigator:nav}});
+  const {ed2k,codeMatch,buttonMagnet,namedMagnet,addFile}=vm.runInNewContext(
+    source.slice(start,end)+';({ed2k,codeMatch,buttonMagnet,namedMagnet,addFile})',
+    {URL,TextEncoder,document:doc,unsafeWindow:{navigator:nav}});
   const match=codeMatch('SONE-892'),uri=name=>'ed2k://|file|'+name+'|9876543210|'+'a'.repeat(32)+'|/';
   const video='样例+空 格 100% SONE-892';
   const input=uri(encodeURIComponent(video+'.mp4 LTX'));
@@ -258,16 +301,35 @@ function testLinkHelpers(){
   assert.equal(ed2k(uri('SONE-892.MP4 lTx'),match),uri('SONE-892-LTX.MP4'));
   assert.equal(ed2k(uri('SONE-892-LTX.mkv%20LTX'),match),uri('SONE-892-LTX.mkv'));
   assert.equal(ed2k(uri('SONE-892.webm'),match),uri('SONE-892.webm'));
-  for(const name of ['SONE-8920.mp4 LTX','XSONE-892.mp4','SONE-892.mp4 LTX.exe',
+  assert.equal(ed2k(uri('SONE._892.webm'),match),uri('SONE._892.webm'));
+  for(const code of ['FC2-1234567','FC2-PPV-1234567']){
+    assert(ed2k(uri('FC2-PPV-1234567.mp4'),codeMatch(code)));
+    assert(ed2k(uri('FC2_1234567.mp4'),codeMatch(code)));
+    assert.equal(ed2k(uri('FC2-PPV-12345678.mp4'),codeMatch(code)),undefined);
+  }
+  const files=new Map();
+  addFile(files,expected);
+  addFile(files,uri('SONE-892-LTX.mp4').replace('a'.repeat(32),'A'.repeat(32)));
+  assert.equal(files.size,1);
+  assert.equal([...files.values()][0].uri,expected);
+  addFile(files,expected.replace('9876543210','12345'));
+  assert.equal(files.size,2);
+  for(const name of ['.SONE-892.mp4','SONE-892-'+encodeURIComponent('字'.repeat(80))+'.mp4','SONE-8920.mp4 LTX','XSONE-892.mp4','SONE-892.mp4 LTX.exe',
     'SONE-892.mp4 LTX1','SONE-892.exe LTX','SONE-892%2Fbad.mp4','SONE-892%5Cbad.mp4',
     'SONE-892%252Fbad.mp4','SONE-892%0D.mp4','SONE-892%7C.mp4','SONE-892%ZZ.mp4',
     'SONE-892.mp4%20LTX%00','SONE-892.mp4%2520LTX']){
     assert.equal(ed2k(uri(name),match),undefined,name);
   }
-  for(const raw of [input.replace('9876543210','0'),input.replace('aaaa','zzzz'),input+'more',null]){
+  for(const raw of [input.replace('9876543210',String(120*2**30)),input.replace('9876543210','0'),input.replace('aaaa','zzzz'),input+'more',null]){
     assert.equal(ed2k(raw,match),undefined);
   }
   assert.equal(namedMagnet(row('SONE-8920','d').href,match,'SONE-892'),undefined);
+  const link=row('SONE-892','d').href;
+  assert.equal(namedMagnet(link+'&xt=urn:btih:'+'e'.repeat(40)),undefined);
+  assert.equal(namedMagnet(link+'&xt=urn:btih:bad'),undefined);
+  assert.equal(namedMagnet(link+'&dn=SONE-8920',match),undefined);
+  assert.equal(namedMagnet(link.replace('urn:btih:','urn%3Abtih%3A')+'&xt=urn:btmh:1220'+'d'.repeat(64),match),
+    'magnet:?xt=urn:btih:'+'d'.repeat(40));
   const textarea={click(){
     doc.activeElement={tagName:'TEXTAREA',value:input};
     handler({preventDefault(){blocked++}});
@@ -292,21 +354,28 @@ function testLinkHelpers(){
 
 (async()=>{
   testLinkHelpers();
+  await testNasBoundary();
+  await testSubmissionStatus();
+  for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
-  for(const k of ['under','page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copywrong','existing'])await run(k);
+  for(const k of ['under','page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copygeneric','copywrong','existing'])await run(k);
 })();
 
 async function testSubmissionStatus(){
   const h='a'.repeat(40),code='LAB-802';
   const pending={h,thunder:1,online:true,phase:'waiting',detail:'迅雷下载中',pct:11};
   const steps=[pending,{...pending,online:false},{...pending,detail:'错误：迅雷报告 ED2K 下载失败'}];
-  const labels=[];
+  const labels=[],delays=[];
   const button={isConnected:true,set textContent(s){labels.push(s)}};
-  const run=vm.runInNewContext(source.slice(source.indexOf('async function trackSubmission'),source.indexOf('async function send(event'))+';trackSubmission',{
-    pageCode:()=>code,code,setTimeout:fn=>fn(),api:async(path,p)=>{
-      assert.equal(path,'/tasks');assert.equal(p.h,h);return [{h:'wrong',phase:'done'},steps.shift()];
+  const run=vm.runInNewContext(source.slice(source.indexOf('function phaseText('),source.indexOf('async function send(event'))+';trackSubmission',{
+    pageCode:()=>code,code,setTimeout:(fn,ms)=>{delays.push(ms);fn()},api:async(path,p)=>{
+      assert.equal(path,'/tasks');assert.equal(p.h,h);
+      const t=steps.shift();
+      if(t instanceof Error)throw t;
+      if(t.detach)button.isConnected=false;
+      return [{h:'wrong',phase:'done'},t];
     }
   });
   await run(button,h);
@@ -314,6 +383,48 @@ async function testSubmissionStatus(){
   assert.match(labels[1],/离线/);
   assert.match(labels[2],/ED2K/);
   assert.equal(labels.length,3);
-  console.log('PASS submission progress, offline and ED2K failure feedback');
+  delays.length=labels.length=0;
+  steps.push(new Error('offline'),...Array(14).fill(pending),{h,phase:'indexing'},{h,phase:'cleanup'},{h,phase:'done'});
+  await run(button,h);
+  assert(delays.reduce((x,y)=>x+y)>60000);
+  assert.match(labels[0],/恢复/);
+  assert.match(labels.at(-3),/Emby/);
+  assert.match(labels.at(-2),/清理/);
+  assert.match(labels.at(-1),/处理完成/);
+  steps.push({h,phase:'cancelled',detail:'错误：过期'});
+  await run(button,h);
+  assert.match(labels.at(-1),/已取消/);
+  labels.length=0;
+  steps.push(...Array(3).fill(new Error('offline')));
+  await run(button,h);
+  assert.equal(labels.length,3);assert.match(labels.at(-1),/面板/);
+  labels.length=0;
+  steps.push({...pending,detach:true});
+  await run(button,h);
+  assert.equal(labels.length,0);
+  console.log('PASS submission progress, transient errors, offline, ED2K failures and stale responses');
 }
-testSubmissionStatus().catch(e=>{console.error(e);process.exitCode=1});
+
+async function testNasBoundary(){
+  const data={token:'x'.repeat(32)},calls=[],menus={},alerts=[];
+  const ctx={location:{hostname:'javdb.com'},URL,TextEncoder,GM_registerMenuCommand:(k,f)=>menus[k]=f,
+    GM_getValue:k=>data[k],document:{querySelector:()=>null},prompt:()=>'21',alert:s=>alerts.push(s),
+    GM_xmlhttpRequest:r=>{
+      calls.push(r);
+      r.onload({status:200,responseText:JSON.stringify(Array.from({length:21},(_,i)=>({h:i,error:'failed'})))});
+    }};
+  await vm.runInNewContext(source,ctx);
+  const menu=menus['任务状态 / 重试'];
+  for(const url of [undefined,'','/path','http://localhost:65536','https://javdb.com','https://ltxlib.dpdns.org./']){
+    data.url=url;
+    await menu();
+    assert.equal(calls.length,0);
+    assert.match(alerts.pop(),/设置 NAS/);
+  }
+  data.url='http://localhost:8765/';
+  await menu();
+  assert.equal(calls.length,1,'cannot retry an omitted task');
+  assert.equal(calls[0].url,'http://localhost:8765/tasks');
+  assert.equal(calls[0].timeout,10000);
+  console.log('PASS no credential on invalid or site URLs and no invisible task retries');
+}

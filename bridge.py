@@ -7,7 +7,7 @@ from socketserver import ThreadingMixIn
 from contextlib import contextmanager
 import copy
 from urllib.parse import unquote
-from thunder import Thunder
+from thunder import Thunder, exchange
 import panel, secrets, hashlib, errno
 from urllib.parse import urlsplit, parse_qs
 from xml.etree import ElementTree
@@ -135,17 +135,14 @@ def terms_for(code):
 def infohash(url):
     if not isinstance(url,str) or not url.startswith('magnet:?'):
         raise Stop('需要磁力链接')
-    for xt in parse_qs(urlsplit(url).query).get('xt',[]):
-        if xt.lower().startswith('urn:btih:'):
-            v=xt[9:].upper()
-            if re.fullmatch('[A-Z2-7]{32}',v): return base64.b32decode(v).hex()
-            if re.fullmatch('[A-F0-9]{40}',v): return v.lower()
+    ids=[xt[9:].upper() for xt in parse_qs(urlsplit(url).query).get('xt',[])
+         if xt.lower().startswith('urn:btih:')]
+    if len(ids)>1:raise Stop('磁力链接含多个种子编号，请选择单个资源')
+    if ids:
+        v=ids[0]
+        if re.fullmatch('[A-Z2-7]{32}',v): return base64.b32decode(v).hex()
+        if re.fullmatch('[A-F0-9]{40}',v): return v.lower()
     raise Stop('仅支持 BTIH 或混合种子')
-
-def exchange(a,b,flag=2,dir_fd=-100):
-    fn=ctypes.CDLL(None,use_errno=True).renameat2
-    if fn(dir_fd,os.fsencode(a),dir_fd,os.fsencode(b),flag):
-        raise OSError(ctypes.get_errno(),'renameat2')
 
 def syncdir(p):
     fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY)
@@ -560,9 +557,11 @@ class Bridge:
             m=re.fullmatch(r'ed2k://\|file\|([^|]{1,2048})\|([1-9]\d{0,11})\|([0-9a-fA-F]{32})\|/',ed if isinstance(ed,str) else '')
             if not m or p.get('magnet') or int(m[2])>=120*2**30:raise Stop('ED2K 链接格式或大小错误')
             name=unquote(m[1],errors='strict')
-            if (re.search(r'[\x00-\x1f\x7f"<>|:*/?\\]|%[a-fA-F0-9]{2}',name)
+            pattern=r'[-_. ]*'.join(c.split('-'))
+            if re.fullmatch(r'FC2-\d{5,9}',c):pattern=r'FC2[-_. ]*(?:PPV[-_. ]*)?'+c[4:]
+            if (name.startswith('.') or re.search(r'[\x00-\x1f\x7f"<>|:*/?\\]|%[a-fA-F0-9]{2}',name)
                 or len(name.encode())>240 or Path(name).suffix.lower() not in ('.mp4','.mov','.mkv','.avi','.ts','.wmv','.m4v','.webm')
-                or not re.search(r'(?i)(?<![A-Z0-9])'+r'[-_. ]*'.join(c.split('-'))+r'(?![A-Z0-9])',name)):
+                or not re.search(r'(?i)(?<![A-Z0-9])'+pattern+r'(?![A-Z0-9])',name)):
                 raise Stop('ED2K 文件名或番号不匹配')
             ed='ed2k://|file|'+quote(name,safe='')+'|'+m[2]+'|'+m[3].lower()+'|/'
             h=hashlib.sha256(('ed2k:'+m[3].lower()+':'+m[2]).encode()).hexdigest()[:40]
@@ -572,38 +571,42 @@ class Bridge:
         if mode not in ('new','upgrade','version') or p['src'] not in ('LTX','JavDB'):
             raise Stop('来源或策略错误')
         if mode=='upgrade' and p['src']!='LTX': raise Stop('仅允许升级为 LTX')
+        estimate=p.get('sizeBytes')
+        if type(estimate)!=int or not 0<estimate<120*2**30:estimate=0
         hits=self.matches(c)
         with gate:
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
-            if old and old['phase']=='cancelled' and old['code']==c:
-                self.db.execute("DELETE FROM tasks WHERE h=? AND phase='cancelled'",(h,))
-                self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
-                self.db.execute('DELETE FROM coexist WHERE h=?',(h,))
-                old=None
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
-                return dict(old)
+                if old['phase']!='cancelled':return dict(old)
+                if old['src']!=p['src']:raise Stop('已取消的任务属于另一版本，请核对下载来源')
             if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','cancelled','skipped')",(c,)).fetchone():
                 raise Stop('同番号任务未结束，请检查任务列表')
             owned=self.lib/c
+            phase='queued'
             if mode in ('new','upgrade') and hits and p['src']=='LTX':
                 if env.get('LTX_REPLACE')!='yes' and self.indexed_uhd(hits):
                     mode='new'
                 elif env.get('LTX_REPLACE')!='yes' and not any(x['ltx'] for x in hits):
-                    if ed:self.thunder.assign(h,ed)
-                    self.db.execute("INSERT INTO tasks VALUES(?,?,?,'new','skipped','')",(h,c,p['src']))
-                    return dict(h=h,phase='skipped')
+                    phase='skipped'
                 else:self.ordinary(c,hits)
                 mode='new'
             elif mode=='upgrade':
                 raise Stop('请先让 Emby 收录原版，再提交升级')
             elif mode=='new' and (hits or owned.exists()):
                 return dict(conflict=True,hits=hits[:5],upgrade=False)
-            estimate=p.get('sizeBytes')
-            if type(estimate)!=int or not 0<estimate<120*2**30:estimate=0
-            self.thunder.assign(h,ed,estimate)
-            self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,'queued','')",(h,c,p['src'],mode))
-        return dict(h=h,phase='queued')
+            if old:
+                # A cancellation does not revoke an existing client claim. Only
+                # revive it after all checks, preserving downloader, nonce and parts.
+                self.thunder.retry(h)
+                self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
+                self.db.execute('DELETE FROM coexist WHERE h=?',(h,))
+                self.db.execute("UPDATE tasks SET mode=?,phase=?,error='' WHERE h=? AND phase='cancelled'",(mode,phase,h))
+            else:
+                # Preserve the route and estimate for policy-skipped downloads, too.
+                self.thunder.assign(h,ed,estimate)
+                self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,'')",(h,c,p['src'],mode,phase))
+        return dict(h=h,phase=phase)
 
     def protect_owned(self,path,code):
         movies=[x for x in path.iterdir() if x.stem==code and x.suffix.lower() in
@@ -801,8 +804,6 @@ class Bridge:
                 shutil.rmtree(d,ignore_errors=True)
 
     def reuse(self,t):
-        from PIL import Image
-        from scrape_cli import badge
         dest=self.target(t)
         nfo=dest/'movie.nfo'
         if not nfo.is_file():
@@ -817,6 +818,8 @@ class Bridge:
             if not root.findtext('title') or not any(re.search(pattern,root.findtext(k) or '') for k in ('id','title','originaltitle','sorttitle')):return None
             if any((x.text or '').strip().upper()=='LTX' for x in root.findall('tag')):raise Stop('原有元数据标记为 LTX，停止覆盖')
             if not all((dest/name).is_file() and not (dest/name).is_symlink() for name in ART[1:]):return None
+            from PIL import Image
+            from scrape_cli import badge
             out=self.state/t['h']
             out.mkdir(exist_ok=True)
             if out.is_symlink():raise Stop('缓存目录异常')
@@ -1007,6 +1010,24 @@ class Bridge:
             while data:=f.read(1024**2):h.update(data)
         return h.digest()
 
+    def inbox_subtitles(self,video,names,stem):
+        # A watch directory can contain unrelated titles. Only pick exact
+        # sidecars (Movie.srt, Movie.zh.srt) with one possible owner.
+        base=video.stem.casefold()
+        def belongs(name,parent):return name==parent or name.startswith(parent+'.')
+        subs=[n for n in names if Path(n).suffix.lower() in SUBS and belongs(Path(n).stem.casefold(),base)]
+        if not subs:return {}
+        owners=[Path(n).stem.casefold() for n in names if n!=video.name and Path(n).suffix.lower() in VIDEO]
+        if any(belongs(Path(n).stem.casefold(),owner) for n in subs for owner in owners):
+            raise Stop('同名字幕可能对应多部影片，保留源文件待核对')
+        result={}
+        for name,original in self.subtitle_map([video.name,*subs],stem):
+            path=video.parent/original
+            if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise Stop('导入字幕为空或路径异常，保留源文件')
+            result[name]=(path,self.identity(path))
+        return result
+
     def track_old(self,t,dest,newfile):
         entries={}
         for x in dest.iterdir():
@@ -1115,9 +1136,10 @@ class Bridge:
             if exc.errno!=errno.EXDEV:raise
             self.db.execute('DELETE FROM moves WHERE h=?',(t['h'],))
             return False
-        if self.identity(out).rsplit(':',1)[0]!=original.rsplit(':',1)[0]:
+        moved=self.identity(out)
+        if out.is_symlink() or moved.rsplit(':',1)[0]!=original.rsplit(':',1)[0]:
             raise Stop('移动时源文件已变化，请核对暂存目录')
-        self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',(t['h'],out.name,self.identity(out)))
+        self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',(t['h'],out.name,moved))
         syncdir(video.parent)
         self.note(t,'同盘移动完成，未复制视频数据',100)
         return True
@@ -1247,6 +1269,49 @@ class Bridge:
             raise Stop('断点校验不一致，保留源文件与临时文件，请检查磁盘')
         return row['n']
 
+    def staged_video(self,t,out,original):
+        if out.is_symlink() or not out.is_file():return False
+        if t['mode']=='inbox':return self.inbox_copy(t['h'],out.parent)==out
+        return bool(self.db.execute('SELECT 1 FROM qb_copies WHERE h=? AND name=? AND identity=? AND source=?',
+                                    (t['h'],out.name,self.identity(out),original)).fetchone())
+
+    @staticmethod
+    def check_stage(temp,files,h,final=False):
+        allowed=set(files)|{'.bridge'}
+        if not final:allowed.update(('.meta','.part'))
+        entries=list(temp.iterdir())
+        if final and {p.name for p in entries}!=allowed:raise Stop('发布前暂存目录清单发生变化')
+        for p in entries:
+            if (p.name not in allowed or p.is_symlink() or not p.is_file()
+                or (p.stat().st_nlink!=1 and p.suffix.lower() not in VIDEO)):
+                raise Stop('暂存目录存在意外内容或链接')
+            if p.name=='.bridge' and (p.stat().st_size!=len(h) or p.read_bytes()!=h.encode()):
+                raise Stop('暂存目录已有其他发布标记')
+
+    @contextmanager
+    def guard_publish(self,t,paths):
+        # An equal-length write can share the previous mtime AND ctime within
+        # one kernel tick. Watch the inodes through the final metadata/Emby
+        # checks, including writes through hard links, without rereading video.
+        libc=ctypes.CDLL(None,use_errno=True)
+        fd=libc.inotify_init1(os.O_NONBLOCK|os.O_CLOEXEC)
+        if fd<0:raise Stop('无法监测暂存视频变化，暂停发布')
+        try:
+            # MODIFY, ATTRIB, CLOSE_WRITE, DELETE_SELF, MOVE_SELF, DONT_FOLLOW
+            for path in paths:
+                if libc.inotify_add_watch(fd,os.fsencode(path),0x02000c0e)<0:
+                    raise Stop('无法监测待发布文件，保留副本')
+            try:yield
+            finally:
+                try:changed=os.read(fd,4096)
+                except BlockingIOError:changed=False
+                if changed:
+                    # Do not let a retry adopt this file via a stale receipt.
+                    table='inbox_copies' if t['mode']=='inbox' else 'qb_copies'
+                    self.db.execute('DELETE FROM '+table+' WHERE h=?',(t['h'],))
+                    raise Stop('发布前检测到视频被修改，暂停入库并保留文件')
+        finally:os.close(fd)
+
     def publish(self,t,video,meta):
         dest=self.target(t)
         plan=self.replacement(t['h'])
@@ -1255,8 +1320,6 @@ class Bridge:
         if plan:
             temp=dest.parent.parent/('.bridge-backup-'+t['h'])
             if env.get('LTX_REPLACE')!='yes':raise Stop('已关闭覆盖，保留原版')
-            if temp.exists() and (temp/'.bridge').exists() and (temp/'.bridge').read_text()!=t['h']:
-                raise Stop('备份目录已存在')
             if temp.parent.stat().st_dev!=dest.stat().st_dev:raise Stop('旧版备份必须与原片同盘')
         if temp.is_symlink() or dest.is_symlink(): raise Stop('路径不可为符号链接')
         if not plan and t['mode'] in ('new','inbox'):
@@ -1268,10 +1331,8 @@ class Bridge:
         if not plan and dest.exists(): raise Stop('目标已存在')
         temp.mkdir(exist_ok=True)
         stem=t['code']+('-LTX' if t['src']=='LTX' else '')
-        files={stem+video.suffix.lower():video}
-        legacy=temp/(t['code']+video.suffix.lower())
-        if t['src']=='LTX' and legacy.is_file() and not legacy.is_symlink():
-            exchange(legacy,temp/next(iter(files)),1)
+        main=stem+video.suffix.lower()
+        files={main:video}
         original=self.identity(video)
         size_px=self.dimensions(video)
         if not size_px or min(size_px)<=0:raise Stop('无法确认视频分辨率，请检查 ffprobe 和源视频')
@@ -1281,7 +1342,8 @@ class Bridge:
         if t['mode']=='inbox' and t['src']=='LTX' and self.normal_inbox(t['h']):
             raise Stop('普通版目录禁止 LTX 覆盖')
         if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
-        if split_hint(video.stem) or (t['mode']=='inbox' and video.name in grouped_parts(os.listdir(video.parent))):
+        siblings=os.listdir(video.parent) if t['mode']=='inbox' else []
+        if split_hint(video.stem) or video.name in grouped_parts(siblings):
             raise Stop('疑似分卷影片，需人工确认完整性')
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if plan:
@@ -1298,14 +1360,23 @@ class Bridge:
                 self.note(t,f'迁移外挂字幕：{len(subs)} 个文件')
                 if not before or not after or abs(before-after)>5:
                     self.note(t,'版本时长不同或无法确认，已保留字幕，请核对时间轴',level='warn')
-        if t['mode']!='inbox':
+        incoming={}
+        if t['mode']=='inbox':
+            incoming=self.inbox_subtitles(video,siblings,stem)
+            for name,(source,_) in incoming.items():
+                if any(name.casefold()==n.casefold() for n in files):
+                    raise Stop('导入字幕和原版冲突，保留两边待核对')
+                files[name]=source
+            if incoming:self.note(t,f'导入同名外挂字幕：{len(incoming)} 个文件，保留源字幕')
+        else:
             if self.qb_bundle['h']!=t['h'] or self.qb_bundle['video']!=str(video):raise Stop('下载来源不匹配')
             for name,orig in self.qb_bundle['subs'].items():
                 if any(name.casefold()==n.casefold() for n in files):
                     raise Stop('下载字幕和原版冲突，保留两边待核对')
                 files[name]=video.parent/orig
-        if any(p.name not in {*files,'.bridge','.part','.meta'} or p.is_symlink() for p in temp.iterdir()):
-            raise Stop('暂存目录存在意外内容')
+        self.check_stage(temp,files,t['h'])
+        if (temp/main).exists() and not self.staged_video(t,temp/main,original):
+            raise Stop('已有同名暂存视频但写入记录不匹配，保留文件待核对')
         (temp/'.meta').unlink(missing_ok=True)
         reserve=int(env.get('RESERVE_GIB','10'))*2**30
         self.note(t,'检查目标盘空间和写入条件')
@@ -1320,10 +1391,9 @@ class Bridge:
                 # A leftover file of the same length is not proof that we copied this source.
                 if source!=video:
                     if self.file_hash(out)==self.file_hash(source):continue
-                elif inbox_video and self.inbox_copy(t['h'],temp)==out:continue
-                elif self.db.execute(
-                    'SELECT 1 FROM qb_copies WHERE h=? AND name=? AND identity=? AND source=?',
-                    (t['h'],name,self.identity(out),original)).fetchone():continue
+                elif self.staged_video(t,out,original):continue
+            if out.exists() and (source==video or out.suffix.lower() in SUBS):
+                raise Stop('同名暂存视频或字幕已变化，保留文件待核对')
             if inbox_video and not out.exists() and not (temp/'.part').exists():
                 moved=self.try_move(t,video,out,original)
                 if moved:continue
@@ -1398,35 +1468,46 @@ class Bridge:
                 if source==video and self.stat_identity(os.fstat(a.fileno()))!=original:raise Stop('源视频已变化')
                 if (final.st_size!=source.stat().st_size or final.st_nlink!=1 or
                     self.stat_identity(final)!=self.identity(part) or part.is_symlink()):raise Stop('暂存文件发生变化')
-                part.replace(out)
-                if self.identity(out)!=self.stat_identity(os.fstat(b.fileno())):raise Stop('发布文件身份变化')
+                if source==video or out.suffix.lower() in SUBS:
+                    try:exchange(part,out,1)
+                    except FileExistsError as exc:raise Stop('写入期间出现同名视频或字幕，未覆盖') from exc
+                else:part.replace(out)
+                receipt=self.stat_identity(os.fstat(b.fileno()))
+                if out.is_symlink() or self.identity(out)!=receipt:raise Stop('发布文件身份变化')
             if source==video and not inbox_video:
                 self.db.execute('INSERT OR REPLACE INTO qb_copies VALUES(?,?,?,?)',
-                                (t['h'],name,self.identity(out),original))
+                                (t['h'],name,receipt,original))
             if inbox_video:
                 self.db.execute('INSERT OR REPLACE INTO inbox_copies VALUES(?,?,?)',
-                                (t['h'],name,self.identity(out)))
+                                (t['h'],name,receipt))
         if (temp/'.part').exists():raise Stop('暂存目录有未处理断点')
         self.clear_checkpoint(t['h'])
-        mark_quality(temp/'movie.nfo',size_px)
-        if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
-        if moved:
-            if self.inbox_copy(t['h'],temp)!=temp/next(iter(files)):raise Stop('移动结果异常')
-        elif self.identity(video)!=original:
-            (temp/next(iter(files))).unlink(missing_ok=True)
-            raise Stop('源视频在写入期间变化，未入库')
-        if t['mode']!='inbox':self.check_download(t,temp)
-        with (temp/'.bridge').open('w') as mark:
-            mark.write(t['h'])
-            mark.flush()
-            os.fsync(mark.fileno())
-        syncdir(temp)
-        self.note(t,'发布前核对原版及目录')
+        with self.guard_publish(t,[temp/main] if moved else [temp/main,video]):
+            mark_quality(temp/'movie.nfo',size_px)
+            if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
+            if not moved and self.identity(video)!=original:
+                raise Stop('源视频在写入期间变化，保留暂存文件，未入库')
+            for name,(src,sig) in incoming.items():
+                if (src.is_symlink() or self.identity(src)!=sig or (temp/name).is_symlink()
+                        or self.file_hash(temp/name)!=self.file_hash(src) or self.identity(src)!=sig):
+                    raise Stop('导入字幕在写入期间变化，保留源文件')
+            if t['mode']!='inbox':self.check_download(t,temp)
+            if not os.path.lexists(temp/'.bridge'):
+                with (temp/'.meta').open('xb') as mark:
+                    mark.write(t['h'].encode())
+                    mark.flush()
+                    os.fsync(mark.fileno())
+                exchange(temp/'.meta',temp/'.bridge',1)
+            syncdir(temp)
+            self.note(t,'发布前核对原版及目录')
+            if plan:
+                if self.ordinary(t['code'],self.matches(t['code']))!=tuple(plan)[1:]:
+                    raise Stop('普通版在写入期间发生变化，未覆盖')
+                self.save_clips(t,plan)
+            self.check_stage(temp,files,t['h'],final=True)
+            if not self.staged_video(t,temp/main,original):raise Stop('暂存视频已变化，停止发布')
         if plan:
-            if self.ordinary(t['code'],self.matches(t['code']))!=tuple(plan)[1:]:
-                raise Stop('普通版在写入期间发生变化，未覆盖')
-            self.save_clips(t,plan)
-            self.track_old(t,dest,temp/next(iter(files)))
+            self.track_old(t,dest,temp/main)
             exchange(temp,dest)
             syncdir(temp.parent)
             _,approved_dir,approved_files=json.loads(plan['signature'])
@@ -2032,7 +2113,7 @@ class API(BaseHTTPRequestHandler):
             elif self.path in ('/retry','/settings/retry'):
                 app.db.execute("DELETE FROM index_wait WHERE h=? AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))
                 app.db.execute("UPDATE deferred SET due=0 WHERE h=?",(p['h'],))
-                app.db.execute("UPDATE thunder_jobs SET detail='' WHERE h=? AND ready=0 AND detail LIKE '错误%' AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))
+                app.thunder.retry(p['h'])
                 if self.path=='/settings/retry' and app.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='skipped'",(p['h'],)).fetchone():
                     if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
                     try:

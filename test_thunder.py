@@ -98,21 +98,37 @@ with tempfile.TemporaryDirectory() as d:
     import json
     db=app.db
     db.execute("update tasks set phase='cleanup' where h=?",(h,))
-    db.execute('create table qb_copies(h text,source text)')
+    db.execute('create table qb_copies(h text,source text,name text,identity text)')
     db.execute('create table qb_manifest(h text,files text)')
     app.identity=lambda p:t.signature(p)
     app.download_inventory=lambda *args: {}
     checked=[]
     app.check_download=lambda *args:checked.append(args[-1])
     sig=app.identity(t.folder(h)/'one.mp4')
-    db.execute('insert into qb_copies values(?,?)',(h,sig))
-    db.execute('insert into qb_manifest values(?,?)',(h,json.dumps(dict(entries={'one.mp4':sig}))))
+    video=target/'movie.mp4'
+    video.write_bytes(b'published')
+    db.execute('insert into qb_copies values(?,?,?,?)',(h,sig,video.name,app.identity(video)))
+    db.execute('insert into qb_manifest values(?,?)',(h,json.dumps(dict(entries={'one.mp4':sig},subs={}))))
     task=dict(h=h)
     assert t.cleanup(task,t.row(h),target,ValueError)=='cleanup'
     assert checked==[True] and t.folder(h).exists()
     clean=t.dispatch(dict(op='poll'),None)
     assert clean['action']=='cleanup' and clean['tid']=='987'
+    t.dispatch(dict(clean,op='cleaned',deleted=False),None)
+    reject(lambda:t.cleanup(task,t.row(h),target,ValueError))
+    db.execute("update tasks set error='retry' where h=?",(h,))
+    t.retry(h)
+    db.execute("update tasks set error='' where h=?",(h,))
+    assert not t.dispatch(dict(op='poll'),None)
+    assert t.cleanup(task,t.row(h),target,ValueError)=='cleanup'
     t.dispatch(dict(clean,op='cleaned',deleted=True),None)
+    t.dispatch(dict(clean,op='cleaned',deleted=True),None)
+    video.rename(target/'old.mp4')
+    video.write_bytes(b'impostor')
+    reject(lambda:t.cleanup(task,t.row(h),target,ValueError))
+    assert (t.folder(h)/'one.mp4').exists()
+    video.unlink()
+    (target/'old.mp4').rename(video)
     assert t.cleanup(task,t.row(h),target,ValueError)=='done'
     assert not t.folder(h).exists()
     assert not t.dispatch(dict(op='poll'),None)
@@ -141,6 +157,28 @@ with tempfile.TemporaryDirectory() as d:
     assert reserve(4*2**30-sum(want.values()),want)==want
     jobs=pollmany()
     assert [j['h'] for j in jobs]==batch
+    # A slow cleanup must not starve active downloads. A changed destination
+    # subtitle after the VM receipt must preserve the entire NAS copy.
+    legacy='c'*40
+    db.execute("update tasks set phase='cleanup' where h=?",(legacy,))
+    folder=t.folder(legacy)
+    entries={file.name:app.identity(file) for file in folder.iterdir()}
+    db.execute('insert into qb_copies values(?,?,?,?)',(legacy,entries['one.mp4'],video.name,app.identity(video)))
+    db.execute('insert into qb_manifest values(?,?)',(legacy,json.dumps(dict(entries=entries,subs={'new.srt':'one.srt'}))))
+    app.file_hash=lambda file:hashlib.sha256(file.read_bytes()).digest()
+    sub=target/'new.srt'
+    sub.write_bytes(b'sub')
+    assert t.cleanup(dict(h=legacy),t.row(legacy),target,ValueError)=='cleanup'
+    pending=pollmany()
+    assert pending[0]['action']=='cleanup' and pending[1:]==jobs
+    t.dispatch(dict(pending[0],op='cleaned',deleted=True),None)
+    sub.write_bytes(b'bad')
+    reject(lambda:t.cleanup(dict(h=legacy),t.row(legacy),target,ValueError))
+    assert all((folder/name).exists() for name in entries)
+    sub.write_bytes(b'sub')
+    (folder/'one.mp4').unlink()  # Interrupted NAS cleanup.
+    assert t.cleanup(dict(h=legacy),t.row(legacy),target,ValueError)=='done'
+    print('PASS concurrent cleanup, negative ack retry, stale destination and interrupted cleanup')
     for i,j in enumerate(jobs):
         j.update(tid=str(100+i))
         t.dispatch(dict(j,op='progress',pct=1,total=2**30,received=0),None)
@@ -169,7 +207,13 @@ with tempfile.TemporaryDirectory() as d:
     old=t.row(e)['nonce']
     claim=dict(h=e,tid='37',nonce=old)
     t.dispatch(dict(claim,op='progress',pct=0),None)
-    t.dispatch(dict(claim,op='error',reason='ed2k'),None)
+    for failure in ({},{'received':False},{'received':0,'total':999}):
+        t.dispatch(dict(claim,op='error',reason='ed2k',**failure),None)
+        db.execute('update tasks set error=? where h=?',(t.row(e)['detail'],e))
+        assert not t.resubmit_ed2k(e,'37')
+        t.retry(e)
+        db.execute("update tasks set error='' where h=?",(e,))
+    t.dispatch(dict(claim,op='error',reason='ed2k',received=0,total=12410181),None)
     db.execute('update tasks set error=? where h=?',(t.row(e)['detail'],e))
     assert not t.resubmit_ed2k(e,'38')
     for col in ('received','finished'):
@@ -181,3 +225,50 @@ with tempfile.TemporaryDirectory() as d:
     reject(lambda:t.dispatch(dict(claim,op='progress',pct=0),None))
     assert not any(j['h']==e for j in pollmany())
     print('PASS explicit ED2K resubmit, stale claim, partial bytes and reservation guards')
+
+    claim.update(nonce=t.row(e)['nonce'],tid='40')
+    for received in (53,0):
+        t.dispatch(dict(claim,op='progress',pct=0,total=12410181,received=received),None)
+    def stored():return db.execute("select received from thunder_space where h=?",(e,)).fetchone()[0]
+    assert stored()==53
+    t.dispatch(dict(claim,op='progress',pct=0,received=57),None)
+    assert stored()==57
+    for n in (0,89):
+        t.dispatch(dict(claim,op='error',reason='ed2k',received=n),None)
+        assert stored()==max(57,n)
+        db.execute('update tasks set error=? where h=?',(t.row(e)['detail'],e))
+        assert not t.resubmit_ed2k(e,'40')
+        t.retry(e)
+        db.execute("update tasks set error='' where h=?",(e,))
+    print('PASS download byte high-water mark and final failure progress')
+
+    from unittest.mock import patch
+    import thunder
+    # Both old SSD routes and new direct routes must reject unowned files.
+    key='b'*40
+    t.assign(key)
+    db.execute("insert into tasks values(?,'waiting','')",(key,))
+    p=dict(h=key,tid='777',nonce=t.row(key)['nonce'])
+    t.dispatch(dict(p,op='progress',pct=100),None)
+    t.dispatch(dict(p,op='plan',files=[dict(name='new.mp4',size=MAX+4)]),None)
+    assert push(0,0,blob)['offset']==MAX
+    folder=t.folder(key)
+    part=folder/'.part-0'
+    part.rename(folder/'saved')
+    part.write_bytes(blob)
+    reject(lambda:push(0,MAX,b'end!'))
+    part.unlink()
+    (folder/'saved').rename(part)
+    db.execute("update thunder_jobs set detail='' where h=?",(key,))
+    rename=thunder.exchange
+    def race(a,b,flag):
+        b.write_bytes(b'unrelated')
+        rename(a,b,flag)
+    with patch.object(thunder,'exchange',race):
+        try:push(0,MAX,b'end!')
+        except FileExistsError:pass
+        else:raise AssertionError('replacement allowed')
+    assert (folder/'new.mp4').read_bytes()==b'unrelated'
+    assert '读写失败' in t.row(key)['detail']
+    assert part.stat().st_size==MAX+4 and not t.row(key)['ready']
+    print('PASS SSD part substitution and no-clobber publication')

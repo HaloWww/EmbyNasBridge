@@ -3,10 +3,13 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Net.Http
 [Net.ServicePointManager]::Expect100Continue=$false
 [Net.ServicePointManager]::DefaultConnectionLimit=6
-$cfg=[IO.File]::ReadAllText("$PSScriptRoot\app.js")
-$url=[regex]::Match($cfg,"(?m)^const endpoint='([^']+)';").Groups[1].Value
-$key=[regex]::Match($cfg,"(?m)^const key='([a-f0-9]{64})';").Groups[1].Value
+$script:downloads='T:\Downloads'
 if($Once -and $TestEndpoint){$url=$TestEndpoint;$key=$TestKey}
+else{
+  $cfg=[IO.File]::ReadAllText("$PSScriptRoot\app.js")
+  $url=[regex]::Match($cfg,"(?m)^const endpoint='([^']+)';").Groups[1].Value
+  $key=[regex]::Match($cfg,"(?m)^const key='([a-f0-9]{64})';").Groups[1].Value
+}
 if(!$url -or $key.Length -ne 64){throw 'Invalid configuration'}
 $handler=[Net.Http.HttpClientHandler]::new()
 $handler.UseProxy=$false
@@ -33,16 +36,17 @@ function Invoke-Bridge($p){
 # accounting for the outstanding bytes after the local file takes over.
 function Initialize-TaskFolder($id){
     # Prepare each download folder before its hold is acknowledged.
-    $folder="T:\Downloads\$id"
+    if($id -cnotmatch '^[a-f0-9]{40}\z'){throw 'Invalid directory'}
+    $folder="$script:downloads\$id"
     [void][IO.Directory]::CreateDirectory($folder)
     if([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe task directory'}
 }
 function Sync-Reservations {
   if($Once -or [DateTime]::UtcNow -lt $script:nextCapacity){return}
   $script:nextCapacity=[DateTime]::UtcNow.AddSeconds(2)
-  $dir='T:\Downloads\.bridge-space'
-  if(![IO.Directory]::Exists($dir)){[void][IO.Directory]::CreateDirectory($dir)}
-  foreach($root in 'T:\Downloads',$dir){
+  $dir="$script:downloads\.bridge-space"
+  foreach($root in $script:downloads,$dir){
+    if(![IO.Directory]::Exists($root)){[void][IO.Directory]::CreateDirectory($root)}
     if([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe reservation directory'}
   }
   $held=@{}
@@ -70,11 +74,11 @@ function Sync-Reservations {
   }
 }
 $script:nextCapacity=[DateTime]::MinValue
-function Find-Source($job,$file){
-  if($job.h -cnotmatch '^[a-f0-9]{40}$'){throw 'Invalid directory'}
-  $folder="T:\Downloads\$($job.h)"
-  $matchesFound=@()
-  foreach($path in @('T:\Downloads',$folder)){
+function Get-SourceIndex($job){
+  if($job.h -cnotmatch '^[a-f0-9]{40}\z'){throw 'Invalid directory'}
+  $folder="$script:downloads\$($job.h)"
+  $sources=[Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
+  foreach($path in @($script:downloads,$folder)){
     if(([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)){throw 'Unsafe path'}
   }
   $dirs=[Collections.Generic.Queue[string]]::new()
@@ -85,15 +89,30 @@ function Find-Source($job,$file){
       $n++
       if($n -gt 4096 -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Unsafe tree'}
       if($info -is [IO.DirectoryInfo]){$dirs.Enqueue($info.FullName);continue}
-      if($info.Name -eq $file.original -and $info.Length -eq $file.size){$matchesFound+=$info}
+      $id=$info.Name+':'+$info.Length
+      if($sources.ContainsKey($id)){$sources[$id]=$null}
+      else{$sources[$id]=$info}
     }
   }
-  if($matchesFound.Count -ne 1){throw 'Ambiguous source'}
-  return $matchesFound[0]
+  return $sources
+}
+function Find-Source($sources,$file){
+  $info=$sources[$file.original+':'+$file.size]
+  if(!$info){throw 'Ambiguous source'}
+  # Re-check the selected path before opening. Parent directories may
+  # have changed while an earlier file in the same job was in flight.
+  $path=$info.FullName
+  while($path){
+    if([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe path'}
+    if($path -eq $script:downloads){return $info}
+    $path=[IO.Path]::GetDirectoryName($path)
+  }
+  throw 'Outside download root'
 }
 function Send-FileJob($job){
   $p=@{h=$job.h;tid=$job.tid;nonce=$job.nonce;lease=$job.lease;batch=$true}
   $q=Invoke-Bridge ($p+@{op='next'})
+  if(!$q.done){$sources=Get-SourceIndex $job}
   $clock=[Diagnostics.Stopwatch]::StartNew()
   $readMs=0;$hashMs=0;$sent=0L
   $queue=[Collections.Queue]::new()
@@ -101,8 +120,10 @@ function Send-FileJob($job){
   try{
     while(!$q.done){
       $idx=$q.index
+      if(($idx -isnot [int] -and $idx -isnot [long]) -or $idx -lt 0 -or $idx -ge $job.files.Count){throw 'Invalid file index'}
       $file=$job.files[$idx]
-      $info=Find-Source $job $file
+      if(($q.offset -isnot [int] -and $q.offset -isnot [long]) -or $q.offset -lt 0 -or $q.offset -ge $file.size){throw 'Invalid file offset'}
+      $info=Find-Source $sources $file
       $stream=[IO.FileStream]::new($info.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read,1048576,[IO.FileOptions]::SequentialScan)
       try{
         if($stream.Length -ne $file.size){throw 'Size changed'}
@@ -113,14 +134,14 @@ function Send-FileJob($job){
           if($queue.Count -eq 3 -or $pos -eq $stream.Length){
             $entry=$queue.Dequeue()
             try{$q=Receive-Reply $entry.task}finally{$entry.body.Dispose()}
-            if($entry.end -lt $stream.Length -and ($q.index -ne $idx -or $q.offset -ne $entry.end)){throw 'Invalid reply'}
+            if($entry.end -lt $stream.Length -and ($q.done -or $q.index -ne $idx -or $q.offset -ne $entry.end)){throw 'Invalid reply'}
             continue
           }
           if(!$Once -and [DateTime]::UtcNow -ge $script:nextCapacity){
             try{Sync-Reservations}catch{[Console]::Error.WriteLine('Reservation check: '+$_.Exception.Message)}
           }
           $len=[int][Math]::Min([long]33554432,($stream.Length-$pos))
-          if(!$buffers.ContainsKey($slot)){$buffers[$slot]=[byte[]]::new(33554432+2048)}
+          if(!$buffers.ContainsKey($slot) -or $buffers[$slot].Length -lt $len+2048){$buffers[$slot]=[byte[]]::new($len+2048)}
           $buf=$buffers[$slot]
           $slot=($slot+1)%3
           $at=$clock.ElapsedMilliseconds
@@ -138,14 +159,17 @@ function Send-FileJob($job){
           $header.CopyTo($buf,2048-$header.Length)
           $body=[Net.Http.ByteArrayContent]::new($buf,(2048-$header.Length),($len+$header.Length))
           $pos+=$len;$sent+=$len
-          $queue.Enqueue(@{body=$body;task=$client.PostAsync($url,$body);end=$pos})
+          try{$queue.Enqueue(@{body=$body;task=$client.PostAsync($url,$body);end=$pos})}
+          catch{$body.Dispose();throw}
         }
       }finally{$stream.Dispose()}
       if(!$q.done -and $q.index -le $idx){throw 'Missing file acknowledgement'}
     }
     "bytes=$sent elapsed_ms=$($clock.ElapsedMilliseconds) read_ms=$readMs hash_ms=$hashMs"
   }finally{
-    foreach($entry in $queue){try{$entry.task.Wait()}catch{}finally{$entry.body.Dispose()}}
+    foreach($entry in $queue){
+      try{$entry.task.GetAwaiter().GetResult().Dispose()}catch{}finally{$entry.body.Dispose()}
+    }
   }
 }
 do{

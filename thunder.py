@@ -1,13 +1,21 @@
 """Authenticated pull queue for one local Thunder desktop agent."""
-import hashlib,hmac,json,os,re,secrets,shutil,threading,time
+import ctypes,hashlib,hmac,json,os,re,secrets,shutil,stat,threading,time
 from pathlib import Path
 
 MAX=4*1024**2
 BATCH=8*MAX
 VIDEO={'.mp4','.mkv','.avi','.mov','.wmv','.ts','.m4v','.webm'}
 SUB={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
+EMPTY_ED2K='错误：迅雷报告 ED2K 下载失败，已确认下载量为 0 字节'
 def require(ok):
     if not ok:raise ValueError('invalid request')
+
+def exchange(a,b,flag=2,dir_fd=-100):
+    if os.name=='nt' and flag==1 and dir_fd==-100:
+        return os.rename(a,b)  # Windows rename already rejects an existing target.
+    fn=ctypes.CDLL(None,use_errno=True).renameat2
+    if fn(dir_fd,os.fsencode(a),dir_fd,os.fsencode(b),flag):
+        raise OSError(ctypes.get_errno(),'renameat2')
 
 class Thunder:
     def __init__(self,app,env):
@@ -47,10 +55,10 @@ class Thunder:
         return db.execute("""SELECT j.tid FROM thunder_jobs j JOIN tasks t USING(h)
             JOIN thunder_source s USING(h) JOIN thunder_space d USING(h)
             WHERE j.h=? AND t.phase='waiting' AND t.error=j.detail
-            AND j.detail LIKE '错误：迅雷报告 ED2K 下载失败%' AND s.uri LIKE 'ed2k://%'
+            AND j.detail=? AND s.uri LIKE 'ed2k://%'
             AND j.tid!='' AND j.files='' AND j.ready=0 AND j.pct=0
             AND d.received=0 AND d.finished=0 AND s.authorized=0 AND s.ack=0
-            AND NOT EXISTS (SELECT 1 FROM thunder_parts WHERE h=j.h)""",(h,)).fetchone()
+            AND NOT EXISTS (SELECT 1 FROM thunder_parts WHERE h=j.h)""",(h,EMPTY_ED2K)).fetchone()
 
     def resubmit_ed2k(self,h,tid):
         db=self.app.db
@@ -110,16 +118,23 @@ class Thunder:
         return root
 
     @staticmethod
-    def signature(path):
-        st=path.lstat()
-        require(path.is_file() and not path.is_symlink() and st.st_nlink==1)
+    def stat_signature(st):
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink==1)
         return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'
+
+    @staticmethod
+    def signature(path):
+        return Thunder.stat_signature(path.lstat())
 
     def verify_part(self,h,path,index):
         record=self.app.db.execute('SELECT sig FROM thunder_parts WHERE h=? AND idx=?',(h,index)).fetchone()
-        if (record[0] if record else None)!=(self.signature(path) if path.exists() else None):
-            self.app.db.execute("UPDATE thunder_jobs SET detail='错误：目标盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
-            raise ValueError('changed partial file')
+        try:
+            sig=self.signature(path) if path.exists() or path.is_symlink() else None
+            require((record[0] if record else None)==sig)
+            return sig
+        except (OSError,ValueError):
+            self.app.db.execute("UPDATE thunder_jobs SET detail='错误：接收盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
+            raise ValueError('changed partial file') from None
 
     def download(self,t,row,stop):
         if not row['ready']:
@@ -134,12 +149,14 @@ class Thunder:
             return None
         folder=self.folder(t['h'])
         files=json.loads(row['files'])
-        if self.direct(t['h']):
+        # Completed legacy SSD jobs predate part signatures. Their existing
+        # manifest still gates cleanup. Never resume an unsigned partial file.
+        if self.direct(t['h']) or self.app.db.execute('SELECT 1 FROM thunder_parts WHERE h=?',(t['h'],)).fetchone():
             for i,item in enumerate(files):
                 path=folder/item['name']
-                if not path.is_file():raise stop('目标盘接收文件丢失，已保留迅雷副本')
+                if not path.is_file():raise stop('接收文件丢失，已保留迅雷副本')
                 try:self.verify_part(t['h'],path,i)
-                except ValueError:raise stop('目标盘接收文件变化，已保留迅雷副本')
+                except ValueError:raise stop('接收文件变化，已保留迅雷副本')
         video=folder/next(f['name'] for f in files if Path(f['name']).suffix.lower() in VIDEO)
         self.app.qb_bundle=self.app.download_inventory(t,folder,video,files)
         return video
@@ -167,10 +184,24 @@ class Thunder:
             return 'cleanup'
         if src['ack']!=1:raise stop('迅雷任务身份或文件不符，已保留副本')
         if folder.exists():
+            # The receipt may have arrived minutes after the first verification.
+            # Validate all remaining copies before unlinking even the first one.
+            movie=dest/proof['name']
+            if (movie.parent!=dest or movie.resolve()!=movie or not movie.is_file()
+                    or self.app.identity(movie)!=proof['identity']):
+                raise stop('入库视频已变化，保留 NAS 下载副本')
             for item in folder.iterdir():
                 if (item.is_symlink() or not item.is_file() or
                         bundle['entries'].get(item.name)!=self.app.identity(item)):
                     raise stop('NAS 下载副本变化，停止清理')
+            for out,name in bundle['subs'].items():
+                path=folder/name
+                sub=dest/out
+                if path.parent!=folder or name not in bundle['entries'] or sub.parent!=dest:
+                    raise stop('字幕清单不匹配，保留 NAS 下载副本')
+                if path.exists() and (sub.is_symlink() or not sub.is_file()
+                        or self.app.file_hash(sub)!=self.app.file_hash(path)):
+                    raise stop('入库字幕已变化，保留 NAS 下载副本')
             for name,sig in bundle['entries'].items():
                 path=folder/name
                 if path.parent!=folder or path.is_symlink():raise stop('副本路径不安全')
@@ -180,6 +211,15 @@ class Thunder:
             folder.rmdir()
         return 'done'
 
+    def retry(self,h):
+        db=self.app.db
+        with self.lock:
+            db.execute("""UPDATE thunder_jobs SET detail='' WHERE h=? AND ready=0 AND detail LIKE '错误%'
+                AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND (phase='cancelled' OR (phase='waiting' AND error!='')))""",(h,h))
+            # Never reuse a previous deletion permit. A positive acknowledgement
+            # survives retries so that NAS cleanup can resume without deleting twice.
+            db.execute("""UPDATE thunder_source SET ack=0,authorized=0 WHERE h=? AND ack IN (-1,0)
+                AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error!='')""",(h,h))
 
     def reservations(self,p,now):
         db=self.app.db
@@ -229,7 +269,7 @@ class Thunder:
             h,self.offer=self.offer,None
             if not h:return {}
             row=self.row(h)
-            if not row or row['ready'] or not db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone():return {}
+            if not row or row['ready'] or row['detail'].startswith('错误') or not row['files'] or not db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone():return {}
             token=secrets.token_hex(16)
             self.leases[h]=(token,now+45)
             return dict(h=h,nonce=row['nonce'],tid=row['tid'],files=json.loads(row['files']),lease=token)
@@ -238,31 +278,37 @@ class Thunder:
             require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
             return dict(verified=True)
         if p['op']=='poll':
+            many=p.get('many') is True
+            jobs=[]
+            stamp=int(time.time())
             pending=db.execute('''SELECT j.* FROM thunder_jobs j JOIN tasks t USING(h)
                 JOIN thunder_source s USING(h) WHERE t.phase='cleanup' AND t.error=''
-                AND s.ack IN (0,2) AND j.ready=1 AND s.authorized BETWEEN ? AND ? LIMIT 1''',
-                (int(time.time())-45,int(time.time()))).fetchone()
-            if pending:
-                return dict(action='cleanup',h=pending['h'],nonce=pending['nonce'],
-                            tid=pending['tid'],files=json.loads(pending['files']))
+                AND s.ack IN (0,2) AND j.ready=1 AND s.authorized BETWEEN ? AND ? ORDER BY t.rowid''',
+                (stamp-45,stamp))
+            for item in pending:
+                jobs.append(dict(action='cleanup',h=item['h'],nonce=item['nonce'],
+                                 tid=item['tid'],files=json.loads(item['files'])))
+                if not many:return jobs[0]
             rows=db.execute('''SELECT j.*,s.uri FROM thunder_jobs j JOIN tasks t USING(h)
                 LEFT JOIN thunder_source s USING(h)
                 WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND j.detail NOT LIKE '错误%'
                 ORDER BY t.rowid''').fetchall()
-            jobs=[]
             for row in rows:
-                if not row['tid'] and p.get('many') is True:
+                if not row['tid'] and many:
                     if self.hold_time is None or now-self.hold_time>12:
-                        db.execute("UPDATE thunder_jobs SET detail='等待迅雷磁盘预留程序上线' WHERE h=?",(row['h'],))
+                        if row['detail']!='等待迅雷磁盘预留程序上线':
+                            db.execute("UPDATE thunder_jobs SET detail='等待迅雷磁盘预留程序上线' WHERE h=?",(row['h'],))
                         continue
                     if row['h'] not in self.holds:continue
                 jobs.append(dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri']))
-            if p.get('many') is True:return dict(jobs=jobs)
+            if many:return dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']
         row=self.row(h)
         if p['op']=='cleaned':
             require(row and row['ready'] and p['tid']==row['tid'] and p['nonce']==row['nonce'])
+            if p.get('deleted') is True and db.execute("SELECT 1 FROM thunder_source WHERE h=? AND ack=1",(h,)).fetchone():
+                return {}
             require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error=''",(h,)).fetchone())
             require(db.execute('UPDATE thunder_source SET ack=? WHERE h=? AND authorized>0 AND ack IN (0,2)',
                         (1 if p.get('deleted') is True else -1,h)).rowcount==1)
@@ -275,13 +321,25 @@ class Thunder:
         if p['op']=='error':
             # Do not copy arbitrary client messages or resource URLs into the panel.
             reason=p.get('reason')
+            received=p.get('received')
+            known=type(received)==int and 0<=received<2**50
+            if known and received:
+                db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
             messages={'ed2k':'迅雷报告 ED2K 下载失败，请检查迅雷中的任务详情',
                       'torrent':'迅雷报告磁力下载失败，请检查迅雷中的任务详情',
+                      'missing':'迅雷任务已不存在或编号已变化，请核对原任务',
+                      'detail':'连续无法读取迅雷任务详情，请检查迅雷后重试',
+                      'transfer':'连续回传失败，请检查下载文件、接收盘空间和网络后重试',
                       'path':'迅雷下载路径与任务目录不符，已停止回传',
                       'files':'未找到唯一可回传的完整主视频，请检查文件列表',
                       'storage':'迅雷无法创建下载目录，请检查下载盘空间和目录权限',
                       'pending':'迅雷创建结果未确认，请检查任务是否存在，避免重复下载'}
             msg=messages.get(reason if isinstance(reason,str) else '', '迅雷任务异常或文件不明确，请核对后重试')
+            if reason=='ed2k' and row['tid'] and known and received==0:
+                src=db.execute('SELECT uri,received FROM thunder_source JOIN thunder_space USING(h) WHERE h=?',(h,)).fetchone()
+                if (src and src['uri'] and src['received']==0 and row['pct']==0 and
+                        p.get('total') in (None,0,int(src['uri'].split('|')[3]))):
+                    msg=EMPTY_ED2K.removeprefix('错误：')
             db.execute("UPDATE thunder_jobs SET detail=? WHERE h=?",('错误：'+msg,h))
             self.app.wake.set()
             return {}
@@ -290,8 +348,10 @@ class Thunder:
             if row['files']:return {}
             total,received=p.get('total'),p.get('received')
             if type(total)==int and 0<total<2**50 and type(received)==int and 0<=received<=total:
-                db.execute('UPDATE thunder_space SET estimate=?,received=? WHERE h=? AND (estimate!=? OR received!=?)',
+                db.execute('UPDATE thunder_space SET estimate=?,received=MAX(received,?) WHERE h=? AND (estimate!=? OR received<?)',
                            (total,received,h,total,received))
+            elif type(received)==int and 0<received<2**50:
+                db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
             pct=max(0,min(100,int(p['pct'])))
             if row['tid']!=tid or row['pct']!=pct or row['detail']!='迅雷下载中':
                 db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
@@ -321,6 +381,18 @@ class Thunder:
         elif lease:
             require(p['op']=='plan')
             return dict(native=True,pct=row['pct'])
+        try:
+            return self.receive(p,data,row,now,received_digest)
+        except OSError:
+            # A real storage failure is not a network retry. Pause this claim
+            # so it cannot block all other completed downloads indefinitely.
+            db.execute("UPDATE thunder_jobs SET detail='错误：接收盘读写失败或已有同名文件，保留迅雷副本' WHERE h=? AND ready=0",(h,))
+            self.app.wake.set()
+            raise
+
+    def receive(self,p,data,row,now,received_digest):
+        h=row['h']
+        db=self.app.db
         folder=self.folder(h)
         direct=bool(self.direct(h))
         disk=folder.parent if direct else self.app.ssd
@@ -384,13 +456,13 @@ class Thunder:
             dest=folder/f['name']
             require(not dest.is_symlink())
             if dest.exists():
-                require(dest.is_file() and dest.stat().st_size==f['size'])
-                if direct:self.verify_part(h,dest,i)
+                self.verify_part(h,dest,i)
+                require(dest.stat().st_size==f['size'])
                 pos+=f['size']
                 continue
             temp=folder/('.part-'+str(i))
             require(not temp.is_symlink())
-            if direct:self.verify_part(h,temp,i)
+            prior=self.verify_part(h,temp,i)
             offset=temp.stat().st_size if temp.exists() else 0
             require(offset<=f['size'])
             if data:
@@ -404,12 +476,19 @@ class Thunder:
                     return os.open(path,flags|getattr(os,'O_NOFOLLOW',0),0o600)
                 with open(temp,'ab' if offset else 'xb',opener=safe_open) as w:
                     st=os.fstat(w.fileno())
-                    require(st.st_nlink==1 and st.st_size==offset and os.path.samestat(st,temp.lstat()))
+                    require(st.st_size==offset and os.path.samestat(st,temp.lstat()))
+                    require(self.stat_signature(st)==prior if offset else st.st_nlink==1)
                     require(w.write(data)==len(data))
                     w.flush()
                     os.fsync(w.fileno())
-                if direct:
-                    db.execute('INSERT OR REPLACE INTO thunder_parts VALUES(?,?,?)',(h,i,self.signature(temp)))
+                    st=os.fstat(w.fileno())
+                    require(st.st_size==offset+len(data))
+                # Windows may finalize timestamps only after the handle closes.
+                final=temp.lstat()
+                require(os.path.samestat(st,final) and st.st_size==final.st_size)
+                sig=self.stat_signature(final)
+                if os.name!='nt':require(sig==self.stat_signature(st))
+                db.execute('INSERT OR REPLACE INTO thunder_parts VALUES(?,?,?)',(h,i,sig))
                 offset+=len(data)
                 data=None
                 pct=(pos+offset)*100//total
@@ -419,7 +498,8 @@ class Thunder:
                 if limit==BATCH:
                     response.update(batchSize=min(BATCH,f['size']-offset),window=3)
                 return response
-            os.rename(temp,dest)
+            exchange(temp,dest,1)
+            self.verify_part(h,dest,i)
             pos+=offset
         require(not data)
         if direct:
