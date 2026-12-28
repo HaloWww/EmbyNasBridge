@@ -20,7 +20,13 @@ async function run(type){
   if(jq){
     items.push(row('[javdb.com]JQJ-016-LTX-无水印','d'));
     items[2].innerText='JQJ-016-LTX-无水印 高清 4.80GB';
-    if(type==='jqrowmultiple')items.push(row(code+'-LTX-4K','c'));
+    if(type==='jqrowmultiple'||type==='jqrowcancel')items.push(row(code+'-LTX-4K','c'));
+    if(type==='jqrowduplicate')items.push(row(code+'-LTX','D'));
+    if(type==='jqrowhidden'){
+      items[2].getClientRects=()=>[];
+      items[2].innerText='';
+      items[2].querySelector=q=>({textContent:q==='.name'?'JQJ-016-LTX-无水印':'4.80GB'});
+    }
   }
   if(fc){
     for(const [i,name] of ['avfan08.com@FC2PPV-4901244_iris2.mp4','FC2PPV-4901244_SP_iris2.mp4',
@@ -38,6 +44,7 @@ async function run(type){
     choice(ed,code+'0-LTX'),choice(ed.replace('-LTX','-LTX-4K').replace('1'.repeat(32),'2'.repeat(32)))];
   let copyListener,prevented=false,unsafeClicks=0;
   for(const item of items)item.after=b=>item.button=b;
+  const late=['jqrowlate','jqrowpending','jqrowafter'].includes(type)?items.pop():null;
   const el=tag=>({tag,style:{},click(){launched=this.href},contains:()=>false,setAttribute(){},children:[],append(...a){this.children.push(...a)},prepend(...a){this.children.unshift(...a)},remove(){this.isConnected=false},isConnected:true});
   const event={isTrusted:true,preventDefault(){},stopPropagation(){}};
   const write=()=>{throw Error('unexpected clipboard write')};
@@ -51,6 +58,7 @@ async function run(type){
         assert(!r.headers?.Authorization&&!r.data);
         assert.equal(r.redirect,'error');
         if(type==='timeout')return r.ontimeout();
+        if(type==='jqrowpending'){items.push(late);sync()}
         const status=type==='503'?503:type==='blocked'?403:type==='404'?404:200;
         return r.onload({status,finalUrl:r.url,responseText:type.startsWith('page')?'ED2K':'mock'});
       }
@@ -74,7 +82,7 @@ async function run(type){
       if(type==='submitconflictpath')ctx.location.pathname='/v/other';
       if(type==='submitconflictserver')data.url='http://localhost:8766';
       if(type==='submitconflicttoken')data.token='z'.repeat(32);
-      return type.startsWith('submitconflict')?'1':'2';
+      return type==='jqrowcancel'?null:type.startsWith('submitconflict')?'1':'2';
     },
     document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
       querySelectorAll:q=>{reads++;if(q.includes('magnet:'))return items;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.fail(q)},createElement:tag=>tag==='template'?{content:{
@@ -119,23 +127,41 @@ async function run(type){
     return;
   }
   if(jq){
-    assert.match(items[2].button.textContent,/LTX/);
-    if(type==='jqrowmultiple'){
-      assert.equal(active().length,1);assert(!active()[0].textContent.includes('本页'));return;
+    const quick=active()[0];
+    assert.equal(active().length,1);
+    if(type==='jqrowlate')items.push(late); // Click before any DOM observer notification.
+    else if(late){
+      await quick.onclick(event);
+      assert.equal(direct,1);assert.equal(calls.length,1);
+      if(type==='jqrowafter'){
+        assert.match(ltx.textContent,/HTTP 200.*未包含/);
+        items.push(late);sync();
+      }
+      assert.equal(active().length,1);
+      assert(!ltx.textContent.includes('HTTP 200'));
     }
-    const quick=active()[0];assert.match(quick.textContent,/本页 LTX/);
-    assert.match(active()[1].textContent,/LTXLib/);
+    if(type!=='jqrowlate'){
+      assert.match(items[2].button.textContent,/LTX/);
+      assert.match(quick.textContent,/本页 LTX/);
+    }
+    if(type==='jqrowmultiple'||type==='jqrowcancel'){
+      await quick.onclick(event);
+      assert.equal(prompts.length,1);assert.equal(direct,0);
+      if(type==='jqrowcancel'){assert.equal(calls.length,1);assert(!quick.disabled);return}
+      assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+'c'.repeat(40));return;
+    }
     if(type==='jqrowstale'){
       items[2].href=items[0].href;await quick.onclick(event);sync();
-      assert(!quick.isConnected);assert.equal(calls.length,1);return;
+      assert(quick.disabled);assert.equal(calls.length,1);assert.equal(direct,0);return;
     }
     const plain=type==='jqrowplain';
     await (plain?items[0].button:type==='jqrowinline'?items[2].button:quick).onclick(event);
     assert.equal(calls.length,2);
+    assert.equal(prompts.length,0);
     assert.equal(calls[1].body.src,plain?'JavDB':'LTX');
     assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+(plain?'a':'d').repeat(40));
     if(!plain)assert.equal(calls[1].body.sizeBytes,Math.ceil(4.8*1024**3));
-    assert.equal(direct,0);assert.equal(opened,0);
+    assert.equal(direct,['jqrowpending','jqrowafter'].includes(type)?1:0);assert.equal(opened,0);
     console.log('PASS JavDB local LTX and ordinary magnets stay separate',type);
     return;
   }
@@ -405,7 +431,8 @@ function testLinkHelpers(){
   testLinkHelpers();
   await testNasBoundary();
   await testSubmissionStatus();
-  for(const k of ['fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple'])await run(k);
+  for(const k of ['fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
+    'jqrowcancel','jqrowduplicate','jqrowhidden','jqrowlate','jqrowpending','jqrowafter'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
