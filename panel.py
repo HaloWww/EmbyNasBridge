@@ -3,11 +3,11 @@ import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
-fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_NORMAL_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB REMOVE_QB_AFTER_IMPORT ALLOW_SHARED_DEVICE".split()
-hidden=set("TOKEN PANEL_KEY EMBY_KEY QB_PASSWORD JAVDB_COOKIE".split())
+fields="BIND PORT TOKEN PANEL_KEY EMBY EMBY_KEY EMBY_LIBRARY EMBY_FOLDER_ID JAVDB_COOKIE PROBE_HOURS CACHE_DAYS STATE SSD SCRATCH LIBRARY WATCH_DIR WATCH_NORMAL_DIR WATCH_INTERVAL WATCH_STABLE WATCH_LTX LTX_REPLACE MAX_DOWNLOADS POLL SSD_RESERVE_GIB RESERVE_GIB ALLOW_SHARED_DEVICE".split()
+hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
-defaults=dict(THUNDER_FIRST='yes',WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",REMOVE_QB_AFTER_IMPORT="no",QB_LOCAL="no",ALLOW_SHARED_DEVICE="no")
-paths=set("SSD SCRATCH LIBRARY STATE QB_SSD EMBY_LIBRARY".split())
+defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
+paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -16,6 +16,8 @@ def load(env):
             raise RuntimeError("Unsafe settings permissions")
         values=json.loads(path.read_text())
         values.pop('STAGE',None)  # legacy path; old backups are never removed
+        for obsolete in 'QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD REMOVE_QB_AFTER_IMPORT'.split():
+            values.pop(obsolete,None)
         if not set(values)<=set(fields): raise RuntimeError('Invalid settings keys')
         env.update(values)
     return path
@@ -47,7 +49,7 @@ def audit(app,detail):
     app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
 
 def audit_delta(app,before,delta):
-    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE','THUNDER_FIRST','QB_LOCAL'}
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'}
     parts=[]
     for key,value in sorted(delta.items()):
         if key in visible:parts.append(f'{key}: {before[key]} → {value}')
@@ -109,7 +111,7 @@ def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('WATCH_LTX','LTX_REPLACE','THUNDER_FIRST','QB_LOCAL','REMOVE_QB_AFTER_IMPORT','ALLOW_SHARED_DEVICE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')
@@ -118,7 +120,7 @@ def validate(c,changes,Stop):
     for k in paths|{k for k in ('WATCH_DIR','WATCH_NORMAL_DIR') if c[k]}:
         if not c[k].startswith('/') or '..' in Path(c[k]).parts or c[k].strip('/')=='':
             raise Stop(k+' 需要专用绝对路径')
-    for k,secret in [('QB','QB_PASSWORD'),('EMBY','EMBY_KEY')]:
+    for k,secret in [('EMBY','EMBY_KEY')]:
         u=urlsplit(c[k])
         if u.scheme not in ('http','https') or not u.hostname or u.username or u.query or u.fragment:
             raise Stop(k+' URL 无效')
@@ -127,13 +129,10 @@ def validate(c,changes,Stop):
         except ValueError:raise Stop(k+' 端口无效')
         if k in changes and secret not in changes and c[secret]:
             raise Stop('修改服务地址须重新输入对应密钥或密码')
-    if c['QB_LOCAL']=='yes':
-        if urlsplit(c['QB']).hostname not in ('127.0.0.1','::1'):raise Stop('本地免登录只允许回环地址')
-    elif not c['QB_USER'] or not c['QB_PASSWORD']:raise Stop('请填写 qB 账号及密码')
     if not c['EMBY_KEY'] or (c['EMBY_FOLDER_ID'] and not c['EMBY_FOLDER_ID'].isascii()) or not re.fullmatch('[0-9]*',c['EMBY_FOLDER_ID']):
         raise Stop('Emby 密钥或目录 ID 无效')
     if not re.fullmatch(r'[a-zA-Z0-9_-]{32,256}',c['TOKEN']):raise Stop('API 令牌需要 32–256 位字母、数字、下划线或短横线')
-    if len(c['PANEL_KEY'])<12 or c['PANEL_KEY'] in (c['TOKEN'],c['EMBY_KEY'],c['QB_PASSWORD']): raise Stop('面板密码至少 12 位且不得与 API 令牌相同')
+    if len(c['PANEL_KEY'])<12 or c['PANEL_KEY'] in (c['TOKEN'],c['EMBY_KEY']): raise Stop('面板密码至少 12 位且不得与 API 令牌相同')
 
 def persist(app,candidate):
     with tempfile.NamedTemporaryFile('w',dir=app.settings.parent,delete=False) as out:
@@ -174,7 +173,7 @@ def update_locked(server,p,env,Stop):
         return view(app,env)
     newserver=db=lock=None
     try:
-        if (paths|{'QB','EMBY','EMBY_FOLDER_ID','REMOVE_QB_AFTER_IMPORT'}) & delta.keys():
+        if (paths|{'EMBY','EMBY_FOLDER_ID'}) & delta.keys():
             if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
                 raise Stop('请先完成或取消未结束任务，再变更存储、地址或清理策略')
         if {'WATCH_DIR','WATCH_NORMAL_DIR'} & delta.keys() and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
@@ -198,10 +197,9 @@ def update_locked(server,p,env,Stop):
             app.db.close();app.lock.close()
             app.db,app.lock=db,lock
             db=lock=None
-        app.q.cookies.clear();app.e.cookies.clear()
+        app.e.cookies.clear()
         app.e.headers['X-Emby-Token']=candidate['EMBY_KEY']
         app.storage_due=0
-        app.login_at=0
         app.catalog_until=0
         app.check_after=0
         if delta.get('WATCH_LTX')=='yes':app.recheck(as_ltx=True)

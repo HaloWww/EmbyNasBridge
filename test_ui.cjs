@@ -239,7 +239,7 @@ async function run(type){
   if(type.startsWith('page')){
     assert.equal(calls.length,beforeLookup);
     assert(active().some(b=>b.textContent==='改用网页获取'));
-    assert(!active().some(b=>b.textContent.includes('虚拟机迅雷')));
+    assert(!active().some(b=>b.textContent.startsWith('发送到虚拟机迅雷')));
     assert.match(ltx.textContent,/LTXLib HTTP 200/);
     console.log('PASS no JavDB substitution when LTXLib has no address',type);return;
   }
@@ -257,28 +257,12 @@ async function run(type){
   if(type==='copyfallbacked'){assert(prevented);assert.equal(copyListener,null)}
   if(type==='ed'||type==='copyed'||type==='copyfallbacked'){
     assert.match(ltx.textContent,/ED2K/);
-    const button=active()[1];
-    assert.match(button.textContent,/迅雷/);assert.equal(button.title,code+'-LTX.mp4');
-    assert.equal(button.tag,'a');
-    assert.throws(()=>new URL(ed),{code:'ERR_INVALID_URL'});
-    const ready=new URL(button.href);
-    assert.equal(ready.protocol,'thunder:');
-    assert.equal(Buffer.from(ready.href.slice('thunder://'.length),'base64').toString(),'AA'+ed+'ZZ');
-    let blocked=0;
-    const guard={...event,preventDefault(){blocked++}};
-    button.onclick({...guard,isTrusted:false});assert.equal(blocked,1);
-    button.onclick(guard);assert.equal(blocked,1); // inspect handler only, no navigation in the VM
-    assert.equal(prompts.length,0);
-    await active()[2].onclick(event);
-    const remote=active()[0];assert.match(remote.textContent,/发送到虚拟机迅雷/);
-    await remote.onclick(event);assert.equal(calls.at(-1).body.ed2k,ed);
-    assert.equal(active().length,1,'do not leave alternative download actions enabled');
-    assert(calls.at(-1).path.endsWith('/add'));assert.equal(calls.at(-1).body.code,code);assert.equal(calls.at(-1).body.src,'LTX');
-    assert.equal(prompts[0][1],ed);
-    marked=false;watch();button.onclick(guard);
-    assert.equal(blocked,2);assert(!button.isConnected);
-    assert.equal(launched,'');assert.equal(calls.length,beforeLookup+1);
-    console.log('PASS SONE-892: native thunder URL roundtrip, stale/synthetic click guard, copy fallback, no launch',type);return;
+    assert.equal(active().length,1);
+    assert.equal(calls.at(-1).body.ed2k,ed);
+    assert.equal(calls.at(-1).body.src,'LTX');
+    assert.equal(launched,'');assert.equal(prompts.length,0);
+    assert.equal(calls.length,beforeLookup+1);
+    console.log('PASS ED2K single NAS submission, no local launch',type);return;
   }
   if(type==='503')assert.match(ltx.textContent,/有版本.*503/);
   if(type==='blocked')assert(ltx.textContent.includes('访问受限'));

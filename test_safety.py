@@ -16,7 +16,7 @@ def fixture():
   keys=['STATE','SSD','LIBRARY','SCRATCH','WATCH_DIR','WATCH_NORMAL_DIR']
   for n in keys:(root/n).mkdir()
   settings={n:str(root/n) for n in keys}
-  settings.update(EMBY_KEY='fake',EMBY='http://127.0.0.1:1',ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY=str(root/'LIBRARY'),QB_SSD='/downloads',QB='http://127.0.0.1:1',RESERVE_GIB='0',REMOVE_QB_AFTER_IMPORT='yes',LTX_REPLACE='yes',WATCH_LTX='yes',WATCH_STABLE='10')
+  settings.update(EMBY_KEY='fake',EMBY='http://127.0.0.1:1',ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY=str(root/'LIBRARY'),RESERVE_GIB='0',LTX_REPLACE='yes',WATCH_LTX='yes',WATCH_STABLE='10')
   with patch.dict(os.environ,settings,clear=True),patch('bridge.remote',side_effect=AssertionError('network prohibited')):
    b=Bridge()
    b.next_scan=b.check_after=b.next_prune=b.next_probe=10**12
@@ -92,38 +92,39 @@ def overwrite(fault):
 for mode in ('swap','split','404','post','restart'):overwrite(mode)
 for suffix in ['-1','-2','.CD.1','-CD_1','-part-2',' disc 01']:
  assert not mod.filename_code('TEST-123'+suffix)
-# Files from completed qB job, exact id, wrong id in name; API stub records delete request only.
+# Completed VM task. Unknown files block cleanup even after indexing.
 with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
- h='a'*40;folder=b.ssd/h;folder.mkdir()
+ h='a'*40;folder=b.thunder.folder(h);folder.mkdir(parents=True)
  video=folder/'OTHER-987.mp4';video.write_bytes(b'other movie')
  sub=folder/'OTHER-987.srt';sub.write_bytes(b'subtitle')
  b.db.execute("insert into tasks values(?, 'TEST-123','JavDB','new','waiting','')",(h,))
- b.login=Mock();b.initial_hits=Mock(return_value=[])
- deletes=[]
- def qb(path,data=None,**kw):
-  if path=='torrents/files':return response([dict(name=f.name,size=f.stat().st_size,progress=1) for f in (video,sub)])
-  if path=='torrents/info':return response([dict(hash=h,save_path='/downloads/'+h,tags='nasbridge',progress=1,state='stalledUP')])
-  assert path=='torrents/delete'
-  deletes.append(data['deleteFiles'])
- b.qb=qb
+ b.thunder.key='k'*64
+ b.thunder.assign(h)
+ b.initial_hits=Mock(return_value=[])
+ def complete():
+  files=[dict(name=f.name,size=f.stat().st_size,progress=1) for f in (video,sub)]
+  b.db.execute("update thunder_jobs set tid='1',files=?,ready=1 where h=?",(json.dumps(files),h))
+ complete()
  b.cycle()
 
- assert '番号' in task(b)['error'] and not deletes and video.exists(),task(b)
+ assert '番号' in task(b)['error'] and video.exists(),task(b)
  video=video.rename(folder/'TEST-123.mp4')
  sub=sub.rename(folder/'TEST-123.chs.srt')
+ complete()
  b.db.execute("update tasks set error=''")
  b.cycle()
+ assert not task(b)['error'],task(b)
  more=b.lib/'TEST-123';final=more/'TEST-123.mp4'
  assert final.read_bytes()==video.read_bytes()
 
  assert (more/'TEST-123.zh-Hans.srt').read_bytes()==sub.read_bytes()
  extra=folder/'unlisted.txt';extra.touch()
  indexed(b,final);b.cycle();b.cycle()
- assert not deletes and task(b)['error']
+ assert task(b)['error'] and not b.db.execute('select authorized from thunder_source').fetchone()[0]
  extra.unlink();b.db.execute("update tasks set error=''")
  b.cycle()
- assert deletes==['true'],task(b)
- print('PASS wrong qB code blocked; subtitles verified; unknown file blocks cleanup')
+ assert b.db.execute('select authorized from thunder_source').fetchone()[0]>0,task(b)
+ print('PASS wrong VM code blocked; subtitles verified; unknown file blocks cleanup')
 with fixture() as (root,b):
  # Temporary outage while an early 4K candidate is indexed; unexpired empty catalog.
  path=root/'WATCH_NORMAL_DIR'/'TEST-123.mp4';path.write_bytes(b'4k')
@@ -260,6 +261,7 @@ print('PASS inbox subtitle symlink, conflict and mid-copy change stop publishing
 for route in ('online','offline','disabled','ed2k'):
  with fixture() as (root,b):
   os.environ.update(LTX_REPLACE='no',THUNDER_FIRST='no' if route=='disabled' else 'yes')
+  b.candidates=Mock(return_value={})
   b.matches=Mock(return_value=[dict(id='71',ltx=False)])
   b.indexed_uhd=Mock(return_value=False)
   b.thunder.key='local-test';b.thunder.online=Mock(return_value=route in ('online','disabled'))
@@ -269,12 +271,11 @@ for route in ('online','offline','disabled','ed2k'):
   assert not b.thunder.dispatch(dict(op='poll'),b'')
   os.environ['LTX_REPLACE']='yes'
   assert b.recheck()==1 and task(b)['phase']=='queued'
-  if route in ('online','ed2k'):
-   assert b.thunder.row(h)
-   assert b.db.execute('SELECT estimate FROM thunder_space WHERE h=?',(h,)).fetchone()[0]==(456 if route=='ed2k' else 123)
-  else:assert not b.thunder.row(h)
+  assert b.thunder.row(h)
+  assert b.db.execute('SELECT estimate FROM thunder_space WHERE h=?',(h,)).fetchone()[0]==(456 if route=='ed2k' else 123)
 print('PASS deferred LTX policy recheck keeps the downloader and estimate without assigning a skipped job')
 with fixture() as (root,b):
+ b.candidates=Mock(return_value={})
  b.matches=Mock(return_value=[])
  b.thunder.key='test'
  b.thunder.online=Mock(return_value=True)
@@ -283,11 +284,13 @@ with fixture() as (root,b):
  b.db.execute("UPDATE tasks SET phase='cancelled', error='old error' WHERE h=?",(h,))
  b.db.execute("UPDATE thunder_jobs SET tid='777',detail='错误：上一次回传' WHERE h=?",(h,))
  old=b.thunder.row(h)
+ b.candidates=Mock(return_value={})
  b.matches=Mock(return_value=[dict(id='21',ltx=False)])
  assert b.enqueue(p)['conflict'] and task(b)['phase']=='cancelled'
  try:b.enqueue(dict(p,src='LTX'))
  except Stop:pass
  else:raise AssertionError('relabelled a cancelled download')
+ b.candidates=Mock(return_value={})
  b.matches=Mock(return_value=[])
  assert b.enqueue(p)['phase']=='queued'
  claim=b.thunder.row(h)
@@ -391,7 +394,8 @@ with tempfile.TemporaryDirectory() as tmp:
  print('PASS installer rejects pending task before swap')
 with fixture() as (root,b):
  b.thunder.key='k'*64
- b.matches=lambda code:[]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[]
  uri='ed2k://|file|FC2-PPV-1234567.mp4|50|'+'e'*32+'|/'
  for name in ['FC2-PPV-12345678.mp4','.FC2-PPV-1234567.mp4']:
   try:b.enqueue(dict(code='FC2-1234567',src='LTX',ed2k=uri.replace('FC2-PPV-1234567.mp4',name)))
@@ -407,18 +411,21 @@ with fixture() as (root,b):
  print('PASS FC2 aliases, mismatched ED2K digits, hidden files and ambiguous magnets')
 with fixture() as (root,b):
  b.thunder.key='k'*64
- b.matches=lambda code:[]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[]
  os.environ['SSD_RESERVE_GIB']='0'
  uri='ed2k://|file|TEST-103-LTX.mp4|9|'+'a'*32+'|/'
  try:b.enqueue(dict(code='OTHER-101',src='LTX',ed2k=uri))
  except Stop:pass
  else:raise AssertionError('mismatched ED2K accepted')
  os.environ['LTX_REPLACE']='no'
- b.matches=lambda code:[{'ltx':False}]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[{'ltx':False}]
  b.indexed_uhd=lambda hits:False
  skip=b.enqueue(dict(code='TEST-104',src='LTX',ed2k=uri.replace('103','104').replace('a'*32,'b'*32)))
  assert skip['phase']=='skipped' and b.thunder.row(skip['h'])
- b.matches=lambda code:[]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[]
  h=b.enqueue(dict(code='TEST-103',src='LTX',ed2k=uri))['h']
  assert b.enqueue(dict(code='TEST-103',src='LTX',ed2k=uri))['h']==h
  b.db.execute("update tasks set phase='waiting' where h=?",(h,))
@@ -454,7 +461,8 @@ with fixture() as (root,b):
 with fixture() as (root,b):
  b.thunder.key='k'*64
  b.initial_hits=lambda code:[]
- b.matches=lambda code:[]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[]
  b.dimensions=lambda path:(3840,2160)
  h=b.enqueue(dict(code='TEST-123',src='LTX',ed2k='ed2k://|file|TEST-123-LTX.mp4|65536|'+'c'*32+'|/'))['h']
  t=task(b)
@@ -492,7 +500,8 @@ with fixture() as (root,b):
  b.thunder.key='k'*64
  x=b.thunder
  x.dispatch(dict(op='poll',many=True),None)
- b.matches=lambda code:[]
+ b.candidates=Mock(return_value={})
+ b.matches=lambda code,**kw:[]
  b.initial_hits=lambda code:[]
  items=[]
  for i in range(1,5):

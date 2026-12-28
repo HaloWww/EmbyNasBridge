@@ -266,7 +266,7 @@ async function job(p){
 }
 const running=new Map();
 async function tick(){
-  const p=await api({op:'poll',many:true});
+  const p=await api({op:'poll',many:true,wait:true});
   const jobs=p.jobs||(p.h?[p]:[]);
   for(const item of jobs){
     if(running.has(item.h))continue;
@@ -276,11 +276,11 @@ async function tick(){
     running.set(item.h,work);
   }
   if(!running.size)log('Online | Waiting for NAS tasks');
+  return p.waited?(jobs.length?700:0):2000;
 }
 async function run(){
   while(true){
-    try{await tick()}catch(e){log('Check connection: '+String(e).slice(0,140))}
-    await delay(2000);
+    try{await delay(await tick())}catch(e){log('Check connection: '+String(e).slice(0,140));await delay(2000)}
   }
 }
 run();

@@ -31,8 +31,8 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
     client=requests.Session()
     client.trust_env=False
     env=dict(PATH=os.environ.get('PATH',''),JAVDB_COOKIE='',EMBY=unavailable+'/emby',EMBY_KEY='SECRET-EMBY',
-             TOKEN='a'*64,PANEL_KEY='panel-pass-123',QB=unavailable,QB_LOCAL='yes',
-             ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',QB_SSD='/downloads',
+             TOKEN='a'*64,PANEL_KEY='panel-pass-123',
+             ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',
              BIND='127.0.0.1',PORT=str(free()))
     for k in ('SSD','STATE','LIBRARY','STAGE','SCRATCH'):
         folder=Path(tmp)/k
@@ -95,7 +95,7 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         print('PASS changed endpoint requires explicit secret and accepts the same value')
         call('history',401,key=env['TOKEN'])
         call('save',400,revision=rev,changes={'LTX_REPLACE':'yes'})
-        rev=call('save',revision=rev,changes={'LTX_REPLACE':'yes','QB_PASSWORD':'private-test'},confirmed=['LTX_REPLACE'])['revision']
+        rev=call('save',revision=rev,changes={'LTX_REPLACE':'yes','EMBY_KEY':'private-test'},confirmed=['LTX_REPLACE'])['revision']
         history=call('history')
         assert 'LTX_REPLACE: no → yes' in str(history) and 'private-test' not in str(history)
         assert 'SECRET-EMBY' not in str(history)

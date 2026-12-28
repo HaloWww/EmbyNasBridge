@@ -144,6 +144,10 @@ function install(location, document, unsafeWindow, tab) {
     if(posts.length||!bar.textContent.includes('已核对磁力 1 条')||!bar.textContent.includes('未提交任务')||
        !bar.textContent.includes(test==='auto-read'?'LTXLib 临时详情页':'LTXLib 已打开的详情页')||bar.textContent.includes('magnet:')||values.size!==2)
       throw Error('failed read-only lookup: '+bar.innerText);
+    if(test==='auto-read'){
+      await send();
+      if(posts.length!==1||posts[0].magnet!==magnet('b'))throw Error('verified link not reused');
+    }
   }else await send();
   const auto=['gated','auto-read','auto-wrong'].includes(test);
   if(opened!==Number(auto)||closed!==opened)throw Error('temporary tab lifecycle');

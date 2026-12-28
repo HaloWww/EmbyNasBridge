@@ -41,9 +41,9 @@ function Initialize-TaskFolder($id){
     [void][IO.Directory]::CreateDirectory($folder)
     if([IO.File]::GetAttributes($folder) -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe task directory'}
 }
-function Sync-Reservations {
+function Sync-Reservations([bool]$confirm=$false) {
   if($Once -or [DateTime]::UtcNow -lt $script:nextCapacity){return}
-  $script:nextCapacity=[DateTime]::UtcNow.AddSeconds(2)
+  $script:nextCapacity=[DateTime]::UtcNow.AddMilliseconds(750)
   $dir="$script:downloads\.bridge-space"
   foreach($root in $script:downloads,$dir){
     if(![IO.Directory]::Exists($root)){[void][IO.Directory]::CreateDirectory($root)}
@@ -63,6 +63,7 @@ function Sync-Reservations {
   foreach($id in $held.Keys){
     if($plan.wanted.$id -ne $held[$id]){[IO.File]::Delete("$dir\$id.hold")}
   }
+  $created=$false
   foreach($entry in $plan.wanted.PSObject.Properties){
     $id=$entry.Name
     $len=[long]$entry.Value
@@ -71,6 +72,11 @@ function Sync-Reservations {
     Initialize-TaskFolder $id
     $file=[IO.File]::Open("$dir\$id.hold",[IO.FileMode]::CreateNew)
     try{$file.SetLength($len)}finally{$file.Dispose()}
+    $created=$true
+  }
+  if($created -and !$confirm){
+    $script:nextCapacity=[DateTime]::MinValue
+    Sync-Reservations $true
   }
 }
 $script:nextCapacity=[DateTime]::MinValue
@@ -176,7 +182,7 @@ do{
   $job=$null
   try{
     try{Sync-Reservations}catch{[Console]::Error.WriteLine('Reservation check: '+$_.Exception.Message)}
-    $job=Invoke-Bridge @{op='worker'}
+    $job=Invoke-Bridge @{op='worker';many=$true;wait=(!$Once)}
     if($job.h){Send-FileJob $job}
   }catch{
     if($job.h){
@@ -185,5 +191,8 @@ do{
     if($Once){throw}
     Start-Sleep 4
   }
-  if(!$Once){Start-Sleep 2}
+  if(!$Once){
+    if($job -and $job.PSObject.Properties['waited'] -and $job.waited){$script:nextCapacity=[DateTime]::MinValue}
+    else{Start-Sleep 2}
+  }
 }while(!$Once)

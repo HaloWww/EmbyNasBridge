@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory() as d:
     unit=P(d)/'nasbridge.service'
     unit.write_text(P(unit.name).read_text().replace('/opt/nasbridge/.venv/bin/python',sys.executable))
     run('systemd-analyze','verify',str(unit))
-log('Offline simulation PASS; no live NAS, qB, Emby, LTX, or deployment verification. No media changed.')
+log('Offline simulation PASS; no live NAS, Thunder, Emby, LTX, or deployment verification. No media changed.')
 log('source copy diff:\n'+P('badge.patch').read_text())
 bundle=P('EmbyNasBridge.zip')
 with zipfile.ZipFile(bundle,'w',zipfile.ZIP_DEFLATED) as z:

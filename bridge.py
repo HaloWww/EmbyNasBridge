@@ -211,6 +211,7 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS inbox_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS coexist(h TEXT PRIMARY KEY)')
         self.db.execute('CREATE TABLE IF NOT EXISTS moves(h TEXT PRIMARY KEY,stage TEXT,restored TEXT)')
+        # Historical receipt table names are shared with existing Thunder jobs.
         self.db.execute('CREATE TABLE IF NOT EXISTS qb_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT,source TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS checkpoints(h TEXT PRIMARY KEY,source TEXT,part TEXT,n INTEGER,sha TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS index_wait(h TEXT PRIMARY KEY,started INTEGER,due INTEGER,tries INTEGER)')
@@ -246,10 +247,8 @@ class Bridge:
         self.observed={}
         self.next_scan=0
         self.watch_info='等待首次检查'
-        self.q=requests.Session()
         self.e=requests.Session()
         self.e.trust_env=False
-        self.q.trust_env=False
         self.e.headers.update({'X-Emby-Token':env['EMBY_KEY']})
 
     @staticmethod
@@ -361,9 +360,9 @@ class Bridge:
             if receipt:
                 copy=dest/receipt['name']
                 if copy.parent!=dest or copy.is_symlink() or not copy.is_file() or self.identity(copy)!=receipt['identity']:
-                    raise Stop('入库视频已变化，保留 qB 下载副本')
+                    raise Stop('入库视频已变化，保留下载副本')
             elif task['phase']=='cleanup' or plan:
-                raise Stop('旧任务缺少写入记录，保留 qB 下载副本，请手动核对')
+                raise Stop('旧任务缺少写入记录，保留下载副本，请手动核对')
         if plan and task['phase']=='indexing' and not copy:raise Stop('缺少新版写入凭据，拒绝清理原片')
         expected=Path(plan['alias']) if plan else Path(getattr(self,'read_env',env)['EMBY_LIBRARY'])/dest.name
         present=False
@@ -587,7 +586,6 @@ class Bridge:
                 raise Stop('ED2K 文件名或番号不匹配')
             ed='ed2k://|file|'+quote(name,safe='')+'|'+m[2]+'|'+m[3].lower()+'|/'
             h=hashlib.sha256(('ed2k:'+m[3].lower()+':'+m[2]).encode()).hexdigest()[:40]
-            if not self.thunder.key:raise Stop('尚未配置虚拟机迅雷')
         else:h=infohash(p['magnet'])
         mode=p.get('mode','new')
         if mode not in ('new','upgrade','version') or p['src'] not in ('LTX','JavDB'):
@@ -595,7 +593,9 @@ class Bridge:
         if mode=='upgrade' and p['src']!='LTX': raise Stop('仅允许升级为 LTX')
         estimate=p.get('sizeBytes')
         if type(estimate)!=int or not 0<estimate<120*2**30:estimate=0
-        hits=self.matches(c)
+        if not self.thunder.key:raise Stop('尚未配置虚拟机迅雷')
+        # Targeted, live lookup. Publishing and retirement still recheck identity.
+        hits=self.matches(c,rows=self.candidates(c).values())
         with gate:
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
             if old:
@@ -620,6 +620,7 @@ class Bridge:
             if old:
                 # A cancellation does not revoke an existing client claim. Only
                 # revive it after all checks, preserving downloader, nonce and parts.
+                if not self.thunder.row(h):raise Stop('旧任务未分配给迅雷，请先核对下载文件')
                 self.thunder.retry(h)
                 self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
                 self.db.execute('DELETE FROM coexist WHERE h=?',(h,))
@@ -641,19 +642,6 @@ class Bridge:
         return bool(self.db.execute("SELECT 1 FROM tasks WHERE code=? AND src='JavDB' AND mode IN ('new','inbox') AND phase='done' AND h=?",
                         (code,marker.read_text())).fetchone())
 
-    def qb(self,path,data=None,**kwargs):
-        return remote(self.q,env['QB'].rstrip('/')+'/api/v2/'+path,data,**kwargs)
-
-    def login(self):
-        if getattr(self,'login_at',0)>time.monotonic(): return
-        if env.get('QB_LOCAL')=='yes':
-            if urlsplit(env['QB']).hostname not in ('127.0.0.1','::1'):
-                raise Stop('QB_LOCAL requires loopback')
-            if not self.qb('app/version').text.startswith('v'): raise Stop('qB API unavailable')
-        elif self.qb('auth/login',dict(username=env['QB_USER'],password=env['QB_PASSWORD'])).text.strip()!='Ok.':
-            raise Stop('qB 登录失败')
-        self.login_at=time.monotonic()+120
-
     def note(self,t,detail,pct=None,level='info',extra=''):
         h=t['h']
         before=self.progress.get(h,{})
@@ -670,41 +658,7 @@ class Bridge:
         h=t['h']
         job=self.thunder.row(h)
         if job:return self.thunder.download(t,job,Stop)
-        self.login()
-        root=env['QB_SSD'].rstrip('/')+'/'+h
-        rows=self.qb('torrents/info',params={'hashes':h}).json()
-        if not rows:
-            if t['phase']!='queued': raise Stop('下载任务已被移除')
-            if shutil.disk_usage(self.ssd).free<int(env.get('SSD_RESERVE_GIB','20'))*2**30:
-                raise Stop('SSD 剩余空间不足')
-            fields=dict(urls='magnet:?xt=urn:btih:'+h,savepath=root,
-                     autoTMM='false',sequentialDownload='true',tags='nasbridge')
-            if self.qb('torrents/add',{},files={k:(None,v) for k,v in fields.items()}).text.strip()!='Ok.':
-                raise Stop('qB 拒绝添加')
-            self.note(t,'已提交 qB，等待获取种子信息')
-            return
-        row=rows[0]
-        if row['hash'].lower()!=h or row['save_path'].rstrip('/')!=root or 'nasbridge' not in re.split(', *',row['tags']):
-            raise Stop('已有同种子任务，拒绝接管')
-        if row['state'] in ('error','missingFiles'): raise Stop('qB 文件异常')
-        if t['phase']!='cleanup':
-            status={'stalledDL':'等待可用下载源','metaDL':'获取种子信息','pausedDL':'下载已暂停','stoppedDL':'下载已停止','queuedDL':'下载排队中','checkingDL':'校验下载文件'}.get(row['state'],'下载视频')
-            self.note(t,status,round(row['progress']*100,1),extra='%.2f MiB/s'%(row.get('dlspeed',0)/1048576))
-        if row['progress']<1 or row['state'] not in ('uploading','stalledUP','pausedUP','stoppedUP','queuedUP','forcedUP'):
-            return
-        files=self.qb('torrents/files',params={'hash':h}).json()
-        videos=[x for x in files if Path(x['name']).suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
-                and not re.search(r'(?i)(?:^|[/_. -])(sample|trailer)(?:[_. -]|$)',x['name'])]
-        if len(videos)!=1: raise Stop('不是单一主视频，请人工核对分卷或样片')
-        f=videos[0]
-        folder=self.ssd/h
-        path=folder/f['name']
-        if not path.is_relative_to(folder) or folder.resolve()!=folder or not path.resolve().is_relative_to(folder) or path.resolve()!=path:
-            raise Stop('下载路径越界')
-        if not path.is_file() or path.stat().st_size!=f['size'] or not f['size'] or f['progress']<1:
-            raise Stop('下载文件大小或映射错误')
-        self.qb_bundle=self.download_inventory(t,folder,path,files)
-        return path
+        raise Stop('旧下载任务未分配给虚拟机迅雷，保留文件，请核对后取消')
 
     def download_inventory(self,t,folder,video,files):
         code=code_of(t['code'])
@@ -736,15 +690,15 @@ class Bridge:
         return dict(h=t['h'],video=str(video),entries=entries,subs=subs,extras=extras)
 
     def check_download(self,t,dest,cleanup=False):
-        bundle=self.qb_bundle
+        bundle=self.download_bundle
         if bundle['h']!=t['h']:raise Stop('下载清单不匹配')
-        folder=self.thunder.folder(t['h']) if self.thunder.row(t['h']) else self.ssd/t['h']
+        folder=self.thunder.folder(t['h'])
         raw=json.dumps(bundle,sort_keys=True)
         if cleanup:
             receipt=self.db.execute('SELECT files FROM qb_manifest WHERE h=?',(t['h'],)).fetchone()
             if not receipt or receipt[0]!=raw:raise Stop('下载清单变化，保留整个下载任务')
             if bundle['extras']:raise Stop('包含未迁移附件，保留整个下载任务，请人工处理')
-            # qB can remove a containing folder: account for unlisted files, too.
+            # Cleanup can remove a containing folder: account for unlisted files, too.
             seen=set()
             def fail(exc):raise exc
             for root,dirs,files in os.walk(folder,onerror=fail):
@@ -1243,9 +1197,6 @@ class Bridge:
         if t['mode']=='inbox':
             if self.identity(self.local_file(t))!=row['source']:raise Stop('源文件变化，保留断点')
         else:
-            if not self.thunder.row(h):
-                self.login()
-                if not self.qb('torrents/info',params={'hashes':h}).json():raise Stop('无法确认下载源，保留断点')
             source=self.download(dict(t,phase='cleanup'))
             if not source or self.identity(source)!=row['source']:raise Stop('下载源变化，保留断点')
         if os.path.lexists(path):
@@ -1391,8 +1342,8 @@ class Bridge:
                 files[name]=source
             if incoming:self.note(t,f'导入同名外挂字幕：{len(incoming)} 个文件，保留源字幕')
         else:
-            if self.qb_bundle['h']!=t['h'] or self.qb_bundle['video']!=str(video):raise Stop('下载来源不匹配')
-            for name,orig in self.qb_bundle['subs'].items():
+            if self.download_bundle['h']!=t['h'] or self.download_bundle['video']!=str(video):raise Stop('下载来源不匹配')
+            for name,orig in self.download_bundle['subs'].items():
                 if any(name.casefold()==n.casefold() for n in files):
                     raise Stop('下载字幕和原版冲突，保留两边待核对')
                 files[name]=video.parent/orig
@@ -1614,26 +1565,13 @@ class Bridge:
                 self.remove_import_source(t,dest)
                 return 'done'
             if self.thunder.row(t['h']):return 'cleanup'
-            return 'cleanup' if env.get('REMOVE_QB_AFTER_IMPORT')=='yes' else 'done'
+            return 'done'
         if t['phase']=='cleanup':
             job=self.thunder.row(t['h'])
             if job:
                 if not self.indexed_or_wait(t,dest):return 'cleanup'
                 return self.thunder.cleanup(t,job,dest,Stop)
-            if env.get('REMOVE_QB_AFTER_IMPORT')!='yes':return 'done'
-            if not self.indexed_or_wait(t,dest):
-                return 'cleanup'
-            self.login()
-            rows=self.qb('torrents/info',params={'hashes':t['h']}).json()
-            if rows:
-                source=self.download(t)
-                if not source:raise Stop('请先核对 qB 状态')
-                proof=self.db.execute('SELECT source FROM qb_copies WHERE h=?',(t['h'],)).fetchone()
-                if not proof or self.identity(source)!=proof['source']:
-                    raise Stop('qB 源文件已变化，保留下载副本')
-                self.check_download(t,dest,True)
-                self.qb('torrents/delete',dict(hashes=t['h'],deleteFiles='true'))
-            return 'done'
+            raise Stop('旧下载任务无法自动清理，保留文件，请核对后结束')
         if not (mark.is_file() and mark.read_text()==t['h']):
             if t['mode']=='upgrade':raise Stop('旧升级任务请取消后重新提交，须由 Emby 核对原版')
             if self.replacement(t['h']) and env.get('LTX_REPLACE')!='yes':
@@ -1644,7 +1582,10 @@ class Bridge:
             if self.independent(t['h']):
                 if t['mode']!='inbox' or self.replacement(t['h']):raise Stop('独立版本不能覆盖')
             elif t['mode'] in ('inbox','new') and t['src']=='LTX' and t['phase'] in ('local','queued') and not self.replacement(t['h']):
-                hits=self.initial_hits(t['code'])
+                hits=(self.initial_hits(t['code']) if t['mode']=='inbox' else
+                      self.matches(t['code'],rows=self.candidates(t['code']).values()))
+                if not hits and t['mode']!='inbox' and (self.lib/t['code']).exists():
+                    hits=self.matches(t['code'])
                 if hits:
                     if any(x['ltx'] for x in hits):return 'skipped'
                     if env.get('LTX_REPLACE')!='yes':
@@ -1696,14 +1637,10 @@ class Bridge:
             # Short-lived catalog remains a hint. Live lookup covers new items.
         if t['phase']!='notify':
             self.db.execute("UPDATE tasks SET phase='notify' WHERE h=?",(t['h'],))
-        plan=self.replacement(t['h'])
         self.notify_library(t,dest)
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
-        if plan or t['mode'] in ('upgrade','inbox') or self.thunder.row(t['h']):return 'indexing'
-        if env.get('REMOVE_QB_AFTER_IMPORT')=='yes':
-            return 'indexing'
-        return 'done'
+        return 'indexing'
 
     @staticmethod
     def stat_identity(st):
@@ -1942,6 +1879,7 @@ class Bridge:
                 elif phase=='indexing' and t['phase']!='indexing':self.note(t,'等待 Emby 核对影片路径和大小')
                 elif phase=='cleanup' and t['phase']!='cleanup':self.note(t,'等待清理下载副本')
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
+                if phase=='waiting' and t['phase']=='queued':self.thunder.worker_signal.set()
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
             except Deferred as e:
@@ -1953,7 +1891,6 @@ class Bridge:
                 self.note(t,'等待重试：'+str(e),level='warn')
                 self.last_scrape=t['code']+' · '+str(e)
             except Exception as e:
-                self.login_at=0
                 reason=str(e) if isinstance(e,Stop) else type(e).__name__
                 self.note(t,reason,level='error')
                 self.db.execute('UPDATE tasks SET error=? WHERE h=?',(reason,t['h']))
@@ -1987,7 +1924,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2051,7 +1988,7 @@ class API(BaseHTTPRequestHandler):
                 finally:app.apply_lock.release()
             elif self.path=='/settings/save':
                 try:
-                    danger={'WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT'}
+                    danger={'WATCH_LTX','LTX_REPLACE'}
                     changes=p.get('changes',{})
                     if isinstance(changes,dict) and any(changes.get(k)=='yes' and env.get(k)!='yes'
                             and k not in (p.get('confirmed') if isinstance(p.get('confirmed'),list) else []) for k in danger):
@@ -2094,7 +2031,7 @@ class API(BaseHTTPRequestHandler):
                             raise Stop('仅适用于收录后清理失败的下载任务')
                         if not app.verify_item(h)['indexed']:raise Stop('无法确认收录，保留任务')
                         app.db.execute("UPDATE tasks SET phase='done',error='' WHERE h=?",(h,))
-                        app.note(task,'已确认收录，按用户选择保留 qB 任务及所有下载文件',100)
+                        app.note(task,'已确认收录，按用户选择保留任务及所有下载文件',100)
                         app.progress.pop(h,None)
                     elif self.path=='/settings/quarantine':
                         app.quarantine_part(task)
@@ -2116,17 +2053,6 @@ class API(BaseHTTPRequestHandler):
                         app.db.execute("UPDATE tasks SET error='' WHERE h=?",(h,))
                     result={'retried':1}
                     app.wake.set()
-                finally:app.apply_lock.release()
-            elif self.path=='/settings/resubmit':
-                if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后重试')
-                try:
-                    h=p['h']
-                    if not re.fullmatch('[0-9a-f]{40}',h):raise Stop('下载任务编号无效')
-                    if app.db.execute("SELECT 1 FROM tasks a JOIN tasks b ON a.code=b.code WHERE a.h=? AND b.mode='inbox' AND b.phase NOT IN ('skipped','cancelled') AND b.rowid>a.rowid LIMIT 1",(h,)).fetchone():
-                        raise Stop('已有同番号的导入任务，请先核对，避免重复下载')
-                    n=app.db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND mode!='inbox' AND error='下载任务已被移除'",(h,)).rowcount
-                    result={'retried':n}
-                    if n:app.wake.set()
                 finally:app.apply_lock.release()
             elif self.path=='/settings/resubmit-ed2k':
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后再试')
@@ -2162,10 +2088,8 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 if __name__=='__main__':
-    if len(env['TOKEN'])<32 or not all(env[k] for k in ('QB','EMBY','EMBY_KEY','QB_SSD','EMBY_LIBRARY')):
+    if len(env['TOKEN'])<32 or not all(env[k] for k in ('EMBY','EMBY_KEY','EMBY_LIBRARY')):
         sys.exit('请填写独立密钥和配置')
-    if env.get('QB_LOCAL')!='yes' and not (env.get('QB_USER') and env.get('QB_PASSWORD')):
-        sys.exit('qB credentials missing')
     BUILD=hashlib.sha256(b''.join((HOME/n).read_bytes() for n in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py'))).hexdigest()
     app=Bridge()
     server=PanelServer((env.get('BIND','127.0.0.1'),int(env.get('PORT','8765'))),API)

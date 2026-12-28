@@ -16,13 +16,8 @@ with tempfile.TemporaryDirectory() as d:
     t=Thunder(app,env)
     h='c'*40
     t.assign(h)
-    assert not t.row(h)
+    assert t.row(h) and not t.online()
     assert not t.dispatch(dict(op='poll'),None)
-    env['THUNDER_FIRST']='no'
-    t.assign(h)
-    assert not t.row(h)
-    env['THUNDER_FIRST']='yes'
-    t.assign(h)
     app.db.execute("insert into tasks values(?,'waiting','')",(h,))
     p=t.dispatch(dict(op='poll'),None)
     p.update(tid='123',op='progress',pct=23)

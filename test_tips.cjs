@@ -132,7 +132,7 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  vm.runInNewContext("changes={JAVDB_COOKIE:'sid=sample'}",dom);
  const saving=nodes.save.onclick();
  await new Promise(resolve=>setImmediate(resolve));
- vm.runInNewContext("changes.LTX_REPLACE='yes';changes.REMOVE_QB_AFTER_IMPORT='yes'",dom);
+ vm.runInNewContext("changes.LTX_REPLACE='yes'",dom);
  finishCheck({status:'valid'});await saving;
  assert(!submitted && nodes.msg.textContent.includes('变化'));
  console.log('PASS stale changes never submitted after cookie validation');

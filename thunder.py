@@ -29,6 +29,8 @@ class Thunder:
         self.worker_seen=None
         self.holds=set()
         self.hold_time=None
+        self.worker_signal=threading.Event()
+        self.agent_signal=threading.Event()
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_space(
             h TEXT PRIMARY KEY,estimate INTEGER,received INTEGER DEFAULT 0,finished INTEGER DEFAULT 0)""")
         self.offer=None
@@ -98,12 +100,12 @@ class Thunder:
 
     def assign(self,h,ed=None,estimate=0):
         # Called only for freshly enqueued magnets, never during retries or recovery.
-        if ed or (self.key and self.env.get('THUNDER_FIRST','yes')=='yes' and self.online()):
-            if ed:estimate=int(ed.split('|')[3])
-            self.app.db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
-                                (h,estimate or 8*2**30))
-            self.app.db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
-            self.app.db.execute('INSERT OR IGNORE INTO thunder_jobs(h,nonce) VALUES(?,?)',(h,secrets.token_hex(16)))
+        require(bool(self.key))
+        if ed:estimate=int(ed.split('|')[3])
+        self.app.db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
+                            (h,estimate or 8*2**30))
+        self.app.db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
+        self.app.db.execute('INSERT OR IGNORE INTO thunder_jobs(h,nonce) VALUES(?,?)',(h,secrets.token_hex(16)))
 
     def folder(self,h):
         require(re.fullmatch('[0-9a-f]{40}',h))
@@ -158,7 +160,7 @@ class Thunder:
                 try:self.verify_part(t['h'],path,i)
                 except ValueError:raise stop('接收文件变化，已保留迅雷副本')
         video=folder/next(f['name'] for f in files if Path(f['name']).suffix.lower() in VIDEO)
-        self.app.qb_bundle=self.app.download_inventory(t,folder,video,files)
+        self.app.download_bundle=self.app.download_inventory(t,folder,video,files)
         return video
 
     def cleanup(self,t,row,dest,stop):
@@ -235,6 +237,7 @@ class Thunder:
             AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
             ORDER BY j.tid!='' DESC,t.rowid''').fetchall()
         wanted={}
+        previous=self.holds
         self.holds=set()
         self.hold_time=now
         for r in rows:
@@ -251,6 +254,7 @@ class Thunder:
                 msg='迅雷已预留空间，等待接单' if h in self.holds else '正在预留迅雷下载空间'
             else:msg='迅雷下载盘可用空间不足，等待释放'
             if msg!=r['detail']:db.execute('UPDATE thunder_jobs SET detail=? WHERE h=?',(msg,h))
+        if self.holds-previous:self.agent_signal.set()
         return dict(wanted=wanted,floor=floor)
 
     def transfer_turn(self,h):
@@ -273,7 +277,10 @@ class Thunder:
             token=secrets.token_hex(16)
             self.leases[h]=(token,now+45)
             return dict(h=h,nonce=row['nonce'],tid=row['tid'],files=json.loads(row['files']),lease=token)
-        if not p.get('lease'):self.last=now
+        if not p.get('lease'):
+            returning=p['op']=='poll' and not self.online()
+            self.last=now
+            if returning:self.app.wake.set()
         if p['op']=='verify':
             require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
             return dict(verified=True)
@@ -443,6 +450,7 @@ class Thunder:
             if (p.get('native') is True and self.worker_seen is not None and now-self.worker_seen<8
                     and h not in self.fallback and self.offer in (None,h)):
                 self.offer=h
+                self.worker_signal.set()
                 return dict(native=True,pct=row['pct'])
             if self.offer==h:self.offer=None
             return {}
@@ -567,6 +575,16 @@ class Thunder:
                     finally:self.writer.release()
                     self.committed.notify_all()
                 else:out=self.dispatch(p,data)
+            # Wait outside the transfer lock. Notifications persist across
+            # the gap between the first dispatch and entering wait().
+            if p.get('wait') is True and p.get('many') is True and p['op'] in ('poll','worker'):
+                worker=p['op']=='worker'
+                if not out.get('h') and not out.get('jobs'):
+                    signal=self.worker_signal if worker else self.agent_signal
+                    signal.wait(2)
+                    signal.clear()
+                    with self.committed:out=self.dispatch(p,data)
+                out['waited']=True
             status=200
         except (ValueError,KeyError,TypeError,IndexError,OSError,AttributeError):pass
         finally:

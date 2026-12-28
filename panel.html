@@ -48,7 +48,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{THUNDER_FIRST:'优先使用 Windows 迅雷',QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
+['下载器','磁力与 ED2K 均发送到虚拟机迅雷。离线时保留任务，恢复后继续。',{MAX_DOWNLOADS:'同时下载上限',POLL:'后台调度间隔（秒）'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -66,20 +66,13 @@ const tips={
  EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
  EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
- QB:'填 qBittorrent 网页管理地址，例如 http://127.0.0.1:8085。不是种子连接端口。',
- THUNDER_FIRST:'新磁力任务优先交给在线的迅雷助手。助手离线或关闭此项时，新任务交给 qB。已分配的任务不会改派。ED2K 始终等待迅雷。Emby 核对成功后自动清理已导入的迅雷副本，未识别附件会保留。',
- QB_LOCAL:'只有下载器和服务在同一台机器，且下载器已允许本机免登录时才开启。此项不会修改下载器设置。',
- QB_USER:'登录 qBittorrent 网页用的账号，不是 NAS 登录账号。开启本机免登录后可以不填。',
- QB_PASSWORD:'登录 qBittorrent 网页用的密码。留空保留原密码，换下载器地址时请重新填写。',
- QB_SSD:'告诉 qBittorrent 把下载好的文件放在哪。应与「服务看到的 SSD 下载目录」指向同一处。容器里用容器路径。',
  MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。迅雷先预留空间，先下完的先回传，媒体盘一次只写一部。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
- REMOVE_QB_AFTER_IMPORT:'开启后，等 Emby 收录并复核成片和下载文件后，再删除 qB 任务及下载副本、停止做种。核对失败时保留副本。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
  STATE:'存放任务进度和去重记录。迁移要选空目录，权限设为 700。原目录仍存有面板设置，请勿删除。',
  LIBRARY:'服务把整理好的影片、封面和简介最终放在这里。选 Emby 会扫描的文件夹，并与「Emby → 入库目录」对应。',
- SSD_RESERVE_GIB:'迅雷在虚拟机下载盘留出这些空间，再为新任务预留文件大小。磁力大小未知时先按 8 GiB 估算。qB 只在开下载前检查 NAS SSD。',
+ SSD_RESERVE_GIB:'迅雷在虚拟机下载盘留出这些空间，再为新任务预留文件大小。磁力大小未知时先按 8 GiB 估算。',
  RESERVE_GIB:'写入新片前，先算写完还能剩多少空间。不够这个数就暂停入库，腾出空间后重试。',
  ALLOW_SHARED_DEVICE:'允许下载缓存和媒体库放在同一分区。使用叠瓦盘建议关闭，让下载和临时写入留在 SSD。',
  PROBE_HOURS:'每隔多久检查一次登录状态。默认 6 小时，范围 1–168。站点临时不可用不代表登录失效。',
@@ -117,7 +110,7 @@ function addHelp(box,input,k,label){
  btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
  line.append(name,btn);box.append(line,tip);
 }
-const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','REMOVE_QB_AFTER_IMPORT','THUNDER_FIRST','QB_LOCAL'];
+const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
@@ -306,7 +299,7 @@ function taskView(root){
      line.append(button);
    }
    if(t.phase==='skipped'&&t.mode==='inbox')offer('keep-both','独立并存','保留已有版本，新建独立目录。成功后移走导入源视频。');
-   if(t.phase==='cleanup'&&t.error&&t.mode!=='inbox')offer('keep-download','保留下载副本并结束','重新确认 Emby 已收录后结束本任务，不删除 qB 任务或下载文件。');
+   if(t.phase==='cleanup'&&t.error&&t.mode!=='inbox')offer('keep-download','保留下载副本并结束','重新确认 Emby 已收录后结束本任务，不删除迅雷任务或下载文件。');
    if(t.h===data.running)summary.append(make('b','　执行中'));
    if(t.error==='无归属记录的临时文件，保留待核对')offer('quarantine','隔离断点并重试','把无法认领的临时文件移到同盘隔离区，不删除。源文件将重新处理。');
    if(t.partial!=null){
@@ -349,11 +342,11 @@ function taskView(root){
      };
      line.append(again)
     }
-    for(const action of [removed?'resubmit':'retry','cancel']){
+    for(const action of (removed?['cancel']:['retry','cancel'])){
      if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
-     const btn=make('button',action==='resubmit'?'重新提交 qB':action==='retry'?(t.phase==='skipped'?'重新检查':t.failedEd2kId?'复查原任务':'重试'):'取消失败任务');
+     const btn=make('button',action==='retry'?(t.phase==='skipped'?'重新检查':t.failedEd2kId?'复查原任务':'重试'):'取消失败任务');
      btn.onclick=async()=>{
-      const hint=action==='resubmit'?'将重新提交此下载任务，可能再次下载文件。':action==='cancel'?'保留源文件，清理可安全确认的临时断点。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
+      const hint=action==='cancel'?'保留源文件，清理可安全确认的临时断点。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
       if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
       btn.disabled=true;
       try{
@@ -439,7 +432,6 @@ el('save').onclick=async()=>{
  if((draft.WATCH_DIR||draft.WATCH_NORMAL_DIR)&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
  if(draft.WATCH_LTX==='yes'&&!confirm('仅把原导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
  if(draft.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。4K 和清晰度不明的原版与 LTX 并存。其他被替换的原版及配套文件在收录后永久删除。'))return;
- if(draft.REMOVE_QB_AFTER_IMPORT==='yes'&&!confirm('这会删除后续成功导入任务的 qB 下载副本，继续？'))return;
  if(!confirm('保存并生效：'+Object.keys(draft).join('、')+'？'))return;
  const move=draft.BIND||draft.PORT;
  el('save').disabled=true;
@@ -460,7 +452,7 @@ el('save').onclick=async()=>{
  }
 
  if(edited())return msg('设置在确认后发生变化，未保存，请重新确认',true);
- const confirmed=['WATCH_LTX','LTX_REPLACE','REMOVE_QB_AFTER_IMPORT'].filter(k=>draft[k]==='yes');
+ const confirmed=['WATCH_LTX','LTX_REPLACE'].filter(k=>draft[k]==='yes');
  const latest=await api('save',{revision,changes:draft,confirmed});
  if(draft.PANEL_KEY)key=draft.PANEL_KEY;
  const dirty=edited();

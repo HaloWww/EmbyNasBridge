@@ -59,6 +59,33 @@ with tempfile.TemporaryDirectory() as tmp:
             assert middle.result()['offset']==16384 and last.result()['done']
         assert (t.folder(h)/'order.mp4').read_bytes()==b''.join(bytes([i])*8192 for i in (1,2,3))
         print('PASS corrupted first batch rejected and out-of-order arrivals serialized')
+        # Exercise two real, concurrently waiting loopback HTTP handlers.
+        import time
+        pending='d'*40
+        t.assign(pending,estimate=2048)
+        db.execute("insert into tasks values(?,'waiting','')",(pending,))
+        def call(op,**opts):
+            payload=json.dumps(dict(op=op,key=key,**opts)).encode()+b'\n'
+            with urllib.request.urlopen('http://127.0.0.1:'+str(http.server_port)+'/thunder',data=payload,timeout=5) as r:
+                return json.load(r)
+        t.worker_signal.clear()
+        t.agent_signal.clear()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            agent=pool.submit(call,'poll',many=True,wait=True)
+            worker=pool.submit(call,'worker',many=True,wait=True)
+            time.sleep(.1)
+            assert not agent.done() and not worker.done()
+            start=time.perf_counter()
+            t.worker_signal.set()
+            assert worker.result(timeout=1)['waited']
+            plan=call('reserve',held={},free=2**40)
+            assert pending in plan['wanted'] and not agent.done()
+            start_ack=time.perf_counter()
+            call('reserve',held=plan['wanted'],free=2**40-sum(plan['wanted'].values()))
+            assert any(x['h']==pending for x in agent.result(timeout=1)['jobs'])
+            end=time.perf_counter()
+            print('PASS loopback wake to Agent %.1f ms, reserve acknowledgement to Agent %.1f ms'%(
+                  1000*(end-start),1000*(end-start_ack)))
         http.shutdown()
     assert (t.folder('c'*40)/'ABC-123.mp4').read_bytes()==b'A'*33554465
     assert (t.folder('c'*40)/'ABC-123.zh.srt').read_bytes()==b'B'*41

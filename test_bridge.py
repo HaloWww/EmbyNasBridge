@@ -6,7 +6,6 @@ from PIL import Image
 import scrape_cli as cli
 
 class Fake(BaseHTTPRequestHandler):
-    rows={}
     notifications=[]
     items=[]
     fail=False
@@ -33,17 +32,6 @@ class Fake(BaseHTTPRequestHandler):
             result=dict(Items=self.items if "SearchTerm" in q else self.items[i:i+1],TotalRecordCount=len(self.items))
             if q.get('Ids')==['998']:
                 result=dict(Items=[dict(Id='998',Type='Folder',Path=str(Path(self.items[0]['Path']).parent))])
-        elif p.path.endswith('/login'): result='Ok.'
-        elif p.path.endswith('/info'):
-            row=self.rows.get(q['hashes'][0])
-            result=[row] if row else []
-        elif p.path.endswith('/add'):
-            h=re.search(rb'btih:([a-f0-9]{40})',data)[1].decode()
-            assert ('/download/'+h).encode() in data
-            self.rows[h]=dict(hash=h,save_path='/download/'+h,tags='nasbridge',progress=1,state='stalledUP')
-            result='Ok.'
-        elif p.path.endswith('/files'):
-            result=[dict(name='movie.mp4',size=4096,progress=1)]
         elif p.path=='/Items/998/Refresh':
             assert q['Recursive']==['true'] and q['ReplaceAllMetadata']==['false']
             self.scoped.append(True)
@@ -56,8 +44,6 @@ class Fake(BaseHTTPRequestHandler):
             if self.fail:return self.send_error(503)
             self.notifications.append(json.loads(data))
             result=''
-        elif p.path.endswith('/delete'):
-            self.rows.pop(parse_qs(data.decode())['hashes'][0]);result=''
         else:return self.send_error(404)
         self.send_response(200)
         self.end_headers()
@@ -81,11 +67,24 @@ with TemporaryDirectory() as d:
         path.mkdir()
         env[k]=str(path)
     mock,url=serve(Fake)
-    env.update(EMBY=url,QB=url,EMBY_FOLDER_ID='1234',EMBY_KEY='fake',QB_USER='test',QB_PASSWORD='test',JAVDB_COOKIE='session=fake',
-        ALLOW_SHARED_DEVICE='yes',SSD_RESERVE_GIB='0',RESERVE_GIB='0',QB_SSD='/download',EMBY_LIBRARY='/movies',
-        TOKEN='x'*32,REMOVE_QB_AFTER_IMPORT='no')
+    env.update(EMBY=url,EMBY_FOLDER_ID='1234',EMBY_KEY='fake',JAVDB_COOKIE='session=fake',
+        ALLOW_SHARED_DEVICE='yes',SSD_RESERVE_GIB='0',RESERVE_GIB='0',EMBY_LIBRARY='/movies',
+        TOKEN='x'*32)
     api,base=serve(API)
     b=api.app=Bridge()
+    b.thunder.key='k'*64
+    b.thunder.online=lambda:True
+    def claim(h):
+        b.db.execute("UPDATE thunder_jobs SET tid='42' WHERE h=?",(h,))
+    def ready(h):
+        b.db.execute("UPDATE thunder_jobs SET files=?,ready=1 WHERE h=?",(json.dumps([dict(name='movie.mp4',size=4096,progress=1)]),h))
+    def acknowledge(h):
+        b.cycle()
+        assert b.db.execute('select authorized from thunder_source where h=?',(h,)).fetchone()[0]
+        b.db.execute('update thunder_source set ack=1 where h=?',(h,))
+        b.cycle()
+        assert not (b.thunder.folder(h)).exists() or not list((b.thunder.folder(h)).iterdir())
+
     # Byte fixtures are not playable media; exercise cross-device behavior by default.
     probe=patch('bridge.resolution',return_value=(1920,1080))
     pixels=probe.start()
@@ -178,13 +177,16 @@ with TemporaryDirectory() as d:
     assert not post('status',code=c,refresh=True)['count']
     def job(h,src='JavDB',mode='new'):
         return post('add',code=c,src=src,mode=mode,magnet='magnet:?xt=urn:btih:'+h)
-    assert job(a)==job(a) or len(post('tasks'))==1
+    with patch.object(b,'catalog',side_effect=AssertionError('full scan on submit')):
+        assert job(a)==job(a) or len(post('tasks'))==1
     def finish(h):
+        claim(h)
         b.cycle()
-        assert h in Fake.rows,post('tasks')
-        folder=b.ssd/h
-        folder.mkdir()
+        assert b.thunder.row(h),post("tasks")
+        folder=b.thunder.folder(h)
+        folder.mkdir(parents=True)
         (folder/'movie.mp4').write_bytes(h[0].encode()*4096)
+        ready(h)
         with patch.object(subprocess,'run',offline):
             b.cycle()
     Fake.fail=True
@@ -197,6 +199,10 @@ with TemporaryDirectory() as d:
     Fake.fail=False
     post('retry',h=a)
     b.cycle()
+    Fake.items=[dict(Id='77',Name=c,Path=str(video),MediaSources=[dict(Path=str(video),Size=4096)])]
+    b.cycle()
+    acknowledge(a)
+    Fake.items=[]
     assert post('tasks')[0]['phase']=='done' and video.stat().st_mtime_ns==m
     assert not job(z,'LTX')['upgrade']
     env['LTX_REPLACE']='no'
@@ -209,12 +215,11 @@ with TemporaryDirectory() as d:
     env['LTX_REPLACE']='yes'
     assert b.recheck(z)
     (dest/'TEST-101.zh-Hans.srt').write_bytes(b'original subtitles')
-    env['REMOVE_QB_AFTER_IMPORT']='yes'
     with patch('bridge.duration',side_effect=[900,1000]):finish(z)
     assert b.db.execute("select 1 from events where h=? and detail like '版本时长不同%'",(z,)).fetchone()
     b.cycle()
     assert post('tasks')[0]['phase']=='indexing',post('tasks')
-    assert z in Fake.rows
+    assert (b.thunder.folder(z)).exists()
     assert not video.exists()
     assert (dest/'TEST-101-LTX.mp4').read_bytes()==b'b'*4096
     assert not b.library_warning
@@ -241,10 +246,10 @@ with TemporaryDirectory() as d:
     # Losing the index after the first check must still preserve the download.
     saved=Fake.items.pop()
     b.cycle()
-    assert z in Fake.rows and post('tasks')[0]['phase']=='cleanup'
+    assert (b.thunder.folder(z)).exists() and post('tasks')[0]['phase']=='cleanup'
     Fake.items.append(saved)
     b.cycle()
-    assert z not in Fake.rows and a in Fake.rows
+    acknowledge(z)
     assert post('tasks')[0]['phase']=='done'
     Fake.items.pop()
     for file in ['poster.jpg','thumb.jpg','fanart.jpg']:
@@ -274,7 +279,7 @@ with TemporaryDirectory() as d:
     b.scan()
     assert len(post('tasks'))==2
     b.observed={k:v-20 for k,v in b.observed.items()}
-    with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('qB')):
+    with patch.object(subprocess,'run',offline),patch.object(b,'download',side_effect=AssertionError('VM')):
         b.cycle()
         b.scan()
     assert len(post('tasks'))==3,post('tasks')
@@ -295,7 +300,7 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert movie.exists() and post('tasks')[0]['phase']=='indexing'
     media['Path']='/movies/TEST-605/TEST-605-LTX.mkv'
-    with patch.object(b,'download',side_effect=AssertionError('qB')):
+    with patch.object(b,'download',side_effect=AssertionError('VM')):
         b.cycle()
     assert not movie.exists() and published.read_bytes()==b'longer-video'
     assert post('tasks')[0]['phase']=='done' and subtitle.read_text()=='keep'
@@ -308,17 +313,17 @@ with TemporaryDirectory() as d:
     assert tree.findtext('id')=='TEST-605' and len(tree.findall("tag[.='LTX']"))==1
     print('PASS LTX suffix MP4/MKV, title, tag, ID preservation, index verification')
     assert not list(b.lib.glob('.bridge-new-*'))
-    print('PASS watch stability, recursive scan, only verified source removed, LTX, partial/symlink/disc exclusion, dedup, no qB')
+    print('PASS watch stability, recursive scan, only verified source removed, LTX, partial/symlink/disc exclusion, dedup, no VM')
     # Public first; a missing session must not consume a download slot.
     env.pop('JAVDB_COOKIE',None)
-    env['REMOVE_QB_AFTER_IMPORT']='no'
     env['PANEL_KEY']='local-panel-test'
-    env['QB_LOCAL']='no'
     h='e'*40
     post('add',code='TEST-602',src='JavDB',magnet='magnet:?xt=urn:btih:'+h)
+    claim(h)
     b.cycle()
-    (b.ssd/h).mkdir()
-    (b.ssd/h/'movie.mp4').write_bytes(b'v'*4096)
+    ready(h)
+    (b.thunder.folder(h)).mkdir()
+    (b.thunder.folder(h)/'movie.mp4').write_bytes(b'v'*4096)
     def unavailable(cmd,**kw):
         assert 'JAVDB_COOKIE' not in kw['env']
         return subprocess.CompletedProcess(cmd,1,stderr=b'HTTP 401')
@@ -335,6 +340,9 @@ with TemporaryDirectory() as d:
         return offline(cmd,**kw) if calls[-1] else unavailable(cmd,**kw)
     b.next_probe=time.time()+3600
     with patch.object(subprocess,'run',auth):b.cycle()
+    Fake.items=[indexed('602','TEST-602',b.lib/'TEST-602/TEST-602.mp4',4096)]
+    b.cycle()
+    acknowledge(h)
     assert calls==[False,True] and post('tasks')[0]['phase']=='done',post('tasks')[0]
     with patch.object(subprocess,'run',side_effect=AssertionError('cache miss')):
         assert (b.scrape(dict(h='f'*40,code='TEST-602',src='JavDB'))/'movie.nfo').exists()
@@ -383,7 +391,7 @@ with TemporaryDirectory() as d:
         return offline(cmd,**kw)
     def work():
         with b.apply_lock:b.cycle()
-    with patch.object(subprocess,'run',hold),patch.object(b,'download',side_effect=AssertionError('qB')):
+    with patch.object(subprocess,'run',hold),patch.object(b,'download',side_effect=AssertionError('VM')):
         worker=Thread(target=work)
         worker.start()
         assert entered.wait(5)
@@ -441,7 +449,7 @@ with TemporaryDirectory() as d:
         return b.enqueue(dict(code='TEST-772',src='LTX',magnet='magnet:?xt=urn:btih:'+'7'*40))
     env['LTX_REPLACE']='no'
     assert send772()['phase']=='skipped'
-    assert '7'*40 not in Fake.rows
+    assert not b.thunder.row('7'*40)['tid']
     panel.update(api,dict(revision=b.revision,changes={'LTX_REPLACE':'yes'}),env,Stop)
     assert send772()['phase']=='queued'
     with patch.object(b,'scrape',side_effect=AssertionError('no scrape on upgrade')):
@@ -452,12 +460,13 @@ with TemporaryDirectory() as d:
     assert post('tasks')[0]['phase']=='indexing'
     Fake.items=[indexed('772','TEST-772',qdir/'TEST-772-LTX.mp4',4096)]
     b.cycle()
+    acknowledge('7'*40)
     assert post('tasks')[0]['phase']=='done',post('tasks')[0]
     assert (qdir/'TEST-772-LTX.mp4').read_bytes()==b'7'*4096
     assert not qold.exists()
-    print('PASS qB default skip before submission and LTX overwrite')
-    # New ordinary imports must also wait for an exact Emby match, independent of qB settings.
-    env.update(WATCH_LTX='no',REMOVE_QB_AFTER_IMPORT='no')
+    print('PASS VM default skip before submission and LTX overwrite')
+    # New ordinary imports must also wait for an exact Emby match, independent of VM settings.
+    env.update(WATCH_LTX='no')
     def publish_ordinary(code,fail=False):
         scan_now()  # surface earlier duplicate arrivals before the next fixture
         Fake.items=[]
@@ -635,9 +644,9 @@ with TemporaryDirectory() as d:
     assert b.enqueue(dict(code='TEST-820',src='LTX',magnet='magnet:?xt=urn:btih:'+qhash))['phase']=='queued'
     b.cycle()
     assert b.separate(qhash) and not b.replacement(qhash)
-    Fake.rows.pop(qhash,None)
+    assert not b.thunder.row(qhash)['tid']
     b.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(qhash,))
-    print('PASS qB cannot schedule destructive replacement of a 4K title')
+    print('PASS VM cannot schedule destructive replacement of a 4K title')
     Fake.items=[]
     if Path('/dev/shm').stat().st_dev!=b.lib.stat().st_dev:
         with TemporaryDirectory(dir='/dev/shm') as cross:
@@ -757,20 +766,19 @@ with TemporaryDirectory() as d:
     with Image.open(art) as selected:assert selected.size==(1500,1000)
     print('PASS prefer higher resolution, reject different image')
     Fake.items=[]
-    env['REMOVE_QB_AFTER_IMPORT']='yes'
     h='9'*40
     post('add',code='TEST-990',src='JavDB',magnet='magnet:?xt=urn:btih:'+h)
     finish(h)
     b.cycle()
-    assert h in Fake.rows and post('tasks')[0]['phase']=='indexing'
+    assert (b.thunder.folder(h)).exists() and post('tasks')[0]['phase']=='indexing'
     movie=b.lib/'TEST-990/TEST-990.mp4'
     Fake.items=[indexed('990','TEST-990',movie,4096)]
     b.cycle()
     assert post('tasks')[0]['phase']=='cleanup'
     movie.write_bytes(b'X'*4096)
     b.cycle()
-    assert h in Fake.rows and post('tasks')[0]['error']
-    print('PASS qB ordinary cleanup waits for Emby; same-length changed library file blocks deletion')
+    assert (b.thunder.folder(h)).exists() and post('tasks')[0]['error']
+    print('PASS VM ordinary cleanup waits for Emby; same-length changed library file blocks deletion')
     folder=Path(d)/'recover-inbox'
     folder.mkdir()
     env.update(WATCH_DIR=str(folder),WATCH_LTX='yes')
@@ -857,8 +865,8 @@ with TemporaryDirectory() as d:
     (normal/'TEST-829.mp4').write_bytes(b'abcd')
     scan_now()
     assert post('tasks')[0]['code']=='TEST-829' and post('tasks')[0]['phase']=='local'
-    assert requests.post(base+'/settings/resubmit',headers=auth,json={'h':'5'*40},timeout=5).status_code==400
-    print('PASS reclassified root, historical done and missing qB do not block fresh import')
+    assert requests.post(base+'/settings/resubmit',headers=auth,json={'h':'5'*40},timeout=5).status_code in (400,401,404)
+    print('PASS reclassified root, historical done and missing VM do not block fresh import')
     with b.apply_lock:
         panel.update(api,dict(revision=b.revision,changes={'POLL':'37'}),env,Stop)
         assert env['POLL']=='37'
@@ -868,11 +876,8 @@ with TemporaryDirectory() as d:
     print('PASS limited settings during writer lock')
     missing='6'*40
     b.db.execute("INSERT INTO tasks VALUES(?,?,?,'new','waiting','下载任务已被移除')",(missing,'TEST-998','JavDB'))
-    def resubmit():
-        return requests.post(base+'/settings/resubmit',headers=auth,json={'h':missing},timeout=5).json()
-    assert resubmit()['retried']==1 and resubmit()['retried']==0
-    assert post('tasks')[0]['phase']=='queued' and missing not in Fake.rows
-    print('PASS explicit removed qB task resubmit once, no live request')
+    assert requests.post(base+'/settings/resubmit',headers=auth,json={'h':missing},timeout=5).status_code in (400,401,404)
+    assert not b.thunder.row(missing)
     probe.stop()
     api.shutdown();mock.shutdown()
-    print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped qB cleanup, validation')
+    print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped VM cleanup, validation')

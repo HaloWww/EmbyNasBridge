@@ -7,11 +7,11 @@ base = Path('/vol1/1000/MAIN-SSD/EmbyNasBridge')
 disk = Path('/vol00/HSH721414ALN6M0_VFG38XJD')
 unit = Path('/etc/systemd/system/nasbridge.service')
 conf = Path('/etc/nasbridge.env')
-paths = dict(SSD=base/'downloads', QB_SSD=base/'downloads', STATE=base/'state',
+paths = dict(SSD=base/'downloads', STATE=base/'state',
              SCRATCH=base/'scratch', LIBRARY=disk/'JAV/EmbyNasBridge')
 params = dict(**paths, EMBY_LIBRARY='/vol2/1000/MAIN-HDD/HC620-1/JAV/EmbyNasBridge',
               EMBY_FOLDER_ID='30407', EMBY='http://127.0.0.1:8096/emby',
-              QB='http://127.0.0.1:8085', QB_LOCAL='yes', POLL=10,
+              POLL=10,
               BIND='192.168.8.10', PORT=8765)
 template = f"""[Unit]
 Description=Emby NAS Bridge
