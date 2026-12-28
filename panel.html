@@ -14,6 +14,28 @@
 #log pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;background:#102d39;color:#d9f3ec;border-radius:10px;padding:14px;font:13px/1.8 monospace}
 #log summary{cursor:pointer;color:#116856;font-weight:600}#log details{margin:14px 0}#log button{margin:4px}
 #log .stage{color:#116856;font-weight:600;margin:4px 0}#log .bad{color:#ad342c}
+#log .task{border-top:1px solid #dce5eb;padding:16px 0;display:grid;grid-template-columns:114px minmax(0,1fr);gap:0 18px;align-items:start;overflow-wrap:anywhere}
+#log .task div{padding:0;border:0;min-width:0}
+#log .task-time{display:grid;color:#516878;font-size:13px;font-variant-numeric:tabular-nums;line-height:1.5}
+#log .task-time span{font-weight:600;color:#254a59;font-size:15px}
+#log .task-time small{color:#866113}
+#log .task-main{display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap}
+#log .task-main b{min-width:0;margin-right:10px}
+#log .task-main button{padding:7px 12px;font-size:14px;margin:0}
+#log .task-main .task-toggle{background:#e5f4f0;color:#07594b;margin-left:auto}
+#log .task-main .task-toggle[aria-expanded=true]{background:#254a59;color:white}
+#log .task-extra{flex-basis:100%}#log .task-extra:empty{display:none}#log .task-extra p{margin:4px 0}
+#log .task-events{grid-column:1/-1;margin:12px 0 0;max-height:260px}
+#log .task-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0;border:none;margin-bottom:8px}
+#log .task-filters button{margin:0;padding:8px 12px}
+#log .task-filters input{max-width:100%;margin-right:auto}
+@media(max-width:680px){
+ main{padding:12px}section{padding:16px}
+ #log .task{grid-template-columns:minmax(0,1fr);row-gap:6px}
+ #log .task-time{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+ #log .task-time span{font-size:13px}#log .task-main .task-toggle{margin-left:0}
+ #log .task-summary,#log .task-filters input{flex-basis:100%}
+}
 </style>
 <header><div><strong><i>▥</i>　NAS Bridge</strong><span>管理中心</span><button hidden id="exit">退出</button></div></header>
 <main>
@@ -24,7 +46,7 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const groups=[
-['任务','进行中的任务优先。刷新或关闭网页不会中断 NAS 后台处理。',{}],
+['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
 ['下载器','本机免登录仅适用于已允许本机访问的回环接口。',{THUNDER_FIRST:'优先使用 Windows 迅雷',QB:'qBittorrent 地址',QB_LOCAL:'允许回环免登录',QB_USER:'用户名',QB_PASSWORD:'密码',QB_SSD:'下载器看到的 SSD 路径',MAX_DOWNLOADS:'同时下载上限',POLL:'轮询间隔（秒）',REMOVE_QB_AFTER_IMPORT:'入库后删除 qB 任务及下载副本'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
@@ -170,6 +192,206 @@ async function previewSwitch(box){
  };
  await update({});
 }
+function taskTimestamp(t){
+ const d=new Date(t.created*1000);
+ if(!Number.isFinite(t.created)||t.created<=0||!Number.isFinite(+d)){
+  const unknown=make('small','触发时间未知');
+  unknown.className='task-time';
+  return unknown;
+ }
+ const pad=n=>String(n).padStart(2,'0');
+ const clock=[d.getHours(),d.getMinutes(),d.getSeconds()].map(pad).join(':');
+ const time=make('time',[d.getFullYear(),pad(d.getMonth()+1),pad(d.getDate())].join('-'));
+ time.className='task-time';time.dateTime=d.toISOString();
+ time.append(make('span',clock));
+ if(t.createdEstimated)time.append(make('small','约 · 首条日志'));
+ time.title=t.createdEstimated?'旧任务没有记录触发时间，按最早保留的日志估算':'任务触发时间';
+ return time;
+}
+function updateLog(box,rows){
+ const text=rows.map(x=>new Date(x.stamp*1000).toLocaleString()+'  '+({error:'错误',warn:'等待',info:'进度',skip:'跳过'}[x.level]||x.level)+'  '+x.code+'  '+x.detail).join('\n')||'暂无日志';
+ if(box.textContent===text)return;
+ const top=box.scrollTop,height=box.scrollHeight;
+ box.textContent=text;
+ if(top>0)box.scrollTop=top+Math.max(0,box.scrollHeight-height);
+}
+function taskView(root){
+ const stamp=make('small','正在读取实时状态…'),list=make('article',''),trace=make('details','');
+ const events=make('pre','读取中…'),disks=make('aside','');
+ trace.append(make('summary','全部任务日志 · 最近 100 条'),events);
+ const find=make('input',''),prev=make('button','上一页'),next=make('button','下一页'),pageInfo=make('small','');
+ const filters=make('div','');filters.className='task-filters';
+ filters.append(find,prev,pageInfo,next);
+ root.append(filters,stamp,trace,disks,list);
+ const rows=new Map();
+ let page=0,search='',timer,polling=false,again=false,order='',space='';
+ function refresh(delay=0){
+  if(polling){again=true;return}
+  if(timer!=null)clearTimeout(timer);
+  timer=setTimeout(poll,delay);
+ }
+ trace.ontoggle=()=>refresh();
+ find.type='search';find.placeholder='按番号筛选';find.setAttribute('aria-label','按番号筛选');
+ find.oninput=()=>{page=0;search=find.value.trim();refresh(250)};
+ prev.onclick=()=>{page=Math.max(0,page-1);prev.disabled=true;refresh()};
+ next.onclick=()=>{page++;next.disabled=true;refresh()};
+ function createRow(t){
+  const entry=make('article',''),main=make('div',''),log=make('button','查看日志'),box=make('pre','读取中…');
+  entry.className='task';main.className='task-main';
+  box.className='task-events';box.id='task-events-'+t.h;box.hidden=true;
+  box.tabIndex=0;box.setAttribute('aria-label',t.code+' 任务日志 · 最近 100 条');
+  log.className='task-toggle';log.setAttribute('aria-controls',box.id);
+  log.setAttribute('aria-expanded','false');
+  log.onclick=()=>{
+   box.hidden=!box.hidden;
+   log.setAttribute('aria-expanded',String(!box.hidden));
+   log.textContent=box.hidden?'查看日志':'收起日志';
+   refresh();
+  };
+  return {entry,main,log,box};
+ }
+ function render(data){
+  page=data.page||0;
+  const total=data.total??data.tasks.length;
+  pageInfo.textContent=' 第 '+(page+1)+' / '+Math.max(1,Math.ceil(total/20))+' 页 · 共 '+total+' 项 ';
+  prev.disabled=!page;next.disabled=(page+1)*20>=total;
+  stamp.textContent='每 2 秒更新 · '+new Date(data.now*1000).toLocaleTimeString()+'　'+data.watch;
+  if(trace.open)updateLog(events,data.events);
+  const diskKey=JSON.stringify(data.disks||[]);
+  if(space!==diskKey){
+   space=diskKey;disks.replaceChildren();
+   const gib=n=>(n/1073741824).toFixed(2)+' GiB';
+   for(const disk of data.disks||[]){
+    disks.append(make('p',(disk.low?'⚠ 空间不足 · ':'')+disk.path+' · 可用 '+gib(disk.free)+' · 断点占用 '+gib(disk.used)));
+   }
+  }
+  // Keep each open log attached to the task hash, even when two versions share a code.
+  const visible=new Set(data.tasks.map(t=>t.h));
+  for(const h of rows.keys())if(!visible.has(h))rows.delete(h);
+  for(const {events:history,...t} of data.tasks){
+   if(!rows.has(t.h))rows.set(t.h,createRow(t));
+   const row=rows.get(t.h);
+   if(!row.box.hidden&&history)updateLog(row.box,history);
+   const snapshot=JSON.stringify([t,t.h===data.running]);
+   if(snapshot===row.snapshot)continue;
+   const line=row.main,extra=make('div','');
+   if(!row.snapshot||row.created!==t.created||row.estimated!==t.createdEstimated){
+    row.entry.replaceChildren(taskTimestamp(t),line,row.box);
+    row.created=t.created;row.estimated=t.createdEstimated;
+   }
+   extra.className='task-extra';
+   const summary=make('span','');summary.className='task-summary';
+   const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
+   summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+phase));
+   if(t.error){const error=make('p',t.error);error.className='bad';extra.append(error)}
+   line.replaceChildren(summary,row.log);
+   if(t.phase==='skipped'&&t.mode==='inbox'&&!t.normalOnly&&t.src!=='LTX'){
+    const redo=make('button','按 LTX 重新导入');
+    redo.onclick=async()=>{
+     if(!confirm('确认 '+t.code+' 是 LTX？收录成功后删除导入源视频，开启覆盖时会删除低于 4K 的旧普通版。'))return;
+     redo.disabled=true;
+     try{await api('import-ltx',{h:t.h});msg('已提交后台重新导入');refresh()}catch(e){msg(e.message,true);redo.disabled=false}
+    };
+    line.append(redo);
+   }
+   if(t.subs)extra.append(make('p',t.subs));
+   function offer(action,title,warning){
+     const button=make('button',title);
+     button.onclick=async()=>{
+       if(!confirm(t.code+'：'+warning))return;
+       button.disabled=true;
+       try{await api(action,{h:t.h});msg('已处理');row.snapshot=null;refresh()}
+       catch(e){msg(e.message,true);button.disabled=false}
+     };
+     line.append(button);
+   }
+   if(t.phase==='skipped'&&t.mode==='inbox')offer('keep-both','独立并存','保留已有版本，新建独立目录。成功后移走导入源视频。');
+   if(t.phase==='cleanup'&&t.error&&t.mode!=='inbox')offer('keep-download','保留下载副本并结束','重新确认 Emby 已收录后结束本任务，不删除 qB 任务或下载文件。');
+   if(t.h===data.running)summary.append(make('b','　执行中'));
+   if(t.error==='无归属记录的临时文件，保留待核对')offer('quarantine','隔离断点并重试','把无法认领的临时文件移到同盘隔离区，不删除。源文件将重新处理。');
+   if(t.partial!=null){
+     extra.append(make('small','暂存 '+(t.partial/1073741824).toFixed(2)+' GiB '));
+     if(t.phase==='cancelled')offer('discard','清理断点','核对源视频后只清理本任务的临时文件。');
+     else if(t.error)offer('restart-copy','放弃断点重写','保留原视频，删除本任务的临时文件并从头写入。');
+   }
+   if(t.progress){
+    const p=t.progress;
+    const stage=make('p',p.detail+(p.pct!=null?' · '+p.pct+'%':'')+(p.extra?' · '+p.extra:''));
+    stage.className='stage';
+    const elapsed=make('span','');elapsed.dataset.since=p.since;stage.append(elapsed);
+    const meter=make('progress','');meter.max=100;if(p.pct!=null)meter.value=p.pct;
+    meter.setAttribute('aria-label',p.detail);
+    extra.append(stage,meter);
+   }
+   line.className='task-main'+(t.error?' bad':'');
+   if(t.phase==='done'){
+    const verify=make('button','核对 Emby 收录');
+    verify.onclick=async()=>{
+     verify.disabled=true;
+     try{const row=await api('verify',{h:t.h});verify.textContent=row.indexed?'已收录 · ID '+row.id:'尚未查到，点击复查'}
+     catch(e){msg(e.message,true)}finally{verify.disabled=false}
+    };
+    line.append(verify);
+   }
+   if(t.phase==='deferred'&&t.reason)extra.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
+   if((t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
+    const removed=t.phase==='waiting'&&t.error==='下载任务已被移除';
+    if(t.failedEd2kId){
+     const again=make('button','重新提交 ED2K');
+     again.onclick=async()=>{
+      if(!confirm('请先在虚拟机迅雷中确认旧任务 '+t.failedEd2kId+' 已移除，且没有下载数据。重新提交 '+t.code+' 将新建任务，可能重复下载。继续？'))return;
+      again.disabled=true;
+      try{
+       const r=await api('resubmit-ed2k',{h:t.h,tid:t.failedEd2kId});
+       if(!r.retried)throw Error('任务状态已变化，请刷新后再试');
+       row.snapshot=null;refresh()
+      }catch(e){msg(e.message,true);again.disabled=false}
+     };
+     line.append(again)
+    }
+    for(const action of [removed?'resubmit':'retry','cancel']){
+     if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
+     const btn=make('button',action==='resubmit'?'重新提交 qB':action==='retry'?(t.phase==='skipped'?'重新检查':t.failedEd2kId?'复查原任务':'重试'):'取消失败任务');
+     btn.onclick=async()=>{
+      const hint=action==='resubmit'?'将重新提交此下载任务，可能再次下载文件。':action==='cancel'?'保留源文件，清理可安全确认的临时断点。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
+      if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
+      btn.disabled=true;
+      try{
+       const r=await api(action,{h:t.h});
+       if(!(action==='cancel'?r.cancelled:r.retried))throw Error('任务状态已变化，请刷新后再试');
+       row.snapshot=null;refresh()
+      }catch(e){msg(e.message,true);btn.disabled=false}
+     };
+     line.append(btn);
+    }
+   }
+
+   line.append(extra);
+   row.snapshot=snapshot;
+  }
+  const key=JSON.stringify([...visible]);
+  if(order!==key){
+   order=key;
+   list.replaceChildren(...(visible.size?data.tasks.map(t=>rows.get(t.h).entry):[make('p','暂无任务')]));
+  }
+  for(const x of list.querySelectorAll('[data-since]'))x.textContent=' · 已用 '+Math.max(0,data.now-Number(x.dataset.since))+' 秒';
+ }
+ async function poll(){
+  if(!stamp.isConnected)return;
+  polling=true;timer=null;
+  try{
+   const opened=[...rows].filter(([,r])=>!r.box.hidden).map(([h])=>h);
+   const data=await api('live',{opened,showAll:trace.open===true,page,search});
+   if(stamp.isConnected&&!again)render(data);
+  }catch(e){stamp.textContent='状态刷新失败：'+e.message+'，正在重新连接。NAS 任务不受影响。'}
+  finally{
+   polling=false;
+   if(stamp.isConnected)refresh(again?0:2000);
+   again=false;
+  }
+ }
+ poll();
+}
 function show(){
  cookieRevision++;
 
@@ -193,142 +415,7 @@ function show(){
  if(name==='下载器')el('log').append(make('p','Windows 迅雷助手'+(state.thunderOnline?'在线':'离线')+'（重新读取可刷新）'));
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
- if(!tab){
-
-  const stamp=make('small','正在读取实时状态…'),list=make('article',''),trace=make('details','');
-  trace.id='trace';trace.append(make('summary','查看运行日志 · 最近 100 条'));
-  const events=make('pre','');trace.append(events);
-  const find=make('input',''),prev=make('button','上一页'),next=make('button','下一页'),pageInfo=make('small','');
-  let page=0,search='';
-  find.type='search';find.placeholder='按番号筛选';find.setAttribute('aria-label','按番号筛选');
-  find.oninput=()=>{page=0;search=find.value.trim()};
-  prev.onclick=()=>{page=Math.max(0,page-1)};
-  next.onclick=()=>{page++;next.disabled=true};
-  el('log').append(find,prev,pageInfo,next,make('br',''),stamp,list,trace);
-  let last='',filter='',filterName='';
-  async function poll(){
-   if(!stamp.isConnected)return;
-   try{
-    const selected=filter;
-    const requested=page,query=search;
-    const data=await api('live',{h:selected,page,search});
-    if(!stamp.isConnected)return;
-    if(requested!==page||query!==search){setTimeout(poll,50);return}
-    page=data.page||0;
-    const total=data.total??data.tasks.length;
-    pageInfo.textContent=' 第 '+(page+1)+' / '+Math.max(1,Math.ceil(total/20))+' 页 · 共 '+total+' 项 ';
-    prev.disabled=!page;next.disabled=(page+1)*20>=total;
-    stamp.textContent='每 2 秒更新 · '+new Date(data.now*1000).toLocaleTimeString()+'　'+data.watch;
-    if(selected===filter){
-     trace.firstChild.textContent='查看运行日志 · '+(filterName||'全部任务')+'（最近 100 条）';
-     events.textContent=data.events.map(x=>new Date(x.stamp*1000).toLocaleString()+'  '+({error:'错误',warn:'等待',info:'进度',skip:'跳过'}[x.level]||x.level)+'  '+x.code+'  '+x.detail).join('\n')||'暂无记录，日志从本次升级开始。';
-    }
-    const snapshot=JSON.stringify([data.tasks,data.disks,data.running]);
-    if(snapshot!==last){
-     last=snapshot;list.replaceChildren();
-     const all=make('button','全部日志');
-     all.onclick=()=>{filter=filterName='';trace.open=true;events.textContent='读取中…'};
-     list.append(all);
-     for(const disk of data.disks||[]){
-       const gib=n=>(n/1073741824).toFixed(2)+' GiB';
-       list.append(make('p',(disk.low?'⚠ 空间不足 · ':'')+disk.path+' · 可用 '+gib(disk.free)+' · 断点占用 '+gib(disk.used)));
-     }
-  if(!data.tasks.length)list.append(make('p','暂无任务'));
-  for(const t of data.tasks){
-   const line=make('div','');
-   line.append(make('b',t.code+'　'),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+({indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase)+' '+t.error+' '));
-   const log=make('button','查看日志');
-   log.onclick=()=>{filter=t.h;filterName=t.code;events.textContent='读取中…';trace.open=true;trace.scrollIntoView({block:'nearest'})};
-   line.append(log);
-   if(t.phase==='skipped'&&t.mode==='inbox'&&!t.normalOnly&&t.src!=='LTX'){
-    const redo=make('button','按 LTX 重新导入');
-    redo.onclick=async()=>{
-     if(!confirm('确认 '+t.code+' 是 LTX？收录成功后删除导入源视频，开启覆盖时会删除低于 4K 的旧普通版。'))return;
-     redo.disabled=true;
-     try{await api('import-ltx',{h:t.h});msg('已提交后台重新导入')}catch(e){msg(e.message,true);redo.disabled=false}
-    };
-    line.append(redo);
-   }
-   if(t.subs)line.append(make('p',t.subs));
-   function offer(action,title,warning){
-     const button=make('button',title);
-     button.onclick=async()=>{
-       if(!confirm(t.code+'：'+warning))return;
-       button.disabled=true;
-       try{await api(action,{h:t.h});msg('已处理');last=''}
-       catch(e){msg(e.message,true);button.disabled=false}
-     };
-     line.append(button);
-   }
-   if(t.phase==='skipped'&&t.mode==='inbox')offer('keep-both','独立并存','保留已有版本，新建独立目录。成功后移走导入源视频。');
-   if(t.phase==='cleanup'&&t.error&&t.mode!=='inbox')offer('keep-download','保留下载副本并结束','重新确认 Emby 已收录后结束本任务，不删除 qB 任务或下载文件。');
-   if(t.h===data.running)line.append(make('b','　执行中'));
-   if(t.error==='无归属记录的临时文件，保留待核对')offer('quarantine','隔离断点并重试','把无法认领的临时文件移到同盘隔离区，不删除。源文件将重新处理。');
-   if(t.partial!=null){
-     line.append(make('small','暂存 '+(t.partial/1073741824).toFixed(2)+' GiB '));
-     if(t.phase==='cancelled')offer('discard','清理断点','核对源视频后只清理本任务的临时文件。');
-     else if(t.error)offer('restart-copy','放弃断点重写','保留原视频，删除本任务的临时文件并从头写入。');
-   }
-   if(t.progress){
-    const p=t.progress;
-    const stage=make('p',p.detail+(p.pct!=null?' · '+p.pct+'%':'')+(p.extra?' · '+p.extra:''));
-    stage.className='stage';
-    const elapsed=make('span','');elapsed.dataset.since=p.since;stage.append(elapsed);
-    const meter=make('progress','');meter.max=100;if(p.pct!=null)meter.value=p.pct;
-    meter.setAttribute('aria-label',p.detail);
-    line.append(stage,meter);
-   }
-   if(t.error)line.className='bad';
-   if(t.phase==='done'){
-    const verify=make('button','核对 Emby 收录');
-    verify.onclick=async()=>{
-     verify.disabled=true;
-     try{const row=await api('verify',{h:t.h});verify.textContent=row.indexed?'已收录 · ID '+row.id:'尚未查到，点击复查'}
-     catch(e){msg(e.message,true)}finally{verify.disabled=false}
-    };
-    line.append(verify);
-   }
-   if(t.phase==='deferred'&&t.reason)line.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
-   if((t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
-    const removed=t.phase==='waiting'&&t.error==='下载任务已被移除';
-    if(t.failedEd2kId){
-     const again=make('button','重新提交 ED2K');
-     again.onclick=async()=>{
-      if(!confirm('请先在虚拟机迅雷中确认旧任务 '+t.failedEd2kId+' 已移除，且没有下载数据。重新提交 '+t.code+' 将新建任务，可能重复下载。继续？'))return;
-      again.disabled=true;
-      try{
-       const r=await api('resubmit-ed2k',{h:t.h,tid:t.failedEd2kId});
-       if(!r.retried)throw Error('任务状态已变化，请刷新后再试');
-       state=await api('read');show()
-      }catch(e){msg(e.message,true);again.disabled=false}
-     };
-     line.append(again)
-    }
-    for(const action of [removed?'resubmit':'retry','cancel']){
-     if(action==='cancel'&&!['local','queued','waiting','deferred'].includes(t.phase))continue;
-     const btn=make('button',action==='resubmit'?'重新提交 qB':action==='retry'?(t.phase==='skipped'?'重新检查':t.failedEd2kId?'复查原任务':'重试'):'取消失败任务');
-     btn.onclick=async()=>{
-      const hint=action==='resubmit'?'将重新提交此下载任务，可能再次下载文件。':action==='cancel'?'保留源文件，清理可安全确认的临时断点。':(t.mode==='inbox'?'收录成功后删除导入源视频。':'')+'覆盖任务确认入库后会删除旧版。';
-      if(!confirm(btn.textContent+' '+t.code+'？'+hint))return;
-      btn.disabled=true;
-      try{
-       const r=await api(action,{h:t.h});
-       if(!(action==='cancel'?r.cancelled:r.retried))throw Error('任务状态已变化，请刷新后再试');
-       state=await api('read');show()
-      }catch(e){msg(e.message,true);btn.disabled=false}
-     };
-     line.append(btn);
-    }
-   }
-   list.append(line)
-  }
-    }
-    for(const x of list.querySelectorAll('[data-since]'))x.textContent=' · 已用 '+Math.max(0,data.now-Number(x.dataset.since))+' 秒';
-   }catch(e){stamp.textContent='状态刷新失败：'+e.message+'，正在重新连接。NAS 任务不受影响。'}
-   if(stamp.isConnected)setTimeout(poll,2000);
-  }
-  poll();
- }
+ if(!tab)taskView(el('log'));
  for(const [k,label] of Object.entries(fields)){
   const secret=!(k in state.values),l=make('div',''),x=document.createElement(flags.includes(k)?'select':'input');
   l.className='setting';addHelp(l,x,k,label);

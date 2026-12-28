@@ -20,23 +20,85 @@ for(const [k,label] of Object.entries(fields)){
 console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, accessible descriptions');
 
 ;(async()=>{
- const nodes={},timers=[];
+ const nodes={},timers=[],polls=[];
  function element(tag){
    return {...node(),tag,isConnected:true,dataset:{},get firstChild(){return this.children[0]},
-     replaceChildren(){this.children=[]},querySelectorAll(){return []},scrollIntoView(){}};
+     replaceChildren(...items){this.children=items},querySelectorAll(){return []}};
  }
  const data={now:100,watch:'OK',events:[{level:'info',code:'TEST-771',detail:'step',stamp:99}],
-   tasks:[{code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',progress:{detail:'copy',pct:43,since:90}}]};
+   tasks:[{code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',created:90,progress:{detail:'copy',pct:43,since:90}},
+          {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true},
+          {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null}],total:24};
+ const pageTwo={code:'TEST-773',h:'l',mode:'new',src:'JavDB',phase:'done',created:40};
+ let delay;
+ const responses=async (path,init)=>{
+   assert.equal(path,'/settings/live');
+   const req=JSON.parse(init.body);polls.push(req);
+   const tasks=(req.page?[pageTwo]:data.tasks).filter(t=>t.code.includes(req.search)).map(t=>({
+     ...t,events:req.opened.includes(t.h)?[{...data.events[0],code:t.code,detail:'only-'+t.h}]:undefined
+   }));
+   const result={...data,page:req.page,tasks,events:req.showAll?data.events:[]};
+   if(delay)await delay;
+   return {ok:true,json:async()=>result};
+ };
  const dom={document:{getElementById:id=>nodes[id]??=element(id),createElement:element,createTextNode:text=>({textContent:text}),addEventListener(){}},
-  fetch:async()=>({ok:true,json:async()=>data}),setTimeout:f=>timers.push(f)};
+  fetch:responses,setTimeout:f=>{timers.push(f);return f},clearTimeout:f=>{const i=timers.indexOf(f);if(i>=0)timers.splice(i,1)}};
  vm.runInNewContext(js+';state={tasks:[]};show()',dom);
  await new Promise(r=>setImmediate(r));
  function flat(n){return [n,...(n.children||[]).flatMap(flat)]}
  assert(flat(nodes.log).some(n=>n.tag==='progress'&&n.value===43));
- assert(flat(nodes.log).some(n=>n.tag==='pre'&&n.textContent.includes('TEST-771')));
+ const list=nodes.log.children.at(-1),trace=nodes.log.children.find(n=>n.tag==='details');
+ const [first,second,unknown]=list.children;
+ assert.equal(first.firstChild.tag,'time');
+ assert.equal(first.firstChild.dateTime,new Date(90000).toISOString());
+ assert.match(first.firstChild.firstChild.textContent,/^\d\d:\d\d:\d\d$/);
+ assert(flat(second.firstChild).some(n=>n.textContent.includes('首条日志')));
+ assert.equal(unknown.firstChild.textContent,'触发时间未知');
+ const taskToggle=entry=>flat(entry).find(n=>n.className==='task-toggle');
+ const log=entry=>entry.children.at(-1);
+ assert(log(first).hidden&&log(second).hidden&&!polls[0].opened.length&&!polls[0].showAll);
+ taskToggle(first).onclick();taskToggle(second).onclick();
+ assert.equal(timers.length,1);
+ await timers.shift()();
+ assert.deepEqual(polls.at(-1).opened,['h','j']);
+ assert(!log(first).hidden&&!log(second).hidden&&log(unknown).hidden);
+ assert(log(first).textContent.endsWith('only-h')&&log(second).textContent.endsWith('only-j'));
+ assert.equal(taskToggle(first)['aria-controls'],log(first).id);
+ assert.equal(taskToggle(first)['aria-expanded'],'true');
+ const firstLog=log(first);
+ firstLog.scrollTop=45;firstLog.scrollHeight=200;
  data.tasks[0].phase='done';delete data.tasks[0].progress;
+ data.tasks.reverse();data.tasks[1].created=120;data.tasks[1].createdEstimated=false;
  await timers.shift()();
  assert(flat(nodes.log).some(n=>n.textContent==='核对 Emby 收录'));
+ assert.equal(second.firstChild.dateTime,new Date(120000).toISOString());
+ assert.strictEqual(log(list.children.at(-1)),firstLog);
+ assert(!firstLog.hidden&&firstLog.scrollTop===45);
+ taskToggle(second).onclick();trace.open=true;trace.ontoggle();
+ await timers.shift()();
+ assert(polls.at(-1).showAll&&trace.children[1].textContent.includes('TEST-771'));
+ assert.deepEqual(polls.at(-1).opened,['h']);
+ assert(log(second).hidden&&!firstLog.hidden);
+ const next=flat(nodes.log).find(n=>n.textContent==='下一页');
+ const prev=flat(nodes.log).find(n=>n.textContent==='上一页');
+ next.onclick();await timers.shift()();
+ assert.equal(list.children.length,1);
+ assert(log(list.firstChild).hidden);
+ await timers.shift()();
+ assert.deepEqual(polls.at(-1).opened,[]);
+ prev.onclick();await timers.shift()();
+ assert(list.children.every(row=>log(row).hidden));
+ let resolvePoll;
+ delay=new Promise(r=>resolvePoll=r);
+ const inflight=timers.shift()();
+ const search=flat(nodes.log).find(n=>n.type==='search');
+ search.value='772';search.oninput();
+ assert.equal(timers.length,0);
+ resolvePoll();await inflight;delay=null;
+ await timers.shift()();
+ assert.equal(list.children.length,1);
+ assert(flat(list).some(n=>n.textContent==='TEST-772'));
+ console.log('PASS local/estimated/unknown trigger times, independent inline logs, progress, reorder, paging and in-flight filter changes');
  timers.length=0;
  dom.clearTimeout=()=>{};
  const replies=[{status:'format',message:'格式错误'},{status:'pending',message:'正在核对'},{status:'valid',message:'已登录'}];

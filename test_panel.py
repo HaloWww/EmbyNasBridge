@@ -121,3 +121,67 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
     try:assert call()['values']['POLL']=='3' and call()['values']['WATCH_NORMAL_DIR']==str(normal)
     finally:p.terminate();p.wait()
     print('PASS auth isolation, redaction, rejected updates, port rebind, DB migration, stale edits, single port, persistence')
+
+    # Simulate upgrading a previous database with incomplete, bounded history.
+    # All data stays under the temporary state root and no job is runnable.
+    import sqlite3
+    legacy=Path(tmp)/'legacy'
+    legacy.mkdir(mode=0o700)
+    env.update(STATE=str(legacy),PORT=str(free()))
+    url='http://127.0.0.1:'+env['PORT']
+    db=sqlite3.connect(legacy/'tasks.db')
+    a,b,c,d='a'*40,'b'*64,'c'*40,'d'*64
+    db.executescript("""
+        CREATE TABLE tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT);
+        CREATE TABLE events(id INTEGER PRIMARY KEY,h TEXT,code TEXT,stamp INTEGER,level TEXT,detail TEXT);
+    """)
+    db.executemany("INSERT INTO tasks VALUES(?,'TEST-101','JavDB','new','done','')",[(a,),(b,)])
+    db.executemany("INSERT INTO events(h,code,stamp,level,detail) VALUES(?,'TEST-101',?,'info',?)",
+                   [(a,1700000002,'later'),(a,1700000000,'earliest')])
+    db.commit()
+    p=launch()
+    try:
+        def by_id(result):return {t['h']:t for t in result['tasks']}
+        old=by_id(call())
+        assert old[a]['created']==1700000000 and old[a]['createdEstimated'] is True
+        assert old[b]['created'] is None and old[b]['createdEstimated'] is False
+        before=int(time.time())
+        with db:
+            db.execute("INSERT INTO tasks VALUES(?,'TEST-101','LTX','new','skipped','')",(c,))
+            db.execute("INSERT INTO tasks VALUES(?,'TEST-102','JavDB','inbox','done','')",(d,))
+            db.executemany("INSERT INTO events(h,code,stamp,level,detail) VALUES(?,'TEST-101',?,'info',?)",
+                           [(c,before,'log-'+str(i)) for i in range(101)])
+        live=call('live',opened=[a,c])
+        rows=by_id(live)
+        for key in (c,d):
+            assert before<=rows[key]['created']<=int(time.time()) and rows[key]['createdEstimated'] is False
+        assert not live['events'] and 'events' not in rows[b]
+        assert [e['detail'] for e in rows[a]['events']]==['earliest','later']
+        assert [e['detail'] for e in rows[c]['events']]==['log-'+str(i) for i in range(100,0,-1)]
+        assert call('live',h=a)['events']==rows[a]['events']
+        assert len(call('live',opened=[],showAll=True)['events'])==100
+        assert list(by_id(call('live',search='TEST-102',opened=[a,d])))==[d]
+        assert by_id(call('live',opened=[d]))[d]['events']==[]
+        for bad in (a,[c]*21,[[b]],['']):
+            call('live',400,opened=bad)
+        with db:
+            db.execute('DELETE FROM events')
+            db.execute("INSERT INTO events(h,code,stamp,level,detail) VALUES(?,'TEST-101',?,'info','new log')",(b,before))
+            # Explicit re-submission after cancellation is a fresh trigger.
+            db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(a,))
+            db.execute("UPDATE tasks SET phase='skipped' WHERE h=?",(a,))
+            # Re-checking a skipped job is a retry of the existing task.
+            db.execute("UPDATE tasks SET phase='done' WHERE h=?",(c,))
+        after=by_id(call('live',opened=[]))
+        assert after[a]['created']>=before and not after[a]['createdEstimated']
+        assert after[c]['created']==rows[c]['created']
+        print('PASS legacy task times, exact creation, re-submission and independent inline logs by ID')
+    finally:
+        db.close()
+        p.terminate();p.wait()
+    p=launch()
+    try:
+        rows=by_id(call('live',opened=[]))
+        assert rows[b]['created'] is None and rows[a]['created']==after[a]['created']
+        print('PASS restart keeps missing times unknown despite later logs')
+    finally:p.terminate();p.wait()

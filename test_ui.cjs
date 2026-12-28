@@ -3,8 +3,9 @@ const source=require('node:fs').readFileSync('nas.user.js','utf8');
 const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
-  const negative=type.startsWith('submit')||['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
-  const code=type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const fc=type.startsWith('fcrow'),jq=type.startsWith('jqrow');
+  const negative=fc||type.startsWith('submit')||['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
+  const code=fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative||type==='wishAndTag',watch;
@@ -15,7 +16,19 @@ async function run(type){
     return marked?[marker]:[{textContent:'求LTX破解榜',getAttribute:()=>'/tags?c7=39'}];
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
-  const calls=[],prompts=[],alerts=[],items=[row(code+'-LTX','a'),row('B','b')];
+  const calls=[],prompts=[],alerts=[],items=[row(code+'-HD','a'),row('B','b')];
+  if(jq){
+    items.push(row('[javdb.com]JQJ-016-LTX-无水印','d'));
+    items[2].innerText='JQJ-016-LTX-无水印 高清 4.80GB';
+    if(type==='jqrowmultiple')items.push(row(code+'-LTX-4K','c'));
+  }
+  if(fc){
+    for(const [i,name] of ['avfan08.com@FC2PPV-4901244_iris2.mp4','FC2PPV-4901244_SP_iris2.mp4',
+          'av4ch.com@fc2-4901244.mp4','avfan08.com@fc2-4901244_SP.mp4','fc2-49012440.mp4'].entries()){
+      const raw='ed2k://|file|'+name+'|123456|'+String(i).repeat(32)+'|/';
+      items.push({...row(name,'c'),href:'',raw,getAttribute(){return this.raw}});
+    }
+  }
   let direct=0;
   let bar,sync,opened=0,closed=0,launched='',reads=0;
   const ed='ed2k://|file|'+code+'-LTX.mp4|123456|'+ '1'.repeat(32)+'|/';
@@ -25,7 +38,7 @@ async function run(type){
     choice(ed,code+'0-LTX'),choice(ed.replace('-LTX','-LTX-4K').replace('1'.repeat(32),'2'.repeat(32)))];
   let copyListener,prevented=false,unsafeClicks=0;
   for(const item of items)item.after=b=>item.button=b;
-  const el=tag=>({tag,style:{},click(){launched=this.href},contains:()=>false,setAttribute(){},children:[],append(...a){this.children.push(...a)},remove(){this.isConnected=false},isConnected:true});
+  const el=tag=>({tag,style:{},click(){launched=this.href},contains:()=>false,setAttribute(){},children:[],append(...a){this.children.push(...a)},prepend(...a){this.children.unshift(...a)},remove(){this.isConnected=false},isConnected:true});
   const event={isTrusted:true,preventDefault(){},stopPropagation(){}};
   const write=()=>{throw Error('unexpected clipboard write')};
   const clipboard={writeText:write};
@@ -64,7 +77,7 @@ async function run(type){
       return type.startsWith('submitconflict')?'1':'2';
     },
     document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
-      querySelectorAll:q=>{reads++;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.equal(q,'.magnet-links a[href^="magnet:"]');return items},createElement:tag=>tag==='template'?{content:{
+      querySelectorAll:q=>{reads++;if(q.includes('magnet:'))return items;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.fail(q)},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
         querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:rawEd}}]:[]):
           q.includes('magnet:')&&['hit','wrong','different','changed'].includes(type)?[row(type==='wrong'?code+'0':code,'c')]:[]
@@ -91,6 +104,41 @@ async function run(type){
   const refresh=bar.children[3];
   assert.equal(direct,0);assert.equal(opened,0,'never visit LTXLib on page load');
   assert.equal(launched,'');
+  if(fc){
+    for(const item of items.slice(2,6))assert.match(item.button.textContent,/虚拟机迅雷/);
+    assert(!items[6].button);
+    const selected=items[Number(type.at(-1))+2],btn=selected.button;
+    if(type.includes('stale'))selected.raw=items[3].raw;
+    await btn.onclick(event);
+    if(type.includes('stale')){assert.equal(calls.length,1);return}
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].body.ed2k,selected.raw.replace('@','%40'));
+    assert.equal(calls[1].body.src,'JavDB');assert(!calls[1].body.magnet);
+    assert.equal(direct,0);assert.equal(opened,0);
+    console.log('PASS FC2 JavDB ED2K row routes to virtual Thunder as ordinary version',type);
+    return;
+  }
+  if(jq){
+    assert.match(items[2].button.textContent,/LTX/);
+    if(type==='jqrowmultiple'){
+      assert.equal(active().length,1);assert(!active()[0].textContent.includes('本页'));return;
+    }
+    const quick=active()[0];assert.match(quick.textContent,/本页 LTX/);
+    assert.match(active()[1].textContent,/LTXLib/);
+    if(type==='jqrowstale'){
+      items[2].href=items[0].href;await quick.onclick(event);sync();
+      assert(!quick.isConnected);assert.equal(calls.length,1);return;
+    }
+    const plain=type==='jqrowplain';
+    await (plain?items[0].button:type==='jqrowinline'?items[2].button:quick).onclick(event);
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].body.src,plain?'JavDB':'LTX');
+    assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+(plain?'a':'d').repeat(40));
+    if(!plain)assert.equal(calls[1].body.sizeBytes,Math.ceil(4.8*1024**3));
+    assert.equal(direct,0);assert.equal(opened,0);
+    console.log('PASS JavDB local LTX and ordinary magnets stay separate',type);
+    return;
+  }
   if(type.startsWith('submit')){
     const btn=items[0].button;
     await btn.onclick(event);
@@ -120,6 +168,7 @@ async function run(type){
   if(type==='under'){
     assert.equal(calls[0].body.code,'043026-100');
     items[0].innerText='043026_100 1.86GB, 16 files';
+    sync();
     await items[0].button.onclick(event);
     assert.equal(calls.at(-1).body.code,'043026-100');
     assert.equal(calls.at(-1).body.sizeBytes,Math.ceil(1.86*1024**3));
@@ -148,7 +197,7 @@ async function run(type){
     }
     console.log('PASS SONE-890: no LTXLib on load/refresh, wish is not availability:',type);return;
   }
-  assert.match(ltx.textContent,/有版本/);assert.equal(reads,0);
+  assert.match(ltx.textContent,/有版本/);assert.equal(reads,type==='existing'?0:1);
   if(type==='existing'){
     assert.match(ltx.textContent,/跳过重复下载/);assert.equal(direct,0);assert.equal(active().length,0);console.log('PASS already in Emby; no lookup');return;
   }
@@ -356,6 +405,7 @@ function testLinkHelpers(){
   testLinkHelpers();
   await testNasBoundary();
   await testSubmissionStatus();
+  for(const k of ['fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');

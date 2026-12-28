@@ -216,6 +216,28 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS index_wait(h TEXT PRIMARY KEY,started INTEGER,due INTEGER,tries INTEGER)')
         self.db.execute('CREATE TABLE IF NOT EXISTS partials(h TEXT PRIMARY KEY,path TEXT,device INTEGER,inode TEXT,source TEXT)')
         self.db.execute('CREATE INDEX IF NOT EXISTS events_task ON events(h,id)')
+        # Keep the six-column tasks table readable and writable by older releases.
+        # Register each timestamp in the same statement as the task, even for
+        # skipped or offline jobs which may have no progress log for a long time.
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS task_times(h TEXT PRIMARY KEY,created INTEGER,estimated INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS task_time_insert AFTER INSERT ON tasks BEGIN
+                INSERT OR REPLACE INTO task_times VALUES(NEW.h,CAST(strftime('%s','now') AS INTEGER),0);
+            END;
+            CREATE TRIGGER IF NOT EXISTS task_time_resubmit AFTER UPDATE OF phase ON tasks
+                WHEN OLD.phase='cancelled' AND NEW.phase IN ('queued','skipped') BEGIN
+                INSERT OR REPLACE INTO task_times VALUES(NEW.h,CAST(strftime('%s','now') AS INTEGER),0);
+            END;
+            CREATE TRIGGER IF NOT EXISTS task_time_delete AFTER DELETE ON tasks BEGIN
+                DELETE FROM task_times WHERE h=OLD.h;
+            END;
+            -- Freeze the earliest retained log once, including NULL when there
+            -- is no history. Later progress and log pruning must not move it.
+            INSERT INTO task_times(h,created,estimated)
+            SELECT t.h,MIN(e.stamp),COUNT(e.stamp)>0 FROM tasks t
+                LEFT JOIN events e ON e.h=t.h AND typeof(e.stamp)='integer' AND e.stamp>0
+                WHERE NOT EXISTS(SELECT 1 FROM task_times WHERE h=t.h) GROUP BY t.h;
+        """)
         self.db.execute('CREATE INDEX IF NOT EXISTS moves_restored ON moves(restored)')
         self.db.execute('CREATE TABLE IF NOT EXISTS keep_both(h TEXT PRIMARY KEY)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retired_files(h TEXT,name TEXT,claim TEXT,PRIMARY KEY(h,name))')
@@ -1989,7 +2011,9 @@ class API(BaseHTTPRequestHandler):
                     if self.path=='/settings/history':
                         result=[dict(x) for x in reader.db.execute('SELECT * FROM config_log ORDER BY id DESC LIMIT 500')]
                     elif self.path=='/settings/preview':result=reader.preview_mode(p)
-                    elif self.path=='/settings/live':result=panel.live(reader,cfg,p.get('h'),p.get('page',0),p.get('search',''))
+                    elif self.path=='/settings/live':
+                        result=panel.live(reader,cfg,p.get('h'),p.get('page',0),p.get('search',''),
+                                          opened=p.get('opened'),show_all=p.get('showAll') is True)
                     elif self.path=='/settings/read':result=panel.view(reader,cfg)
                     elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
                     elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)

@@ -54,14 +54,22 @@ def audit_delta(app,before,delta):
         else:parts.append(key+(' 已更新（隐藏内容）' if value else ' 已清除'))
     audit(app,'面板保存成功 · '+'；'.join(parts))
 
-def live(app,env,h=None,page=0,search=''):
+def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
     import time
+    if opened is not None:
+        if not isinstance(opened,list) or len(opened)>20 or any(not isinstance(x,str) or not 0<len(x)<=64 for x in opened):
+            raise ValueError('无效的日志任务列表')
+        opened=set(opened)
+    def logs(task_id):
+        sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if task_id else '')+'ORDER BY id DESC LIMIT 100'
+        return [dict(x) for x in app.db.execute(sql,(task_id,) if task_id else ())]
     page=max(0,int(page))
     term=str(search).strip().upper()[:64]
     running=getattr(app,'running_h',None)
     total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
-    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason FROM tasks LEFT JOIN deferred USING(h)
+    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated
+        FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
         WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
@@ -71,6 +79,8 @@ def live(app,env,h=None,page=0,search=''):
     tasks=[]
     for row in app.db.execute(query,(term,running,20*page)):
         task=dict(row)
+        task['createdEstimated']=bool(task['createdEstimated'])
+        if opened and task['h'] in opened:task['events']=logs(task['h'])
         if task['error'].startswith('错误：迅雷报告 ED2K 下载失败') and hasattr(app,'thunder'):
             old=app.thunder.failed_ed2k(app.db,task['h'])
             if old:task['failedEd2kId']=old[0]
@@ -82,8 +92,7 @@ def live(app,env,h=None,page=0,search=''):
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
         tasks.append(task)
-    sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if h else '')+'ORDER BY id DESC LIMIT 100'
-    return dict(tasks=tasks,page=page,total=total,running=running,disks=disks,events=[dict(x) for x in app.db.execute(sql,(h,) if h else ())],
+    return dict(tasks=tasks,page=page,total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):
@@ -94,7 +103,7 @@ def view(app,env):
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
     return dict(thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
-                tasks=live(app,env)['tasks'])
+                tasks=live(app,env,opened=[])['tasks'])
 
 def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
