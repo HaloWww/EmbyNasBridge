@@ -39,7 +39,14 @@ const setValue=tab=>(k,v)=>{
     setTimeout(()=>listener.fn(k,old,structuredClone(v),listener.tab!==tab),0);
 };
 const GM_registerMenuCommand=()=>{};
-function GM_openInTab(){errors.push('unexpected new tab');throw Error(errors.at(-1))}
+let loadMovie,opened=0,closed=0;
+function GM_openInTab(url,opts){
+  if(!['gated','auto-read','auto-wrong'].includes(test)||opts.active!==false||
+     !url.startsWith('https://ltxlib.dpdns.org/movie/JQJ-016#bridge=')||opened++)
+    throw Error('unexpected tab');
+  setTimeout(()=>loadMovie(new URL(url)),50);
+  return {close(){closed++}};
+}
 const magnet=id=>'magnet:?xt=urn:btih:'+id.repeat(40);
 function GM_xmlhttpRequest(r){
   if(r.url.startsWith('https://ltxlib.dpdns.org/')&&(r.headers?.Authorization||r.anonymous!==false||r.redirect!=='error'))
@@ -48,12 +55,12 @@ function GM_xmlhttpRequest(r){
     gets.push(r.url);
     const href=magnet('a')+'&amp;dn=JQJ-016-LTX.mp4';
     let responseText='<h1>JQJ-016</h1>'+(test==='empty'?'':'<a href="'+href+'">JQJ-016</a>');
-    if(['catalog','pending','gated'].includes(test)){
+    if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)){
       const code='JQJ-016',items=[{code:'JQJ-0169',link:magnet('d')},test==='catalog'?
         {code,resources:[{type:'magnet',name:'JQJ-0169.mp4',link:magnet('f')},
                          {type:'magnet',link:magnet('d')+'&dn=JQJ-017.mp4'},
                          {type:'magnet',link:magnet('c')}]}:{code,linkPending:true,link:''}];
-      const data={mode:'movie',code,gated:test==='gated',firstPage:{items}};
+      const data={mode:'movie',code,gated:test!=='pending',firstPage:{items}};
       responseText='<script id="__LTX_INIT__" type="application/json">'+JSON.stringify(data)+'</scr'+'ipt>';
     }
     return r.onload({status:200,finalUrl:r.url,responseText});
@@ -82,7 +89,7 @@ function install(location, document, unsafeWindow, tab) {
   let copies=0;
   const clipboard={write:async()=>{errors.push('clipboard write')},writeText:async()=>{errors.push('clipboard writeText')}};
   const original={...clipboard};
-  if(attached||test==='wrong-tab'){
+  loadMovie=async url=>{
     // Isolated DOM and clipboard, with the labels shown on the LTXLib detail page.
     const doc=document.implementation.createHTMLDocument('JQJ-016');
     doc.body.innerHTML='<main><h1>JQJ-016</h1><div class="resource-acts">'+
@@ -94,13 +101,14 @@ function install(location, document, unsafeWindow, tab) {
     copy.onclick=async()=>{
       copies++;
       if(test==='writeText')return setTimeout(()=>clipboard.writeText(magnet('b')),75);
-      const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([magnet('b')],{type:'text/plain'})),75));
+      const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([magnet('b')+(test==='auto-wrong'?'&dn=JQJ-0169':'')],{type:'text/plain'})),75));
       await clipboard.write([new ClipboardItem({'text/plain':payload})]);
     };
-    const url=new URL('https://ltxlib.dpdns.org/movie/'+(test==='wrong-tab'?'JQJ-0169':'JQJ-016'));
     await install(url,doc,
       {navigator:{clipboard},Blob,ClipboardItem,Promise,document:doc},'ltx');
-  }
+  };
+  if(attached||test==='wrong-tab')
+    await loadMovie(new URL('https://ltxlib.dpdns.org/movie/'+(test==='wrong-tab'?'JQJ-0169':'JQJ-016')));
   await install(location,document,window,'javdb');
   const bar=document.getElementById('nasBridgeStatus');
   const actions=bar.children[2];
@@ -117,22 +125,24 @@ function install(location, document, unsafeWindow, tab) {
     await new Promise(resolve=>setTimeout(resolve,10));
     await send();
     if(posts.length||!bar.textContent.includes('HTTP 200'))throw Error('used JavDB after failed lookup');
-  }else if(test==='gated'){
+  }else if(test==='auto-wrong'){
     await send();
-    if(posts.length||!bar.textContent.includes('未提交任务'))throw Error('gated lookup submitted a task');
+    if(posts.length||!bar.textContent.includes('未收到可核对'))throw Error('gated lookup submitted a task');
   }else if(test==='ordinary'||test==='row'){
     const buttons=list.querySelectorAll('.item button');
     if(buttons.length!==3)throw Error('missing row buttons');
     await click(buttons[test==='ordinary'?0:2]);
-  }else if(test==='readonly'){
+  }else if(test==='readonly'||test==='auto-read'){
     await click([...bar.querySelectorAll('button')].find(b=>b.textContent==='只读核对 LTXLib'));
     if(posts.length||!bar.textContent.includes('已核对磁力 1 条')||!bar.textContent.includes('未提交任务')||
-       !bar.textContent.includes('LTXLib 已打开的详情页')||bar.textContent.includes('magnet:')||values.size!==2)
+       !bar.textContent.includes(test==='auto-read'?'LTXLib 临时详情页':'LTXLib 已打开的详情页')||bar.textContent.includes('magnet:')||values.size!==2)
       throw Error('failed read-only lookup: '+bar.innerText);
   }else await send();
-  if(!['empty','gated','readonly'].includes(test)){
+  const auto=['gated','auto-read','auto-wrong'].includes(test);
+  if(opened!==Number(auto)||closed!==opened)throw Error('temporary tab lifecycle');
+  if(!['empty','auto-read','auto-wrong','readonly'].includes(test)){
     const job=posts[0], ordinary=test==='ordinary', row=ordinary||test==='row';
-    const id=attached?'b':({ordinary:'1',row:'3',catalog:'c',pending:'e'})[test]||'a';
+    const id=attached||auto?'b':({ordinary:'1',row:'3',catalog:'c',pending:'e'})[test]||'a';
     if(posts.length!==1||job?.src!==(ordinary?'JavDB':'LTX')||job.code!=='JQJ-016'||
        job.magnet!==magnet(id)||job.sizeBytes!==(row?Math.ceil(4.80*1024**3):undefined))
       throw Error('wrong resource: '+gets.length+' lookups, '+posts.length+' submissions; '+bar.innerText);
@@ -144,7 +154,7 @@ function install(location, document, unsafeWindow, tab) {
     throw Error('unexpected LTXLib item query');
   if([...values.keys()].some(k=>k==='ltx:request'||k.startsWith('lookup:')))
     throw Error('stale lookup request');
-  if(errors.length||copies!==Number(attached)||clipboard.writeText!==original.writeText||clipboard.write!==original.write)
+  if(errors.length||copies!==Number(attached||auto)||clipboard.writeText!==original.writeText||clipboard.write!==original.write)
     throw Error('unexpected side effects: '+copies+' copies; '+errors.join(', '));
   document.body.dataset.result='pass';
 })().catch(e=>document.body.dataset.error=e.message);
@@ -162,7 +172,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(page.encode())
 
-cases=('/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated',
+cases=('/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
        '/attached','/writeText','/readonly','/wrong-tab')
 with tempfile.TemporaryDirectory() as tmp,ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
     thread=threading.Thread(target=server.serve_forever,daemon=True)

@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.9
+// @version      0.7.10
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -15,10 +15,14 @@
 // @connect      localhost
 // @connect      ltxlib.dpdns.org
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // ==/UserScript==
 (async function(){
 'use strict';
+// Capture the request before client-side routing can rewrite the fragment.
+const initialHash=location.hash;
+if(document.readyState==='loading')
+  await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function ed2k(raw,match){
   if(typeof raw!=='string'||raw.length>4096)return;
@@ -154,12 +158,12 @@ if(location.hostname==='ltxlib.dpdns.org'){
     active=true;
     try{
       GM_setValue(key,{...req,accepted:true});
-      const result=await readMovie(key,req);
+      const result=await readMovie(key,req).catch(()=>({error:'LTXLib 详情页读取失败，请重新核对'}));
       if(result&&GM_getValue(key)&&req.expires>Date.now()&&location.pathname==='/movie/'+req.code)
         GM_setValue(key,{...req,result});
     }finally{active=false}
   }
-  const id=location.hash.match(/^#bridge=([0-9a-f-]{36})$/)?.[1];
+  const id=initialHash.match(/^#bridge=([0-9a-f-]{36})$/)?.[1];
   if(id)await answer(id);
   else if(typeof GM_addValueChangeListener==='function'){
     GM_addValueChangeListener('ltx:request',(_key,_old,id,remote)=>{
@@ -377,7 +381,7 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true};
 }
 function directRequest(url,options,parse){
   return new Promise(resolve=>{
@@ -426,20 +430,22 @@ async function probeOnly(value){
 async function pageLookup(code,open){
   if(!open&&typeof GM_addValueChangeListener!=='function')return null;
   const id=crypto.randomUUID(),key='lookup:'+id;
-  const expires=Date.now()+12000;
+  const expires=Date.now()+(open?18000:12000);
   GM_setValue(key,{code,expires});
   let tab;
   try{
     if(open)tab=GM_openInTab('https://ltxlib.dpdns.org/movie/'+code+'#bridge='+id,{active:false,insert:true});
     else GM_setValue('ltx:request',id);
-    for(let i=0;i<140&&Date.now()<expires;i++){
+    for(let i=0;i<200&&Date.now()<expires;i++){
       await sleep(i<10?45:100);
       const val=GM_getValue(key);
       if(val?.code!==code)return null;
+      if(tab?.closed&&!val.result)return {error:'LTXLib 临时页已关闭，未取得链接'};
       if(val.result)return {...val.result,source:open?'LTXLib 临时详情页':'LTXLib 已打开的详情页'};
-      if(!open&&!val.accepted&&i>=9)return null;
+      if(!open&&!val.accepted&&i>=15)return null;
     }
-    return {error:'LTXLib 详情页取链超时，未提交任务'};
+    return {error:GM_getValue(key)?.accepted?'LTXLib 已加载，等待同番号链接超时 · 未提交任务':
+      'LTXLib 临时页没有响应，请检查网站验证和油猴运行权限 · 未提交任务'};
   }finally{
     GM_deleteValue(key);
     if(!open&&GM_getValue('ltx:request')===id)GM_deleteValue('ltx:request');
@@ -450,6 +456,13 @@ async function resolveLtx(code){
   const page=await pageLookup(code,false);
   if(page?.rows?.length||page?.missing)return page;
   const hit=await directLookup(code);
+  if(!page&&hit.pending&&!hit.rows?.length){
+    if(pageCode()!==code||availability()!=='available')return {error:'当前页面已变化，未提交任务'};
+    ltx.textContent='LTXLib 正在后台加载详情页，等待复制链接…';
+    try{
+      return await pageLookup(code,true)||{error:'LTXLib 临时页没有返回链接 · 未提交任务'};
+    }catch{return {error:'无法打开 LTXLib 临时页 · 未提交任务'}}
+  }
   if(page?.error&&!hit.rows?.length)return {error:page.error+' · '+hit.error};
   return {...hit,source:hit.source||'LTXLib 直连'};
 }
@@ -486,7 +499,7 @@ bar.setAttribute('aria-live','polite');
 refresh.type='button';refresh.className='button is-small is-light';
 const verify=make('button','只读核对 LTXLib');
 verify.type='button';verify.className='button is-small is-light';
-verify.title='从 LTXLib 取链并核对番号，不提交任务，也不打开新网页';
+verify.title='仅核对链接，不提交任务。链接待加载时会临时打开后台标签页并自动关闭。';
 bar.append(library,ltx,actions,refresh,verify);
 (field.closest?.('.panel-block')||field).after(bar);
 const panel=field.closest?.('.video-meta-panel')||document.querySelector('.video-meta-panel');
@@ -632,7 +645,7 @@ async function send(event,button,src,item){
         ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
         if(!web&&!hit.missing&&!webFallback?.isConnected){
           webFallback=action('LTX',{web:true},'改用网页获取');
-          webFallback.title='仅点击此按钮才会临时打开 LTXLib 标签页';
+          webFallback.title='在后台重新加载 LTXLib 详情页并尝试取链';
           actions.append(webFallback);
         }
         return;
@@ -640,7 +653,7 @@ async function send(event,button,src,item){
       if(hit.rows[0].uri){showThunder(hit.rows);return}
       clearActions(button);
       button.textContent='发送中…';
-      ltx.textContent='LTX：有版本 · LTXLib 磁力（'+hit.rows.length+'）';
+      ltx.textContent='LTX：有版本 · '+(hit.source||'LTXLib')+' 磁力（'+hit.rows.length+'）';
       const index=hit.rows.length===1?0:Number(prompt('选择资源序号\n'+hit.rows.map((x,i)=>(i+1)+' '+x.label).join('\n')))-1;
       item=hit.rows[index];
       if(!item)return;
@@ -753,7 +766,7 @@ async function inspect(force=false){
     if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
       const b=action('LTX',null,'从 LTXLib 获取并发送');
-      b.title='仅使用 LTXLib 的资源。磁力发送到 NAS，ED2K 可选择虚拟机迅雷。';
+      b.title='仅使用 LTXLib 的资源，必要时临时在后台加载详情页。磁力发送到 NAS，ED2K 可选择虚拟机迅雷。';
       actions.append(b);
     }
     manual();
