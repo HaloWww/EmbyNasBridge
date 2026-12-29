@@ -421,6 +421,12 @@ async function testLinkHelpers(){
   assert.equal(handler,null);
   await late;
   assert.deepEqual(writes.slice(2),Array(4).fill('background text'));
+  const hashOnly='magnet:?xt=urn:btih:'+'8'.repeat(40);
+  const delayed=value=>({title:'',click(){setTimeout(()=>clip.writeText(value),1)}});
+  assert.equal(await buttonMagnet(delayed(hashOnly),match,150,'SONE-892',true),hashOnly);
+  assert.equal(await buttonMagnet(delayed(hashOnly+'&dn=SONE-8920.mp4'),match,150,'SONE-892',true),undefined);
+  assert.equal(await buttonMagnet(delayed(hashOnly),match,35,'SONE-892',false),undefined);
+  assert.equal(writes.at(-1),hashOnly);
   assert.deepEqual(Object.getOwnPropertyDescriptors(clip),before);
   console.log('PASS ED2K name, encoding, unsafe suffixes, number boundaries and clipboard restoration');
 }

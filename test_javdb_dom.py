@@ -70,6 +70,26 @@ function GM_openInTab(url,opts){
   return {close(){closed++}};
 }
 const magnet=id=>'magnet:?xt=urn:btih:'+id.repeat(40);
+if(test.startsWith('model-')){
+  const name='JQJ-016-UC.LTX模型破解.torrent';
+  const add=(label,dn,id)=>{
+    const row=document.createElement('div');
+    row.className='item';
+    row.innerHTML='<div class="magnet-name"><a><span class="name"></span><span class="meta">6.00GB</span></a></div>';
+    const a=row.querySelector('a');
+    a.setAttribute('href',magnet(id)+'&dn='+encodeURIComponent('[javdb.com]'+dn));
+    a.firstChild.textContent=label;
+    list.append(row);
+  };
+  add(name,name.replace('-016','-0169'),'6');
+  add(name,'JQJ-016-UC.torrent','7');
+  add('JQJ-016-UC.torrent',name,'8');
+  add('JQJ-016-非LTX模型破解.torrent','JQJ-016-非LTX模型破解.torrent','9');
+  if(test!=='model-mismatch')add(name,name,'c');
+  if(test==='model-dup')add(name,name,'C');
+  if(test==='model-ed')addEd();
+  if(test==='model-many'||test==='model-stale')add(name.replace('UC','4K'),name.replace('UC','4K'),'d');
+}
 let taskState=null,taskReads=0;
 const task={h:'d'.repeat(40),code:'JQJ-016',src:'LTX',phase:'waiting',detail:'迅雷下载中',pct:37,online:true,thunder:1};
 if(test==='restore'||test==='restore-error')taskState={...task,error:test==='restore-error'?'写入失败':''};
@@ -135,7 +155,11 @@ function GM_xmlhttpRequest(r){
   r.onload({status:200,responseText:r.url.endsWith('/status')?'{"count":0,"ltx":false}':'{"phase":"queued"}'});
 }
 function alert(s){errors.push(s)}
-function prompt(){throw Error('Unexpected prompt')}
+function prompt(){
+  if(test==='model-stale')list.lastElementChild.querySelector('a').setAttribute('href',magnet('f'));
+  if(test==='model-many'||test==='model-stale')return '2';
+  throw Error('Unexpected prompt');
+}
 </script>
 <script>
 function install(location, document, unsafeWindow, tab) {
@@ -187,6 +211,18 @@ function install(location, document, unsafeWindow, tab) {
   const actions=bar.children[2];
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
+  if(test.startsWith('model-')){
+    await send();
+    const job=posts[0];
+    const fallback=test==='model-mismatch';
+    const pick=fallback?'a':test==='model-many'?'d':'c';
+    if(errors.length||opened||gets.length!==Number(fallback)||posts.length!==Number(test!=='model-stale')||
+       (job&&(job.src!=='LTX'||job.code!=='JQJ-016'||
+        (test==='model-ed'?job.ed2k!==normalized:job.magnet!==magnet(pick)||job.sizeBytes!==(fallback?undefined:6*2**30)))))
+      throw Error('incorrect model selection '+gets.length+'/'+posts.length+' '+bar.innerText);
+    document.body.dataset.result='pass';
+    return;
+  }
   if(test.startsWith('restore')){
     const expect=s=>{
       if(!actions.textContent.includes(s)||!actions.querySelector('button:disabled')||list.querySelector('button'))
@@ -319,9 +355,12 @@ class Fixture(BaseHTTPRequestHandler):
         content=page
         if self.path.startswith('/auto-') or self.path=='/gated':
             content=content.replace('JQJ','IPX').replace('-016','-177')
+        if self.path.startswith('/model-'):
+            content=content.replace('JQJ','SONE').replace('-016','-576')
         self.wfile.write(content.encode())
 
-cases=('/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
+cases=('/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale',
+       '/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
        '/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
        '/ed-loading','/ed-repaint','/ed-conflict','/lib-copy','/lib-attr','/lib-wrong','/lib-other','/lib-download',
        '/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
