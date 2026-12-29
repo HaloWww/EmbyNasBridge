@@ -4,11 +4,11 @@ const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
   const fc=type.startsWith('fcrow'),jq=type.startsWith('jqrow');
-  const negative=fc||type.startsWith('submit')||['under','wish','wishOnly','wishAndTag','absent','late'].includes(type);
+  const negative=fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
   const code=fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
-  let marked=!negative||type==='wishAndTag',watch;
+  let marked=!negative,watch;
   const panel={querySelectorAll(q){
     if(q==='.review-buttons a,.review-buttons button')return type.startsWith('wish')?
       [{textContent:type==='wishOnly'?'想看破解版':'想看破解版\n  2'}]:[{textContent:'想看'}];
@@ -57,6 +57,8 @@ async function run(type){
         assert.equal(r.url,'https://ltxlib.dpdns.org/movie/'+code);
         assert(!r.headers?.Authorization&&!r.data);
         assert.equal(r.redirect,'error');
+        // Marker removal starts a status GET while the old click is still checking for an open tab.
+        if(negative||type==='changed'&&direct===1)return r.onload({status:404,finalUrl:r.url,responseText:''});
         if(type==='timeout')return r.ontimeout();
         if(type==='jqrowpending'){items.push(late);sync()}
         const status=type==='503'?503:type==='blocked'?403:type==='404'?404:200;
@@ -117,7 +119,7 @@ async function run(type){
   assert(library.textContent.includes(type==='hit'?'未入库':type==='existing'?'LTX':'普通版'));
   const active=()=>actions.children.filter(x=>x.isConnected);
   const refresh=bar.children[3];
-  assert.equal(direct,0);assert.equal(opened,0,'never visit LTXLib on page load');
+  assert.equal(direct,Number(negative));assert.equal(opened,0,'never open an LTX tab on page load');
   assert.equal(launched,'');
   if(fc){
     for(const item of items.slice(2,6))assert.match(item.button.textContent,/虚拟机迅雷/);
@@ -129,7 +131,7 @@ async function run(type){
     assert.equal(calls.length,2);
     assert.equal(calls[1].body.ed2k,selected.raw.replace('@','%40'));
     assert.equal(calls[1].body.src,'JavDB');assert(!calls[1].body.magnet);
-    assert.equal(direct,0);assert.equal(opened,0);
+    assert.equal(direct,1);assert.equal(opened,0);
     console.log('PASS FC2 JavDB ED2K row routes to virtual Thunder as ordinary version',type);
     return;
   }
@@ -205,7 +207,7 @@ async function run(type){
   if(negative){
     assert.equal(active().length,0);assert(items[0].button.isConnected);
     assert(!ltx.textContent.includes('有版本'));
-    assert.equal(ltx.textContent,type.startsWith('wish')?'LTX：无破解版':'LTX：未标记');
+    assert.equal(ltx.textContent,'LTX：无破解版');
     const stale=items[0].button;
     if(type==='late'){
       marked=true;watch();watch();
@@ -217,13 +219,13 @@ async function run(type){
       items[0].href='magnet:?xt=invalid';await stale.onclick(event);sync();assert(!stale.isConnected);
     }
     await refresh.onclick(event);
-    assert.equal(direct,0);assert.equal(opened,0);assert(calls.every(x=>x.path.endsWith('/status')));
+    assert.equal(direct,2);assert.equal(opened,0);assert(calls.every(x=>x.path.endsWith('/status')));
     if(type==='wish'){
       assert.equal(ltx.textContent,'LTX：无破解版');assert(items[1].button.isConnected);
       await items[1].button.onclick(event);
       assert.equal(calls.at(-1).body.src,'JavDB');assert.equal(opened,0);
     }
-    console.log('PASS SONE-890: no LTXLib on load/refresh, wish is not availability:',type);return;
+    console.log('PASS unmarked: one LTX GET on load and explicit recheck, no tab:',type);return;
   }
   assert.match(ltx.textContent,/有版本/);assert.equal(reads,type==='existing'?0:1);
   if(type==='existing'){
@@ -240,7 +242,7 @@ async function run(type){
   const pending=active()[0].onclick(event);
   if(type==='changed'){marked=false;watch()}
   await pending;
-  assert.equal(direct,1);assert.equal(opened,0);assert.equal(closed,0);
+  assert.equal(direct,type==='changed'?2:1);assert.equal(opened,0);assert.equal(closed,0);
   if(type.startsWith('page')){
     assert.equal(calls.length,beforeLookup);
     assert(active().some(b=>b.textContent==='改用网页获取'));

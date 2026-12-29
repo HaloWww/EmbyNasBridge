@@ -63,7 +63,9 @@ const setValue=tab=>(k,v)=>{
 const GM_registerMenuCommand=()=>{};
 let loadMovie,opened=0,closed=0;
 function GM_openInTab(url,opts){
-  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy','ed-loading'].includes(test)&&!test.startsWith('blob-')||opts.active!==false||
+  const expectsTab=['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy',
+    'ed-loading','discover-votes'].includes(test)||test.startsWith('blob-');
+  if(!expectsTab||opts.active!==false||
      !url.startsWith('https://ltxlib.dpdns.org/movie/JQJ-016#bridge=')||opened++)
     throw Error('unexpected tab');
   setTimeout(()=>loadMovie(new URL(url)),50);
@@ -93,6 +95,7 @@ if(test.startsWith('model-')){
   if(test==='model-many'||test==='model-stale')add(name.replace('UC','4K'),name.replace('UC','4K'),'d');
 }
 let taskState=null,taskReads=0;
+let finishDiscovery;
 const task={h:'d'.repeat(40),code:'JQJ-016',src:'LTX',phase:'waiting',detail:'迅雷下载中',pct:37,online:true,thunder:1};
 if(test==='restore'||test==='restore-error')taskState={...task,error:test==='restore-error'?'写入失败':''};
 if(test==='restore-legacy')taskState={...task,src:'JavDB',phase:'indexing'};
@@ -106,7 +109,28 @@ function GM_xmlhttpRequest(r){
     if(test==='model-timeout')return r.ontimeout();
     if(test==='model-403')return r.onload({status:403,finalUrl:r.url,responseText:'Access denied'});
     if(test==='model-missing')return r.onload({status:404,finalUrl:r.url,responseText:''});
+    if(test.startsWith('discover-')){
+      const reply=(status,responseText,finalUrl=r.url)=>r.onload({status,responseText,finalUrl});
+      if(test==='discover-timeout')return r.ontimeout();
+      if(test==='discover-403')return reply(403,'Forbidden');
+      if(test==='discover-gate')return reply(200,'<title>Just a moment...</title>');
+      if(test==='discover-unrelated')return reply(404,'','https://ltxlib.dpdns.org/movie/JQJ-0169');
+      if(test==='discover-404'||(test==='discover-refresh'&&gets.length===1))return reply(404,'');
+      if(test==='discover-late')return finishDiscovery=()=>reply(404,'');
+      if(test==='discover-empty')return reply(200,'<h1>未找到与「JQJ-016」匹配的作品</h1>');
+      const item={code:'JQJ-016',link:null,linkPending:false,linkType:null,size:7557706909,missing:false,waiting:false,pending:false};
+      if(test==='discover-wrong')item.code+='9';
+      if(test==='discover-pending')item.pending=true;
+      if(test==='discover-direct')item.link=magnet('e');
+      const data={mode:'movie',code:'JQJ-016',gated:true,firstPage:{items:[item],statusCounts:{all:1,ok:1,pending:0}}};
+      if(test==='discover-zero')data.firstPage={items:[],total:0,statusCounts:{all:0,ok:0,pending:0}};
+      if(test==='discover-waiting')data.firstPage.statusCounts={all:1,ok:0,pending:1};
+      const html='<script id="__LTX_INIT__" type="application/json">'+JSON.stringify(data)+'</scr'+'ipt>';
+      if(['discover-stale','discover-active','discover-busy'].includes(test))return finishDiscovery=()=>reply(200,html);
+      return reply(200,html);
+    }
     if(test.startsWith('rank-')){
+      if(test!=='rank-ltx')return r.onload({status:404,finalUrl:r.url,responseText:''});
       const data={mode:'movie',code:'JQJ-016',items:[{code:'JQJ-016',link:magnet('a')}]};
       return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify(data)});
     }
@@ -227,6 +251,12 @@ function install(location, document, unsafeWindow, tab) {
   // GZdnBJ has only the LTX top-250 badge, alongside an unrelated annual ranking.
   const rankCase=test.startsWith('rank-');
   const panel=document.querySelector('.video-meta-panel');
+  if(test.startsWith('discover-')){
+    panel.querySelector('a[href*="/tags?"]').remove();
+    if(test==='discover-active')taskState=task;
+    if(test==='discover-votes')panel.insertAdjacentHTML('beforeend',
+      '<div class="review-buttons"><a class="button crack-request-btn">想看破解版<span>17</span></a></div>');
+  }
   if(rankCase){
     panel.querySelector('a[href*="/tags?"]').remove();
     panel.insertAdjacentHTML('beforeend','<div class="panel-block"><div class="control ranking-tags">'+
@@ -244,11 +274,58 @@ function install(location, document, unsafeWindow, tab) {
   const actions=bar.children[2];
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
+  if(test.startsWith('discover-')){
+    const status=bar.children[1],verify=bar.lastElementChild;
+    const tick=()=>new Promise(resolve=>setTimeout(resolve,10));
+    const check=(text,show=false,count=1)=>{
+      if(!status.textContent.includes(text)||actions.childElementCount!==Number(show)||verify.hidden===show||
+         gets.length!==count||gets.some(url=>url!=='https://ltxlib.dpdns.org/movie/JQJ-016')||queries.length||
+         posts.length||opened||copies||errors.length||values.size!==2)
+        throw Error('unexpected discovery '+gets.length+' '+bar.innerText+' '+errors.join());
+    };
+    if(finishDiscovery){
+      if(test!=='discover-active')check('查询中');
+      if(test==='discover-late')panel.insertAdjacentHTML('beforeend','<div class="panel-block"><span class="value"><a href="/tags?c7=390">LTX破解</a></span></div>');
+      if(test==='discover-stale')panel.querySelector('.first-block .value').textContent='JQJ-0169';
+      if(test==='discover-busy'){
+        panel.append(document.createElement('i'));
+        await click(bar.children[3]);
+        check('查询中');
+      }
+      await tick();
+      finishDiscovery();
+      await tick();
+    }
+    if(test==='discover-active'){
+      if(!actions.querySelector('button:disabled')||!actions.innerText.includes('37%')||list.querySelector('button')||
+         posts.length||gets.length!==1||opened||!status.textContent.includes('有版本'))throw Error('active task lost');
+    }else if(test==='discover-stale')check('查询中');
+    else if(test==='discover-refresh'){
+      check('无破解版');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await tick();
+      check('无破解版');
+      await click(bar.children[3]);
+      check('有版本',true,2);
+    }else if(['discover-empty','discover-404','discover-zero'].includes(test))check('无破解版');
+    else if(['discover-direct','discover-votes','discover-busy','discover-late','discover-listed'].includes(test)){
+      check('有版本',true);
+      if(['discover-direct','discover-votes'].includes(test)){
+        await send();
+        const direct=test==='discover-direct';
+        if(gets.length!==1||queries.length||posts.length!==1||posts[0].src!=='LTX'||posts[0].magnet!==magnet(direct?'e':'b')||
+           opened!==Number(!direct)||closed!==opened||copies!==opened||errors.length)throw Error('lost discovery or wrong source '+bar.innerText);
+      }
+    }else check('请重新检查');
+    document.body.dataset.result='pass';
+    return;
+  }
   if(rankCase){
     const status=bar.children[1],verify=bar.lastElementChild;
     const check=(value,show=value==='有版本')=>{
+      const count=['rank-ltx','rank-wish'].includes(test)?0:1;
       if(status.textContent!=='LTX：'+value||actions.childElementCount!==Number(show)||verify.hidden===show||
-         gets.length||queries.length||posts.length||opened||errors.length)throw Error('incorrect rank state '+bar.innerText);
+         gets.length!==count||queries.length||posts.length||opened||errors.length)throw Error('incorrect rank state '+bar.innerText);
     };
     if(test==='rank-ltx'){
       check('有版本');
@@ -256,7 +333,7 @@ function install(location, document, unsafeWindow, tab) {
       if(gets.length!==1||gets[0]!=='https://ltxlib.dpdns.org/movie/JQJ-016'||posts.length!==1||
          posts[0].src!=='LTX'||posts[0].magnet!==magnet('a')||errors.length)throw Error('wrong LTX source');
     }else if(test==='rank-change'){
-      check('未标记');
+      check('无破解版');
       const badge=panel.querySelector('a[href$="ltx_request"]');
       badge.href='/rankings/top?order=desc&t=ltx';
       await new Promise(resolve=>setTimeout(resolve,10));
@@ -264,8 +341,8 @@ function install(location, document, unsafeWindow, tab) {
       const stale=actions.firstElementChild;
       badge.remove();
       await click(stale);
-      check('未标记');
-    }else check(test==='rank-wish'?'无破解版':'未标记');
+      check('无破解版');
+    }else check(test==='rank-wish'?'有版本':'无破解版');
     document.body.dataset.result='pass';
     return;
   }
@@ -318,12 +395,17 @@ function install(location, document, unsafeWindow, tab) {
     document.querySelector('.video-meta-panel a[href*="/tags"]').remove();
     await new Promise(r=>setTimeout(r,10));
     expect(label);
+    if(gets.length)throw Error('active task reacted to a removed category');
+    // Each explicit check now queries the unmarked movie. Its positive result
+    // must not unlock a task in cleanup, but does restore the button on cancel.
     taskState={...task,phase:'cleanup'};
     await refresh();
     expect('清理下载副本');
+    if(gets.length!==1)throw Error('unexpected lookup count during cleanup');
     taskState={...task,phase:'cancelled'};
     await refresh();
-    if(!list.querySelector('button:not(:disabled)')||actions.textContent||gets.length||opened||errors.length||posts.length!==Number(submitting))
+    if(!list.querySelector('button:not(:disabled)')||!actions.querySelector('button:not(:disabled)')||
+       actions.textContent!=='自动发送 LTX 到虚拟机迅雷'||gets.length!==2||queries.length||opened||errors.length||posts.length!==Number(submitting))
       throw Error('unexpected submission, stale lock or lookup '+errors.join(','));
     document.body.dataset.result='pass';
     return;
@@ -370,7 +452,9 @@ function install(location, document, unsafeWindow, tab) {
       throw Error('wrong ED2K submission: '+posts.length+' / '+bar.innerText);
     if(test==='ed-repaint'&&!btn.textContent.includes('中转已接收'))throw Error('lost accepted status');
     if(test==='ed-conflict'&&(!btn.disabled||!btn.textContent.includes('资源已变化')))throw Error('stale resource conflict');
-    if(gets.length!==Number(!manual)||queries.length||opened!==Number(test==='ed-loading')||closed!==opened||copies!==opened||errors.length)
+    // Removing the category invalidates the old choices and starts one status check.
+    const expectedGets=Number(!manual)+Number(test==='ed-stale');
+    if(gets.length!==expectedGets||queries.length||opened!==Number(test==='ed-loading')||closed!==opened||copies!==opened||errors.length)
       throw Error('unexpected side effects: '+gets.length+' lookups; '+errors.join(', '));
     document.body.dataset.result='pass';
     return;
@@ -439,9 +523,14 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','MIDA').replace('-016','-117')
         if self.path.startswith('/blob-'):
             content=content.replace('JQJ','MIDA').replace('-016','-234')
+        if self.path.startswith('/discover-'):
+            content=content.replace('JQJ','PRED').replace('-016','-785')
         self.wfile.write(content.encode())
 
-cases=('/rank-ltx','/rank-wish','/rank-external','/rank-navigation','/rank-change',
+cases=('/discover-votes','/discover-listed','/discover-direct','/discover-wrong','/discover-pending','/discover-empty',
+       '/discover-404','/discover-zero','/discover-waiting','/discover-403','/discover-timeout','/discover-gate','/discover-unrelated','/discover-refresh',
+       '/discover-late','/discover-busy','/discover-stale','/discover-active',
+       '/rank-ltx','/rank-wish','/rank-external','/rank-navigation','/rank-change',
        '/blob-slow','/blob-timeout','/blob-invalid',
        '/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale','/model-row',
        '/model-gated','/model-copy','/model-403','/model-timeout','/model-missing','/ed-503',

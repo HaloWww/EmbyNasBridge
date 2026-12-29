@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.17
+// @version      0.7.18
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -343,11 +343,19 @@ function movieRecords(data,code){
      (data.code&&data.code!==code))return {};
   const items=data.firstPage?.items??data.items;
   if(!Array.isArray(items))return {};
+  const exact=data.mode==='movie'&&data.code===code;
+  const counts=data.firstPage?.statusCounts;
+  if(exact&&!items.length&&data.firstPage?.total===0&&counts?.all===0)
+    return {missing:true,error:'LTXLib：没有对应资源'};
   const match=codeMatch(code),magnets=new Map(),files=new Map();
-  let pending=false,found=false;
+  let pending=false,found=false,listed=false;
   for(const item of items){
     if(item?.code!==code)continue;
     found=true;
+    // Gated movie pages can confirm a release without including its address.
+    // Counts alone can describe another movie, or an entry still awaiting release.
+    if(exact&&!item.pending&&!item.waiting&&!item.missing&&counts?.ok!==0&&
+       ((Number.isSafeInteger(item.size)&&item.size>0)||(items.length===1&&counts?.ok===1)))listed=true;
     const resources=Array.isArray(item.resources)&&item.resources.length?item.resources:[item];
     for(const entry of resources){
       const raw=entry?.link;
@@ -362,7 +370,7 @@ function movieRecords(data,code){
     }
   }
   if(magnets.size||files.size)return {rows:[...(magnets.size?magnets:files).values()]};
-  return {pending,query:found&&pending&&data.gated===false&&data.mode==='movie'&&data.code===code};
+  return {listed,pending,query:found&&pending&&data.gated===false&&exact};
 }
 function directResult(r,code,url,probe=false){
   const raw=r.responseText||'';
@@ -370,10 +378,10 @@ function directResult(r,code,url,probe=false){
     /<title\b[^>]*>\s*(?:just a moment|请验证您是真人)|<form\b[^>]*\bid=["']challenge-form["']|window\._cf_chl_opt\s*=/i.test(raw);
   if((r.status===200&&gate)||(r.status===403&&(gate||/challenge|just a moment|请验证您是真人/i.test(raw))))
     return {error:'LTXLib 返回浏览器验证页（HTTP '+r.status+'），未取得影片数据'+(probe?' ['+raw.length+' chars; '+(/cf-mitigated:\s*challenge/i.test(r.responseHeaders||'')?'header':/window\._cf_chl_opt/.test(raw)?'challenge config':'markup')+']':'')};
+  if(r.finalUrl&&r.finalUrl.split(/[?#]/)[0]!==url)return {error:'LTXLib 返回了其他页面'};
   if(r.status===404)return {missing:true,error:'LTXLib：没有对应资源'};
   if(r.status===401||r.status===403)return {error:'LTXLib 访问受限（'+r.status+'）'};
   if(r.status!==200)return {error:'LTXLib 暂时不可用（'+r.status+'）'};
-  if(r.finalUrl&&r.finalUrl.split(/[?#]/)[0]!==url)return {error:'LTXLib 返回了其他页面'};
   // An inert template: never attach remote markup to JavDB or run the site's scripts.
   const t=document.createElement('template');
   t.innerHTML=r.responseText;
@@ -391,7 +399,7 @@ function directResult(r,code,url,probe=false){
   const payload=init?.textContent||(/^\s*\{/.test(raw)?raw:'');
   if(payload&&payload.length<=4000000){
     try{records=movieRecords(JSON.parse(payload),code)}catch{}
-    if(records.rows)return records;
+    if(records.rows||records.missing)return records;
   }
   const magnets=links(root);
   const rows=magnets.filter(x=>namedMagnet(x.magnet,match,x.label));
@@ -428,7 +436,8 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true||detailCopy};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,
+    listed:(records.listed&&records.pending)||detailCopy,pending:records.pending===true||detailCopy};
 }
 function directRequest(url,options,parse){
   return new Promise(resolve=>{
@@ -438,9 +447,15 @@ function directRequest(url,options,parse){
       onerror:fail,onabort:fail,ontimeout:()=>resolve({error:'LTXLib 直连超时'})});
   });
 }
-async function directLookup(code,probe=false){
+function moviePage(code,probe=false){
   const url='https://ltxlib.dpdns.org/movie/'+code;
-  const hit=await directRequest(url,{method:'GET'},r=>directResult(r,code,url,probe));
+  return directRequest(url,{method:'GET'},r=>directResult(r,code,url,probe));
+}
+let discovery;
+async function directLookup(code,probe=false){
+  // A recent status GET can also supply the first step of a user-initiated lookup.
+  const recent=!probe&&discovery?.code===code&&discovery.state==='available'&&discovery.expires>Date.now();
+  const hit=recent?discovery.hit:await moviePage(code,probe);
   if(!hit.query)return hit;
   // Only ask for the current movie on an explicitly ungated detail page.
   const apiUrl='https://ltxlib.dpdns.org/api/items/query';
@@ -555,9 +570,7 @@ bar.append(library,ltx,actions,refresh,verify);
 (field.closest?.('.panel-block')||field).after(bar);
 const panel=field.closest?.('.video-meta-panel')||document.querySelector('.video-meta-panel');
 function availability(){
-  // A request for a release (possibly followed by a vote count) means it is not available.
-  const requests=panel?.querySelectorAll('.review-buttons a,.review-buttons button')||[];
-  if([...requests].some(b=>/^想看破解版(?:\d+)?$/.test(b.textContent.replace(/\s/g,''))))return 'unavailable';
+  // The request button can remain after publication (PRED-785).
   // Some movies have an LTX ranking badge but no LTX category. Both markers
   // belong to this video's metadata, never navigation, comments or link names.
   const markers='.panel-block .value a[href*="/tags?"],.panel-block .ranking-tags a[href*="/rankings/top?"]';
@@ -568,7 +581,27 @@ function availability(){
     if(url.pathname==='/rankings/top'&&url.searchParams.get('t')==='ltx')return 'available';
     if(url.pathname==='/tags'&&(url.searchParams.get('c7')==='390'||/^LTX破解(?:版)?$/i.test(a.textContent.replace(/\s/g,''))))return 'available';
   }
-  return 'unknown';
+  return discovery?.state||'checking';
+}
+function checkUnmarked(){
+  // One GET per page check. No tab, clipboard, follow-up API or download here.
+  if(discovery)return discovery.ready;
+  const entry={code,state:'checking'};
+  discovery=entry;
+  entry.ready=moviePage(code).catch(()=>({error:'LTXLib 直连失败'})).then(hit=>{
+    entry.hit=hit;
+    entry.state=hit.rows?.length||hit.listed?'available':hit.missing?'unavailable':'unknown';
+    entry.expires=Date.now()+(entry.state==='unknown'?15000:60000);
+  });
+  return entry.ready;
+}
+function availabilityLabel(state){
+  if(state==='available')return '有版本';
+  if(state==='unavailable')return '无破解版';
+  if(state==='checking')return '查询中…';
+  const issue=discovery?.hit?.error;
+  const reason=issue&&!issue.startsWith('LTXLib HTTP 200：')?issue.replace(/^LTXLib /,''):'未能确认版本';
+  return reason+' · 请重新检查';
 }
 let busy=false,observer,watch,target;
 const buttons=new Set();
@@ -709,7 +742,7 @@ async function send(event,button,src,item){
   button.disabled=true;button.textContent='发送中…';
   try{
     if(src==='LTX'&&!item?.uri&&!item?.row){
-      // Resolve the actual resource only on a user click, never while displaying availability.
+      // Only a user click may request additional links or submit a resource.
       button.textContent='获取链接中…';
       const web=item?.web===true;
       const lookupStart=Date.now();
@@ -840,19 +873,24 @@ function clearActions(keep=null){
 async function inspect(force=false){
   refresh.disabled=true;
   target=connection();
+  const server=target;
+  const current=()=>bar.isConnected&&pageCode()===code&&target===server;
   if(force){verified=undefined;GM_deleteValue(cacheKey(code))}
+  if(discovery&&discovery.state!=='checking'&&(force||discovery.expires<=Date.now()))discovery=undefined;
   watch?.disconnect();clearActions();
   library.textContent='Emby：查询中…';
   let info,previous,blocked=false;
   function render(){
-    if(blocked||!bar.isConnected||pageCode()!==code)return;
+    if(!current())return;
     const state=availability();
-    verify.hidden=state!=='available';
     if(state===previous)return;
     previous=state;
+    if(state==='checking')checkUnmarked().then(render);
+    ltx.textContent='LTX：'+availabilityLabel(state);
+    if(blocked)return;
+    verify.hidden=state!=='available';
     clearActions();
-    ltx.textContent='LTX：'+(state==='available'?'有版本':state==='unavailable'?'无破解版':'未标记');
-    if(info===undefined)return;
+    if(info===undefined||state==='checking')return;
     if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
       const b=action('LTX',null,'自动发送 LTX 到虚拟机迅雷');
@@ -866,8 +904,6 @@ async function inspect(force=false){
     watch=new MutationObserver(render);
     watch.observe(panel,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['href','class']});
   }
-  const server=target;
-  const current=()=>bar.isConnected&&pageCode()===code&&target===server;
   const status=api('/status',{code,refresh:force},server).then(r=>{
     if(current())library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
     return r;
