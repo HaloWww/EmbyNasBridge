@@ -333,6 +333,7 @@ class Thunder:
             if known and received:
                 db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
             messages={'ed2k':'迅雷报告 ED2K 下载失败，请检查迅雷中的任务详情',
+                      'multipart':'检测到分卷正片，不能只传最大文件，已保留全部下载',
                       'torrent':'迅雷报告磁力下载失败，请检查迅雷中的任务详情',
                       'missing':'迅雷任务已不存在或编号已变化，请核对原任务',
                       'detail':'连续无法读取迅雷任务详情，请检查迅雷后重试',

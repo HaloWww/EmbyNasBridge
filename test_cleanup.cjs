@@ -45,6 +45,11 @@ sandbox.api=async p=>{
    await sandbox.job(job);assert.equal(deleted,1);assert.equal(report,false);
  }
  other.path='';
+ for(const name of ['main.zh.srt','FC2PPV-4949097-2-C.mp4']){
+   list.push({name,size:5,status:'done'});
+   await sandbox.job(job);assert.equal(deleted,1);assert.equal(report,false);
+   list.pop();
+ }
  const realApi=sandbox.api;
  sandbox.api=async p=>{assert.equal(p.deleted,true);throw Error('lost acknowledgement')};
  await assert.rejects(sandbox.job(job),/lost acknowledgement/);
@@ -84,7 +89,7 @@ const multi=[
  {name:'main.srt',size:414,status:'done',i:3}
 ];
 assert.equal(sandbox.chooseFiles(multi,null)[0].i,2);
-assert.equal(sandbox.chooseFiles(multi,null).length,1);
+assert.deepEqual(Array.from(sandbox.chooseFiles(multi,null),f=>f.i),[2,3]);
 assert.equal(sandbox.chooseFiles(multi.slice(2),null).length,2);
 assert.equal(sandbox.chooseFiles(multi,ed2k).length,4);
 assert.equal(sandbox.chooseFiles([...multi,multi[2]],null).length,0);

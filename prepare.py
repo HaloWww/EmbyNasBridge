@@ -35,6 +35,26 @@ out=out.replace('                response = self.session.get(', """             
                     request_headers['Cookie'] = self._bridge_cookie
                 response = self.session.get(""").replace('url, timeout=self.timeout, allow_redirects=True, stream=stream','url, headers=request_headers, timeout=self.timeout, allow_redirects=True, stream=stream')
 assert 'headers=request_headers' in out and 'self.session.headers["Cookie"]' not in out
+# Small square FC2 JPEGs can be valid below 10 KB. Validate decoded content.
+start=out.index('        response = self.get(url, stream=True)',out.index('    def download('))
+end=out.index('        logger.info(',start)
+out=out[:start]+"""        with self.get(url, stream=True) as response:
+            content_type = response.headers.get("Content-Type", "").lower()
+            if content_type and not content_type.startswith("image/"):
+                raise ScrapeError("封面地址没有返回图片")
+            with destination.open("wb") as output:
+                for chunk in response.iter_content(131072):
+                    if output.tell()+len(chunk)>16*1024**2:
+                        raise ScrapeError("封面文件过大")
+                    output.write(chunk)
+        try:
+            with Image.open(destination) as img:
+                if min(img.size)<160 or img.width*img.height>32000000:
+                    raise ScrapeError("封面分辨率异常")
+                img.load()
+        except (OSError,ValueError,Image.DecompressionBombError) as exc:
+            raise ScrapeError("封面图片无法解码") from exc
+"""+out[end:]
 for name,var in [('thumb','image'),('poster','poster')]:
     key = f'{var}.save(folder / "{name}.jpg"'
     assert out.count(key)==1

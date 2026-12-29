@@ -66,6 +66,19 @@ function ed2kFile(uri){
     return validName(name)&&video.test(name)&&validSize(size)?{name,size}:null;
   }catch{return null}
 }
+// A short second chapter must never be discarded as an advertising clip.
+function splitVideo(files){
+  const names=files.filter(f=>video.test(f.name)).map(f=>f.name.normalize('NFKC').toUpperCase().replace(video,''));
+  const roots=new Set(names);
+  return names.some(name=>{
+    if(/(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)/.test(name))return true;
+    const m=name.match(/^(.+?)[ ._-]+(?:\d{1,2}|[AB]|上|下)(?:[ ._-]+(?:LTX|C))?$/);
+    if(!m||!/\d{2,}/.test(m[1]))return false;
+    if(roots.has(m[1]))return true;
+    roots.add(m[1]);
+    return false;
+  });
+}
 function chooseFiles(list,expected){
   const videos=list.filter(f=>video.test(f.name));
   if(expected||videos.length<2)return list;
@@ -74,7 +87,10 @@ function chooseFiles(list,expected){
   if(videos.some(f=>!Number.isSafeInteger(f.size)||f.size<=0))return [];
   videos.sort((a,b)=>b.size-a.size);
   if(videos[0].size===videos[1].size||videos[0].download===false)return [];
-  return [videos[0]];
+  const subs=list.filter(f=>subtitle.test(f.name));
+  const stem=videos[0].name.replace(video,'').toLowerCase();
+  if(subs.some(f=>!f.name.toLowerCase().startsWith(stem+'.')))return [];
+  return [videos[0],...subs];
 }
 // Count failures at the same Thunder operation only. NAS outages and
 // interruptions after a successful range read are not local download errors.
@@ -123,7 +139,8 @@ async function job(p){
     const list=t.meta?.res?.files;
     const safe=localStorage.getItem(slot)===p.tid&&t.status==='done'&&String(t.id)===p.tid&&
       inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&list.every(safeFile)&&
-      Array.isArray(p.files)&&p.files.length>0&&p.files.every(f=>list.filter(item=>item.status==='done'&&
+      !splitVideo(list)&&Array.isArray(p.files)&&p.files.length>0&&
+      list.every(f=>!subtitle.test(f.name)||f.download===false||p.files.some(r=>r.name===f.name&&r.size===f.size))&&p.files.every(f=>list.filter(item=>item.status==='done'&&
         item.name===(f.original||f.name)&&item.size===f.size).length===1);
     if(!safe)return api({...p,op:'cleaned',deleted:false});
     const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
@@ -179,6 +196,7 @@ async function job(p){
   const candidates=list.map((f,i)=>({
     name:expected?expected.name:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download
   })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
+  if(splitVideo(candidates))return api({...p,op:'error',reason:'multipart'});
   const files=chooseFiles(candidates,expected);
   if(files.filter(f=>video.test(f.name)).length!==1||files.length>32||
      files.some(f=>f.status!=='done'||f.download===false||!validSize(f.size)||!validName(f.name))||
@@ -187,7 +205,7 @@ async function job(p){
     return api({...p,op:'error',reason:'files'});
   }
   if(p.scheduler&&!(await api({...p,op:'finish'})).turn)return;
-  const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates});
+  const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates&&files.length===1});
   if(plan?.wait)return;
   if(plan?.native){log('NAS native transfer '+plan.pct+'%');return}
   let q=await api({...p,op:'next',batch:true});

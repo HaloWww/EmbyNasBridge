@@ -881,3 +881,30 @@ with TemporaryDirectory() as d:
     probe.stop()
     api.shutdown();mock.shutdown()
     print('PASS auth, paging, exact match, dedup, multipart, CLI, poster, serial publish, notify retry without copy, atomic LTX exchange, backup, scoped VM cleanup, validation')
+
+with TemporaryDirectory() as d:
+    import io
+    from unittest.mock import MagicMock
+    root=Path(d)
+    client=cli.JavDBClient('https://javdb.com','',1,0,0)
+    response=MagicMock()
+    response.__enter__.return_value=response
+    response.headers={'Content-Type':'image/jpeg'}
+    with patch.object(client,'get',return_value=response):
+        for size,valid in [(276,True),(1,False),(0,False)]:
+            buf=io.BytesIO()
+            if size:Image.new('RGB',(size,size)).save(buf,'JPEG')
+            response.iter_content.return_value=[buf.getvalue() or b'corrupt']
+            try:client.download('https://example.invalid',root/'photo')
+            except cli.ScrapeError:assert not valid
+            else:assert valid
+    app=Bridge.__new__(Bridge)
+    for stem,valid in [('site.com@300MIUM-1462',True),('MIUM-1462',True),
+                       ('300MIUM-1463',False),('301MIUM-1462',False),
+                       ('300MIUM-1462 ABC-123',False),('300MIUM-1462-1-C',False)]:
+        video=root/(stem+'.mp4')
+        video.write_bytes(b'x')
+        try:app.download_inventory(dict(h='a'*40,code='MIUM-1462',src='JavDB'),root,video,[dict(name=video.name,progress=1,size=1)])
+        except Stop:assert not valid,stem
+        else:assert valid,stem
+    print('PASS cover decoding, exact MIUM alias and split safeguards')

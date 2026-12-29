@@ -94,6 +94,11 @@ vm.runInNewContext(agent,sandbox);
  await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
  assert.deepEqual(pulled,[2]);
  console.log('PASS 5-file torrent, read only the largest video, reject unfinished main');
+ for(const names of [['FC2PPV-4949097-1-C.mp4','FC2PPV-4949097-2-C.mp4'],['FC2-PPV-4856696_1.mp4','FC2-PPV-4856696_2.mp4'],['ABC-123.mp4','ABC-123-B.mp4']]){
+   assert(sandbox.splitVideo(names.map(name=>({name}))));
+ }
+ assert(!sandbox.splitVideo([{name:'ABC-123.mp4'},{name:'ad.mp4'}]));
+ assert.deepEqual(Array.from(sandbox.chooseFiles([{name:'ad.mp4',size:10},{name:'main.mp4',size:99},{name:'main.zh.srt',size:2}]),f=>f.name),['main.mp4','main.zh.srt']);
  const failures=[];
  sandbox.api=async p=>{assert.equal(p.op,'error');failures.push(p.reason)};
  for(const ed2k of [true,false]){

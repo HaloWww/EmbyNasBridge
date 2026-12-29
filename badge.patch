@@ -57,7 +57,39 @@
                  logger.info(
                      "JavDB 精确匹配 | requested=%s | shown=%s | detail_url=%s",
                      code,
-@@ -329,12 +335,64 @@
+@@ -234,16 +240,22 @@
+     def download(self, url: str, destination: Path) -> None:
+         started = time.monotonic()
+         logger.info("图片下载开始 | url=%s | destination=%s", url, destination)
+-        response = self.get(url, stream=True)
+-        content_type = response.headers.get("Content-Type", "")
+-        if content_type and not content_type.startswith("image/"):
+-            raise ScrapeError(f"封面地址没有返回图片（{content_type}）")
+-        with destination.open("wb") as output:
+-            for chunk in response.iter_content(1024 * 128):
+-                if chunk:
++        with self.get(url, stream=True) as response:
++            content_type = response.headers.get("Content-Type", "").lower()
++            if content_type and not content_type.startswith("image/"):
++                raise ScrapeError("封面地址没有返回图片")
++            with destination.open("wb") as output:
++                for chunk in response.iter_content(131072):
++                    if output.tell()+len(chunk)>16*1024**2:
++                        raise ScrapeError("封面文件过大")
+                     output.write(chunk)
+-        if destination.stat().st_size < 10_000:
+-            raise ScrapeError("下载的封面文件异常小")
++        try:
++            with Image.open(destination) as img:
++                if min(img.size)<160 or img.width*img.height>32000000:
++                    raise ScrapeError("封面分辨率异常")
++                img.load()
++        except (OSError,ValueError,Image.DecompressionBombError) as exc:
++            raise ScrapeError("封面图片无法解码") from exc
+         logger.info(
+             "图片下载完成 | bytes=%d | elapsed=%.3fs | destination=%s",
+             destination.stat().st_size,
+@@ -329,12 +341,64 @@
      return not compact or any(marker.lower() in compact for marker in markers)
  
  
@@ -123,7 +155,7 @@
      code = normalized_code(code_match.group(0)) if code_match else normalized_code(requested_code)
  
      title_node = soup.select_one("h2.title, .video-detail .title, h1.title, h1")
-@@ -439,6 +497,7 @@
+@@ -439,6 +503,7 @@
          genres=genres,
          actors=actors,
          cover_url=cover,
@@ -131,7 +163,7 @@
          preview_urls=preview_urls,
          trailer_url=trailer_url,
      )
-@@ -515,6 +574,23 @@
+@@ -515,6 +580,23 @@
      destination.write_text(text + "\n", encoding="utf-8", newline="\n")
  
  
@@ -155,7 +187,7 @@
  def make_artwork(
      source: Path, folder: Path, poster_ratio: float = 0.70, jpeg_quality: int = 95
  ) -> None:
-@@ -528,14 +604,14 @@
+@@ -528,14 +610,14 @@
      with Image.open(source) as image:
          image = ImageOps.exif_transpose(image).convert("RGB")
          image.save(folder / "fanart.jpg", "JPEG", quality=jpeg_quality, subsampling=0)
@@ -172,7 +204,7 @@
  
  
  def collect_codes(args: argparse.Namespace) -> list[str]:
-@@ -655,8 +731,7 @@
+@@ -655,8 +737,7 @@
          cookie = read_cookie(config_cookie, None)
      else:
          cookie = read_cookie(None, config_cookie_file)
@@ -182,7 +214,7 @@
  
      client = JavDBClient(
          base_url, cookie, args.timeout, max(0, args.retries), max(0, args.delay)
-@@ -676,7 +751,7 @@
+@@ -676,7 +757,7 @@
              with tempfile.TemporaryDirectory(prefix="javdb-emby-") as temp_name:
                  temp = Path(temp_name)
                  cover = temp / "cover"

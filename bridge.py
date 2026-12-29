@@ -666,9 +666,14 @@ class Bridge:
         actual=filename_code(video.stem)
         # No name hint is common; contradictory identifiers must not be treated as no hint.
         tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',video.stem)
-        if (split_hint(video.stem) or (actual and actual!=code)
-                or any(filename_code(token) not in (None,code) for token in tokens)):
-            raise Stop('下载影片番号不符或疑似分卷，未入库，请核对')
+        if split_hint(video.stem):
+            raise Stop('疑似分卷正片，禁止只入库最大文件，已保留全部下载')
+        # JavDB lists 300MIUM titles as MIUM. Preserve other numeric studios.
+        allowed={code}
+        if re.fullmatch(r'MIUM-\d{2,9}',code):allowed.add('300'+code)
+        if (actual and actual not in allowed) or any(
+                filename_code(token) not in allowed|{None} for token in tokens):
+            raise Stop('下载影片番号与任务不符，未入库，请核对')
         names=[video.name]
         entries={}
         extras=False
