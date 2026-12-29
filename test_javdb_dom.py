@@ -63,7 +63,7 @@ const setValue=tab=>(k,v)=>{
 const GM_registerMenuCommand=()=>{};
 let loadMovie,opened=0,closed=0;
 function GM_openInTab(url,opts){
-  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy','ed-loading'].includes(test)||opts.active!==false||
+  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy','ed-loading'].includes(test)&&!test.startsWith('blob-')||opts.active!==false||
      !url.startsWith('https://ltxlib.dpdns.org/movie/JQJ-016#bridge=')||opened++)
     throw Error('unexpected tab');
   setTimeout(()=>loadMovie(new URL(url)),50);
@@ -106,6 +106,10 @@ function GM_xmlhttpRequest(r){
     if(test==='model-timeout')return r.ontimeout();
     if(test==='model-403')return r.onload({status:403,finalUrl:r.url,responseText:'Access denied'});
     if(test==='model-missing')return r.onload({status:404,finalUrl:r.url,responseText:''});
+    if(test.startsWith('rank-')){
+      const data={mode:'movie',code:'JQJ-016',items:[{code:'JQJ-016',link:magnet('a')}]};
+      return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify(data)});
+    }
     if(test==='model-gated'){
       const item={code:'JQJ-016',link:null,linkType:null,linkPending:false,missing:false,size:8498410750};
       return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify({mode:'movie',gated:true,code:item.code,firstPage:{items:[item]}})});
@@ -127,7 +131,7 @@ function GM_xmlhttpRequest(r){
     }
     const href=magnet('a')+'&amp;dn=JQJ-016-LTX.mp4';
     let responseText='<h1>JQJ-016</h1>'+(test==='empty'?'':'<a href="'+href+'">JQJ-016</a>');
-    if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)){
+    if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)||test.startsWith('blob-')){
       const code='JQJ-016',items=[{code:'JQJ-0169',link:magnet('d')},test==='catalog'?
         {code,resources:[{type:'magnet',name:'JQJ-0169.mp4',link:magnet('f')},
                          {type:'magnet',link:magnet('d')+'&dn=JQJ-017.mp4'},
@@ -197,7 +201,7 @@ function install(location, document, unsafeWindow, tab) {
       copy.removeAttribute('title');
       if(test==='lib-attr')copy.dataset.link=encodeURIComponent(rawEd);
     }
-    if(test.startsWith('auto-')||test==='gated'||test==='model-gated'||test==='model-copy'){
+    if(test.startsWith('auto-')||test.startsWith('blob-')||test==='gated'||test==='model-gated'||test==='model-copy'){
       copy.removeAttribute('title');
       const related=doc.createElement('button');
       related.className='copy-btn';related.title='';related.textContent='复制 磁力';
@@ -210,7 +214,9 @@ function install(location, document, unsafeWindow, tab) {
       if(test==='ed-loading')return setTimeout(()=>clipboard.writeText(remoteEd),20);
       if(test.startsWith('lib-'))return setTimeout(()=>clipboard.writeText(test==='lib-wrong'?rawEd.replace('JQJ-016','JQJ-0169'):rawEd),20);
       if(test==='writeText')return setTimeout(()=>clipboard.writeText(magnet('b')),75);
-      const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([magnet('b')+(test==='auto-wrong'?'&dn=JQJ-0169':'')],{type:'text/plain'})),75));
+      const delay=test==='blob-slow'?6700:test==='blob-timeout'?15000:75;
+      const text=test==='blob-invalid'?'magnet:?xt=urn:btih:bad':magnet('b')+(test==='auto-wrong'?'&dn=JQJ-0169':'');
+      const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([text],{type:'text/plain'})),delay));
       await clipboard.write([new ClipboardItem({'text/plain':payload})]);
     };
     await install(url,doc,
@@ -218,13 +224,53 @@ function install(location, document, unsafeWindow, tab) {
   };
   if(attached||test==='wrong-tab')
     await loadMovie(new URL('https://ltxlib.dpdns.org/movie/'+(test==='wrong-tab'?'JQJ-0169':'JQJ-016')));
+  // GZdnBJ has only the LTX top-250 badge, alongside an unrelated annual ranking.
+  const rankCase=test.startsWith('rank-');
+  const panel=document.querySelector('.video-meta-panel');
+  if(rankCase){
+    panel.querySelector('a[href*="/tags?"]').remove();
+    panel.insertAdjacentHTML('beforeend','<div class="panel-block"><div class="control ranking-tags">'+
+      '<a class="tags has-addons" href="/rankings/top?t=y2025"><span class="tag">No.24</span>JavDB 2025年度TOP250</a>'+
+      '<a class="tags has-addons" href="/rankings/top?t=ltx"><span class="tag is-dark">No.180</span>'+
+      '<span class="tag is-warning tooltip">JavDB LTX破解影片TOP250</span></a></div></div>');
+    const badge=panel.querySelector('a[href$="=ltx"]');
+    if(test==='rank-wish')panel.insertAdjacentHTML('beforeend','<div class="review-buttons"><a>想看破解版 2</a></div>');
+    if(test==='rank-external')badge.href='https://example.org/rankings/top?t=ltx';
+    if(test==='rank-navigation')document.body.append(badge.parentElement);
+    if(test==='rank-change')badge.href='/rankings/top?t=ltx_request';
+  }
   await install(location,document,window,'javdb');
   const bar=document.getElementById('nasBridgeStatus');
   const actions=bar.children[2];
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
+  if(rankCase){
+    const status=bar.children[1],verify=bar.lastElementChild;
+    const check=(value,show=value==='有版本')=>{
+      if(status.textContent!=='LTX：'+value||actions.childElementCount!==Number(show)||verify.hidden===show||
+         gets.length||queries.length||posts.length||opened||errors.length)throw Error('incorrect rank state '+bar.innerText);
+    };
+    if(test==='rank-ltx'){
+      check('有版本');
+      await send();
+      if(gets.length!==1||gets[0]!=='https://ltxlib.dpdns.org/movie/JQJ-016'||posts.length!==1||
+         posts[0].src!=='LTX'||posts[0].magnet!==magnet('a')||errors.length)throw Error('wrong LTX source');
+    }else if(test==='rank-change'){
+      check('未标记');
+      const badge=panel.querySelector('a[href$="ltx_request"]');
+      badge.href='/rankings/top?order=desc&t=ltx';
+      await new Promise(resolve=>setTimeout(resolve,10));
+      check('有版本');
+      const stale=actions.firstElementChild;
+      badge.remove();
+      await click(stale);
+      check('未标记');
+    }else check(test==='rank-wish'?'无破解版':'未标记');
+    document.body.dataset.result='pass';
+    return;
+  }
   if(test.startsWith('model-')){
-    if(gets.length||posts.length||!actions.textContent.includes('老同学'))throw Error('lookup before click');
+    if(gets.length||posts.length||actions.textContent!=='自动发送 LTX 到虚拟机迅雷')throw Error('lookup before click or incorrect header');
     const manual=test==='model-row'||test==='model-stale';
     if(manual){
       const row=list.lastElementChild,btn=row.querySelector('button');
@@ -284,6 +330,15 @@ function install(location, document, unsafeWindow, tab) {
   }
   if(actions.childElementCount!==1||!actions.textContent.includes('自动发送 LTX 到虚拟机迅雷'))
     throw Error('ambiguous primary action');
+  if(test.startsWith('blob-')){
+    await click(bar.lastElementChild);
+    const expected={'blob-slow':'已核对磁力 1 条','blob-timeout':'等待超时','blob-invalid':'链接格式'}[test];
+    if(!bar.textContent.includes(expected)||posts.length||errors.length||gets.length!==1||queries.length||
+       opened!==1||closed!==1||copies!==1||values.size!==2||clipboard.write!==original.write||
+       clipboard.writeText!==original.writeText)throw Error('incorrect async copy result '+bar.innerText);
+    document.body.dataset.result='pass';
+    return;
+  }
   if(gets.length||posts.length||copies)throw Error('unexpected request on page load');
   if(test==='late')addLtx(); // Same tick, before MutationObserver delivery.
   if(test.startsWith('lib-')){
@@ -328,7 +383,7 @@ function install(location, document, unsafeWindow, tab) {
     if(posts.length||!bar.textContent.includes('HTTP 200'))throw Error('used JavDB after failed lookup');
   }else if(test==='auto-wrong'){
     await send();
-    if(posts.length||!bar.textContent.includes('未收到可核对'))throw Error('gated lookup submitted a task');
+    if(posts.length||!bar.textContent.includes('番号不符'))throw Error('wrong code accepted or misreported');
   }else if(test==='ordinary'||test==='row'){
     const buttons=list.querySelectorAll('.item button');
     if(buttons.length!==3)throw Error('missing row buttons');
@@ -380,9 +435,15 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','IPX').replace('-016','-177')
         if self.path.startswith('/model-'):
             content=content.replace('JQJ','SONE').replace('-016','-576')
+        if self.path.startswith('/rank-'):
+            content=content.replace('JQJ','MIDA').replace('-016','-117')
+        if self.path.startswith('/blob-'):
+            content=content.replace('JQJ','MIDA').replace('-016','-234')
         self.wfile.write(content.encode())
 
-cases=('/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale','/model-row',
+cases=('/rank-ltx','/rank-wish','/rank-external','/rank-navigation','/rank-change',
+       '/blob-slow','/blob-timeout','/blob-invalid',
+       '/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale','/model-row',
        '/model-gated','/model-copy','/model-403','/model-timeout','/model-missing','/ed-503',
        '/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
        '/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',

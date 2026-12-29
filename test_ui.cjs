@@ -12,7 +12,7 @@ async function run(type){
   const panel={querySelectorAll(q){
     if(q==='.review-buttons a,.review-buttons button')return type.startsWith('wish')?
       [{textContent:type==='wishOnly'?'想看破解版':'想看破解版\n  2'}]:[{textContent:'想看'}];
-    assert.equal(q,'.panel-block .value a[href*="/tags?"]');
+    assert(q.includes('.panel-block .value a[href*="/tags?"]')&&q.includes('.panel-block .ranking-tags '));
     return marked?[marker]:[{textContent:'求LTX破解榜',getAttribute:()=>'/tags?c7=39'}];
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
