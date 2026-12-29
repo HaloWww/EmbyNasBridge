@@ -376,7 +376,10 @@ class Bridge:
                     and path.stem==stem and file.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
                     and not file.is_symlink() and file.is_file() and file.stat().st_size>0):
                     present=True
-                    if src.get('Size')==file.stat().st_size:return {'indexed':True,'id':row['Id']}
+                    if src.get('Size')==file.stat().st_size:
+                        merged=self.db.execute('SELECT duration FROM thunder_merges WHERE h=?',(h,)).fetchone()
+                        if merged and abs((src.get('RunTimeTicks') or 0)/10000000-merged[0])>1:continue
+                        return {'indexed':True,'id':row['Id']}
         return {'indexed':False,'present':present}
 
     def catalog(self,cached):
@@ -660,9 +663,9 @@ class Bridge:
         if job:return self.thunder.download(t,job,Stop)
         raise Stop('旧下载任务未分配给虚拟机迅雷，保留文件，请核对后取消')
 
-    def download_inventory(self,t,folder,video,files):
+    @staticmethod
+    def check_title(t,video):
         code=code_of(t['code'])
-        stem=code+('-LTX' if t['src']=='LTX' else '')
         actual=filename_code(video.stem)
         # No name hint is common; contradictory identifiers must not be treated as no hint.
         tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',video.stem)
@@ -674,6 +677,12 @@ class Bridge:
         if (actual and actual not in allowed) or any(
                 filename_code(token) not in allowed|{None} for token in tokens):
             raise Stop('下载影片番号与任务不符，未入库，请核对')
+        return actual
+
+    def download_inventory(self,t,folder,video,files):
+        code=code_of(t['code'])
+        stem=code+('-LTX' if t['src']=='LTX' else '')
+        self.check_title(t,video)
         names=[video.name]
         entries={}
         extras=False

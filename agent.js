@@ -79,6 +79,32 @@ function splitVideo(files){
     return false;
   });
 }
+function numberedParts(list){
+  // Require one uninterrupted series. Ignore small unrelated ad clips only.
+  const parts=[];
+  let key;
+  for(const f of list){
+    if(subtitle.test(f.name)&&f.download!==false)return null;
+    if(!video.test(f.name))continue;
+    const m=f.name.match(/^([a-z0-9@_. -]*\d{2,9})([._ -])(0?[1-9]|1[0-2])([-_. ]C)?\.mp4$/i);
+    if(!m){
+      if(!validSize(f.size)||f.size>32*1024**2||splitVideo([f]))return null;
+      continue;
+    }
+    const id=JSON.stringify([m[1],m[2],m[4]]);
+    if(key&&key!==id)return null;
+    key=id;
+    parts.push({f,n:Number(m[3])});
+  }
+  parts.sort((a,b)=>a.n-b.n);
+  if(parts.length<2||parts.some(({n},i)=>n!==i+1))return null;
+  return parts.map(({f})=>f);
+}
+function completeSeries(list,files){
+  if(!splitVideo(list))return true;
+  const parts=numberedParts(list);
+  return !!parts&&parts.length===files.length&&parts.every((f,i)=>f.name===files[i].name&&f.size===files[i].size);
+}
 function chooseFiles(list,expected){
   const videos=list.filter(f=>video.test(f.name));
   if(expected||videos.length<2)return list;
@@ -139,7 +165,7 @@ async function job(p){
     const list=t.meta?.res?.files;
     const safe=localStorage.getItem(slot)===p.tid&&t.status==='done'&&String(t.id)===p.tid&&
       inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&list.every(safeFile)&&
-      !splitVideo(list)&&Array.isArray(p.files)&&p.files.length>0&&
+      Array.isArray(p.files)&&p.files.length>0&&completeSeries(list,p.files)&&
       list.every(f=>!subtitle.test(f.name)||f.download===false||p.files.some(r=>r.name===f.name&&r.size===f.size))&&p.files.every(f=>list.filter(item=>item.status==='done'&&
         item.name===(f.original||f.name)&&item.size===f.size).length===1);
     if(!safe)return api({...p,op:'cleaned',deleted:false});
@@ -196,9 +222,10 @@ async function job(p){
   const candidates=list.map((f,i)=>({
     name:expected?expected.name:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download
   })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
-  if(splitVideo(candidates))return api({...p,op:'error',reason:'multipart'});
-  const files=chooseFiles(candidates,expected);
-  if(files.filter(f=>video.test(f.name)).length!==1||files.length>32||
+  const parts=!expected&&splitVideo(candidates)?numberedParts(candidates):null;
+  if(!parts&&splitVideo(candidates))return api({...p,op:'error',reason:'multipart'});
+  const files=parts||chooseFiles(candidates,expected);
+  if((!parts&&files.filter(f=>video.test(f.name)).length!==1)||files.length>32||
      files.some(f=>f.status!=='done'||f.download===false||!validSize(f.size)||!validName(f.name))||
      new Set(files.map(f=>f.name.toLowerCase())).size!==files.length){
     log('Unexpected files '+String(list.length));

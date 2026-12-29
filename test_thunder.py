@@ -267,3 +267,31 @@ with tempfile.TemporaryDirectory() as d:
     assert '读写失败' in t.row(key)['detail']
     assert part.stat().st_size==MAX+4 and not t.row(key)['ready']
     print('PASS SSD part substitution and no-clobber publication')
+
+from thunder import series,join_mp4
+from unittest.mock import patch
+import shutil,subprocess
+for base in ['489155.com@FC2PPV-4949097-{}-C.mp4','FC2-PPV-4856696_{}.mp4']:
+    seq=[dict(name=base.format(i)) for i in range(1,4)]
+    assert series(seq) and series(seq[:2])
+    for bad in [seq[:1],seq[::2],seq[::-1],seq+seq,seq+[dict(name='other_4.mp4')]]:
+        assert not series(bad)
+print('PASS exact split series, gap, duplicate, mixed names and order')
+if shutil.which('ffmpeg') and shutil.which('ffprobe'):
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp).resolve()
+        def make(n,rate,size='160x120'):
+            p=root/f'ABC-123_{n}.mp4'
+            subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+                'color=black:s='+size+':r='+str(rate),'-f','lavfi','-i','anullsrc=r=48000',
+                '-t','2','-c:v','libx264','-c:a','aac',str(p)],check=True)
+            return p
+        one=make(1,27)
+        for n,rate in [(2,27),(3,28)]:
+            two=make(n,rate)
+            out=root/f'merged{n}.mp4'
+            assert abs(join_mp4([one,two],out,root)-4)<0.1
+            assert int(thunder.streams(out)[0]['nb_frames'])==2*(27+rate)
+        reject(lambda:join_mp4([one,make(4,27,'320x240')],root/'wrong.mp4',root))
+        assert not (root/'wrong.mp4').exists()
+        print('PASS real FFmpeg 27+27, 27+28, changed resolution and frame totals')

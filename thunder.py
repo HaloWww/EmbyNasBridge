@@ -17,6 +17,94 @@ def exchange(a,b,flag=2,dir_fd=-100):
     if fn(dir_fd,os.fsencode(a),dir_fd,os.fsencode(b),flag):
         raise OSError(ctypes.get_errno(),'renameat2')
 
+
+def series(files):
+    # Only accept a complete, ordered sequence of identically named MP4s.
+    if not 2<=len(files)<=12:return None
+    key=None
+    for index,f in enumerate(files,1):
+        m=re.fullmatch(r'([a-z0-9@_. -]*\d{2,9})([._ -])(?:0?([1-9])|(1[0-2]))([-_. ]C)?\.mp4',f['name'],re.I)
+        if not m or int(m[3] or m[4])!=index:return None
+        current=(m[1],m[2],m[5])
+        if key and key!=current:return None
+        key=current
+    return key[0]
+
+def streams(path):
+    import subprocess
+    keys='codec_type,codec_name,profile,width,height,pix_fmt,sample_rate,channels,channel_layout,time_base,extradata_hash,start_time,duration,nb_frames'
+    probe=subprocess.check_output(['ffprobe','-v','error','-show_data_hash','sha256',
+        '-show_entries','stream='+keys,'-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL)
+    tracks=json.loads(probe)['streams']
+    require([s['codec_name'] for s in tracks] in (['h264','aac'],['hevc','aac']))
+    for s in tracks:
+        require(s.get('extradata_hash') and 0<float(s['duration'])<86400 and int(s['nb_frames'])>0)
+    require(abs(float(tracks[0]['duration'])-float(tracks[1]['duration']))<1)
+    return tracks
+
+def join_mp4(paths,out,scratch=None,reserve=0):
+    import subprocess,tempfile
+    tracks=[streams(path) for path in paths]
+    def config(t):return [{k:v for k,v in s.items() if k not in ('start_time','duration','nb_frames')} for s in t]
+    first=config(tracks[0])
+    mixed=any(config(t)!=first for t in tracks)
+    def ff(args,timeout=7200):
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror','-n',*args],
+                       timeout=timeout,check=True,stderr=subprocess.DEVNULL)
+    def same_length(a,b):
+        return (int(a['nb_frames'])==int(b['nb_frames']) and
+                abs(float(a['duration'])-float(b['duration']))<0.05)
+    with tempfile.TemporaryDirectory(dir=scratch) as work:
+        root=Path(work).resolve()
+        inputs=list(paths)
+        if mixed:
+            # Permit only a timing difference. Compare short normalized headers,
+            # never change the actual encoded video or its frame rate.
+            require(first[0]['codec_name']=='h264' and re.fullmatch('1/[0-9]+',first[0]['time_base']))
+            scale=first[0]['time_base'][2:]
+            for i,(path,pair) in enumerate(zip(paths,tracks)):
+                v,a=config(pair)
+                require(a==first[1] and dict(v,time_base=first[0]['time_base'],
+                        extradata_hash=first[0]['extradata_hash'])==first[0])
+                sample=root/f'test{i}.mp4'
+                ff(['-i',str(path),'-t','0.5','-map','0','-c','copy','-bsf:v',
+                    'h264_metadata=tick_rate=60',str(sample)],60)
+                digest=streams(sample)[0]['extradata_hash']
+                if i==0:expected=digest
+                require(digest==expected)
+            for i,(path,pair) in enumerate(zip(paths,tracks)):
+                if pair[0]['time_base']==first[0]['time_base']:continue
+                require(shutil.disk_usage(root).free>path.stat().st_size*1.05+reserve)
+                inputs[i]=root/f'scaled{i}.mp4'
+                ff(['-i',str(path),'-map','0','-c','copy','-video_track_timescale',scale,str(inputs[i])])
+                adjusted=streams(inputs[i])
+                require(all(same_length(a,b) for a,b in zip(pair,adjusted)))
+                require(config(adjusted)==[dict(config(pair)[0],time_base=first[0]['time_base']),first[1]])
+        script=root/'concat.txt'
+        cuts=[]
+        with script.open('x',encoding='utf8') as f:
+            for path,pair in zip(inputs,tracks):
+                require(path.is_absolute() and not any(c in str(path) for c in "'\r\n"))
+                f.write("file '"+str(path)+"'\n")
+                # Allow for the next AAC priming packet without dropping it.
+                starts=[float(s.get('start_time',0)) for s in pair]
+                span=max(starts[0]+float(pair[0]['duration']),
+                         starts[1]+float(pair[1]['duration'])+1024/int(pair[1]['sample_rate']))-min(starts)
+                f.write('duration %.6f\n'%span)
+                cuts.append((cuts[-1] if cuts else 0)+span)
+        # avc3 carries parameter sets inline when frame rates change.
+        ff(['-f','concat','-safe','0','-auto_convert',str(int(mixed)),'-protocol_whitelist','file',
+            '-i',str(script),'-map','0','-c','copy',*(['-tag:v','avc3'] if mixed else []),'-f','mp4',str(out)])
+    merged=streams(out)
+    for i,s in enumerate(merged):
+        require(int(s['nb_frames'])==sum(int(t[i]['nb_frames']) for t in tracks))
+        require(abs(float(s['duration'])-sum(float(t[i]['duration']) for t in tracks))<1)
+    require(config(merged)==first)
+    for cut in cuts[:-1]:
+        ff(['-ss',str(max(0,cut-1)),'-i',str(out),'-t','2','-fps_mode','passthrough',
+            '-enc_time_base:v','-1','-f','null','-'],90)
+    return float(merged[0]['duration'])
+
 class Thunder:
     def __init__(self,app,env):
         self.app=app
@@ -33,6 +121,8 @@ class Thunder:
         self.agent_signal=threading.Event()
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_space(
             h TEXT PRIMARY KEY,estimate INTEGER,received INTEGER DEFAULT 0,finished INTEGER DEFAULT 0)""")
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merges(
+            h TEXT PRIMARY KEY,inputs TEXT,sig TEXT,duration REAL)""")
         self.offer=None
         self.leases={}
         self.fallback=set()
@@ -138,6 +228,56 @@ class Thunder:
             self.app.db.execute("UPDATE thunder_jobs SET detail='错误：接收盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
             raise ValueError('changed partial file') from None
 
+    def assembled(self,t,folder,files,stop):
+        import subprocess
+        h=t['h']
+        db=self.app.db
+        base=series(files)
+        if not base or not self.direct(h):raise stop('分卷编号或接收目录异常，保留全部文件')
+        # Run the regular conflict check against the common stem before doing any I/O.
+        if not self.app.check_title(t,Path(base+'.mp4')):raise stop('分卷番号不明确，保留原件')
+        paths=[folder/f['name'] for f in files]
+        dest=folder/(t['code']+'.mp4')
+        def inputs():
+            result={}
+            for i,path in enumerate(paths):
+                sig=self.verify_part(h,path,i)
+                require(sig and path.stat().st_size==files[i]['size'])
+                result[path.name]=self.app.identity(path)
+            return result
+        saved=db.execute('SELECT inputs,sig,duration FROM thunder_merges WHERE h=?',(h,)).fetchone()
+        try:
+            entries=inputs()
+            if saved:
+                require(json.loads(saved[0])==entries and self.signature(dest)==saved[1])
+                duration=saved[2]
+            else:
+                if t['phase'] not in ('waiting','deferred'):raise stop('合并记录缺失，禁止清理')
+                require(not os.path.lexists(dest) and set(os.listdir(folder))==set(entries))
+                reserve=int(self.env.get('RESERVE_GIB','10'))*2**30
+                require(shutil.disk_usage(folder).free>sum(f['size'] for f in files)*1.05+reserve)
+                self.app.note(t,'正在无损合并分卷并核对音视频帧数和时长')
+                temp=folder/('.joining-'+secrets.token_hex(12))
+                try:
+                    with self.writer:
+                        duration=join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
+                        require(entries==inputs())
+                        with temp.open('rb') as f:os.fsync(f.fileno())
+                        exchange(temp,dest,1)
+                        fd=os.open(folder,os.O_DIRECTORY)
+                        try:os.fsync(fd)
+                        finally:os.close(fd)
+                        db.execute('INSERT INTO thunder_merges VALUES(?,?,?,?)',
+                            (h,json.dumps(entries),self.signature(dest),duration))
+                finally:temp.unlink(missing_ok=True)
+                self.app.note(t,'无损合并完成，已核对 %d 段，合计 %.2f 秒'%(len(files),duration))
+            bundle=self.app.download_inventory(t,folder,dest,[dict(name=dest.name,size=dest.stat().st_size,progress=1)])
+            bundle['entries'].update(entries)
+            self.app.download_bundle=bundle
+            return dest
+        except (ValueError,OSError,KeyError,subprocess.SubprocessError) as exc:
+            raise stop('分卷参数、合并校验、可用空间或文件身份异常，保留原件') from exc
+
     def download(self,t,row,stop):
         if not row['ready']:
             if row['detail'].startswith('错误'):raise stop(row['detail'])
@@ -159,6 +299,8 @@ class Thunder:
                 if not path.is_file():raise stop('接收文件丢失，已保留迅雷副本')
                 try:self.verify_part(t['h'],path,i)
                 except ValueError:raise stop('接收文件变化，已保留迅雷副本')
+        if sum(Path(f['name']).suffix.lower() in VIDEO for f in files)>1:
+            return self.assembled(t,folder,files,stop)
         video=folder/next(f['name'] for f in files if Path(f['name']).suffix.lower() in VIDEO)
         self.app.download_bundle=self.app.download_inventory(t,folder,video,files)
         return video
@@ -258,6 +400,7 @@ class Thunder:
         return dict(wanted=wanted,floor=floor)
 
     def transfer_turn(self,h):
+        if self.writer.locked():return False
         row=self.app.db.execute('''SELECT j.h FROM thunder_jobs j JOIN tasks t USING(h)
           LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
           AND j.ready=0 AND (j.files!='' OR s.finished>0) AND j.detail NOT LIKE '错误%'
@@ -271,6 +414,19 @@ class Thunder:
         if p['op']=='worker':
             self.worker_seen=now
             h,self.offer=self.offer,None
+            if not h:
+                # Resume an explicitly reconciled legacy manifest using the native
+                # worker only. Old desktop clients only know about the largest file.
+                rows=db.execute("""SELECT j.h,j.files FROM thunder_jobs j JOIN tasks t USING(h)
+                    WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error=''
+                    AND j.detail NOT LIKE '错误%'""")
+                for item in rows:
+                    if not json.loads(item['files'])[0].get('recovery') or not self.transfer_turn(item['h']):continue
+                    key=item['h']
+                    if key in self.leases and now<self.leases[key][1]:continue
+                    h=key
+                    db.execute("UPDATE thunder_jobs SET detail='正在补传剩余分卷' WHERE h=?",(h,))
+                    break
             if not h:return {}
             row=self.row(h)
             if not row or row['ready'] or row['detail'].startswith('错误') or not row['files'] or not db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone():return {}
@@ -301,6 +457,7 @@ class Thunder:
                 WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND j.detail NOT LIKE '错误%'
                 ORDER BY t.rowid''').fetchall()
             for row in rows:
+                if row['files'] and json.loads(row['files'])[0].get('recovery'):continue
                 if not row['tid'] and many:
                     if self.hold_time is None or now-self.hold_time>12:
                         if row['detail']!='等待迅雷磁盘预留程序上线':
@@ -384,6 +541,8 @@ class Thunder:
             if p['op']=='fallback':
                 self.leases.pop(h)
                 self.fallback.add(h)
+                if row['files'] and json.loads(row['files'])[0].get('recovery'):
+                    db.execute("UPDATE thunder_jobs SET detail='错误：分卷补传失败，请核对文件、磁盘或网络后重试' WHERE h=?",(h,))
                 return {}
             self.leases[h]=(lease[0],now+45)
         elif lease:
@@ -423,7 +582,7 @@ class Thunder:
                 orig=f.get('original',name)
                 require(orig in (name,'index.html'))
                 clean.append(dict(name=name,size=size,progress=1,original=orig))
-            require(videos==1)
+            require(videos==1 or (direct and videos==len(clean) and series(clean)))
             src=db.execute('SELECT uri FROM thunder_source WHERE h=?',(h,)).fetchone()
             if src and src[0]:
                 from urllib.parse import unquote

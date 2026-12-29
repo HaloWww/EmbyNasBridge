@@ -99,6 +99,28 @@ vm.runInNewContext(agent,sandbox);
  }
  assert(!sandbox.splitVideo([{name:'ABC-123.mp4'},{name:'ad.mp4'}]));
  assert.deepEqual(Array.from(sandbox.chooseFiles([{name:'ad.mp4',size:10},{name:'main.mp4',size:99},{name:'main.zh.srt',size:2}]),f=>f.name),['main.mp4','main.zh.srt']);
+ const sequence=['FC2PPV-4949097-2-C.mp4','ad.mp4','FC2PPV-4949097-1-C.mp4'].map((name,i)=>({name,i,size:i===1?12:90000000,status:'done'}));
+ const ordered=sandbox.numberedParts(sequence);
+ assert.deepEqual(Array.from(ordered,f=>f.i),[2,0]);
+ assert(sandbox.completeSeries(sequence,ordered));
+ assert(!sandbox.completeSeries(sequence,ordered.slice(0,1)));
+ for(const name of ['FC2PPV-4949097-4-C.mp4','FC2PPV-4949097-2-C.mp4','other.mp4','other.srt','FC2PPV-4949098-3-C.mp4']){
+   assert.equal(sandbox.numberedParts([...sequence,{name,size:40000000}]),null);
+ }
+ assert.equal(sandbox.numberedParts(sequence.slice(1)),null);
+ const oldFiles=files.splice(0,files.length,...sequence);
+ let planSeen=false;
+ sandbox.api=async p=>{
+   assert.equal(p.op,'plan');
+   assert.equal(p.mainOnly,false);
+   assert.deepEqual(Array.from(p.files,f=>f.i),[2,0]);
+   planSeen=true;
+   return {native:true};
+ };
+ await sandbox.job({h,nonce:'a'.repeat(32),tid:'15'});
+ assert(planSeen);
+ files.splice(0,files.length,...oldFiles);
+ console.log('PASS ordered split plan, original indices and exclusion of ads');
  const failures=[];
  sandbox.api=async p=>{assert.equal(p.op,'error');failures.push(p.reason)};
  for(const ed2k of [true,false]){

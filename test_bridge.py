@@ -237,6 +237,14 @@ with TemporaryDirectory() as d:
     assert len(Fake.notifications)==count_before and b.verify_item(z)['present']
     b.db.execute('UPDATE index_wait SET tries=3,due=? WHERE h=?',(int(time.time())+300,z))
     Fake.items[-1]['MediaSources'][0]['Size']=4096
+    b.db.execute("INSERT INTO thunder_merges VALUES(?,?,?,?)",(z,'{}','test',900.0))
+    assert not b.verify_item(z)['indexed']
+    Fake.items[-1]['MediaSources'][0]['RunTimeTicks']=450*10000000
+    assert not b.verify_item(z)['indexed']
+    Fake.items[-1]['MediaSources'][0]['RunTimeTicks']=900*10000000
+    assert b.verify_item(z)['indexed']
+    b.db.execute("DELETE FROM thunder_merges WHERE h=?",(z,))
+    print('PASS split cleanup requires complete Emby duration, not just size')
     assert b.verify_item(z)['id']=='78'
     b.cycle()
     assert not backup.exists()
