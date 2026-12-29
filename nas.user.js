@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.15
+// @version      0.7.16
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -306,7 +306,7 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(Number.isInteger(i)&&i>0&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h},target);
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:079:'+code;
+const cacheKey=code=>'ltxlib:0716:'+code;
 // Read only complete URI literals. Never evaluate a remote script or fetch its dependencies.
 function embeddedFiles(text,match,files){
   if(!text||text.length>4000000||!/ed2k/i.test(text))return;
@@ -396,11 +396,11 @@ function directResult(r,code,url,probe=false){
   }
   if(files.size)return {rows:[...files.values()]};
   if(rows.length)return {rows};
-  // Some detail pages have a dedicated ED2K copy control but no linkPending
+  // Some detail pages have a dedicated copy control but no linkPending
   // field. A bare protocol mention in text or a recommendation is insufficient.
-  const edCopy=!!root.querySelector?.('.resource-acts button.copy-btn')&&
+  const detailCopy=!!root.querySelector?.('.resource-acts button.copy-btn')&&
     [...root.querySelectorAll('title,h1')].some(n=>match.test(n.textContent))&&
-    [...root.querySelectorAll('.resource-acts button.copy-btn')].some(b=>/ed2k|电驴|電驢/i.test(copyCaption(b)));
+    [...root.querySelectorAll('.resource-acts button.copy-btn')].some(b=>/磁力|magnet|ed2k|电驴|電驢/i.test(copyCaption(b)));
   const reason=records.pending?'详情数据只有资源状态，链接需要网页加载':
     matched?'ED2K 番号匹配，但文件扩展名或尾标未通过核对':
     checked?'ED2K 文件名与当前番号不符，未通过核对':
@@ -409,7 +409,7 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true||edCopy};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true||detailCopy};
 }
 function directRequest(url,options,parse){
   return new Promise(resolve=>{
@@ -480,13 +480,12 @@ async function pageLookup(code,open){
     tab?.close();
   }
 }
-async function resolveLtx(code,preferLocal=false){
+async function resolveLtx(code){
   const page=await pageLookup(code,false);
   if(page?.rows?.length||page?.missing)return page;
   const hit=await directLookup(code);
   if(!page&&hit.pending&&!hit.rows?.length){
     if(pageCode()!==code||availability()!=='available')return {error:'当前页面已变化，未提交任务'};
-    if(preferLocal&&pageLtxResources().length)return hit;
     ltx.textContent='LTXLib 正在后台加载详情页，等待复制链接…';
     try{
       return await pageLookup(code,true)||{error:'LTXLib 临时页没有返回链接 · 未提交任务'};
@@ -502,8 +501,8 @@ async function lookup(code,web){
   if(!web&&verified?.expires>Date.now())return verified.hit;
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
-  if(!web&&prev?.expires>Date.now())return prev.hit;
-  const hit=web?await pageLookup(code,true):await resolveLtx(code,true);
+  if(!web&&prev?.expires>Date.now()&&prev.hit?.source?.startsWith('LTXLib'))return prev.hit;
+  const hit=web?await pageLookup(code,true):await resolveLtx(code);
   if(hit?.rows?.length)GM_setValue(cache,{hit,expires:Date.now()+60000});
   return hit||{error:'LTXLib 未返回结果'};
 }
@@ -580,34 +579,6 @@ function listResources(){
     if(item)rows.set(a,item);
   }
   return rows;
-}
-// Re-read the list even before MutationObserver fires. Keep the row identity so a
-// choice cannot be sent after its href, edition or displayed filename changes.
-function explicitLtxMagnet(item){
-  // JavDB can display "CODE-UC.LTX模型破解.torrent" while the magnet
-  // includes the [javdb.com] prefix. A generic LTX tag alone is insufficient.
-  const names=new URL(item.magnet).searchParams.getAll('dn');
-  if(names.length!==1)return;
-  const clean=s=>s.normalize('NFKC').trim().toUpperCase()
-    .replace(/^\[JAVDB\.COM\]\s*/,'').replace(/\.TORRENT$/,'');
-  const name=clean(item.label);
-  if(clean(names[0])!==name||!name.startsWith(code))return;
-  const suffix=name.slice(code.length).replace(/[-_. ]+/g,'-');
-  if(!/^-(?:(?:UC|U|C|[48]K|\d{3,4}P|中字)-)*LTX-?(?:模型-?)?破解(?:-(?:[48]K|\d{3,4}P|中字))*$/.test(suffix))return;
-  return magnetId(item.magnet,matchesCode,item.label)?.toLowerCase();
-}
-function pageLtxResources(){
-  const files=new Map(),magnets=new Map();
-  for(const item of listResources().values()){
-    if(item.src!=='LTX')continue;
-    if(item.uri)addUnique(files,fileKey(item.uri),item);
-    else addUnique(magnets,explicitLtxMagnet(item),item);
-  }
-  function addUnique(map,key,item){if(key&&!map.has(key))map.set(key,item)}
-  if(files.size)return [...files.values()];
-  // Honor an explicit read-only LTXLib check for the next click.
-  if(verified?.expires>Date.now())return [];
-  return [...magnets.values()];
 }
 let webFallback;
 function showThunder(rows,source){
@@ -720,19 +691,14 @@ async function send(event,button,src,item){
       button.textContent='获取链接中…';
       const web=item?.web===true;
       const lookupStart=Date.now();
-      let rows=web?[]:pageLtxResources();
-      let hit;
-      if(!rows.length){
-        hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
-        if(!current())return;
-        lookupMs=Date.now()-lookupStart;
-        // The list may have loaded while the lookup was pending. The explicit
-        // web retry and the read-only check always remain LTXLib-only.
-        if(!web)rows=pageLtxResources();
-      }
-      if(rows.length)hit={rows,source:'JavDB 本页'};
+      // Only an explicit row click can submit a JavDB resource. A row that
+      // appears during lookup cannot replace or short-circuit the LTXLib result.
+      ltx.textContent='正在从老同学（LTXLib）获取链接…';
+      const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
+      if(!current())return;
+      lookupMs=Date.now()-lookupStart;
       if(!hit.rows?.length){
-        ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
+        ltx.textContent='LTX：有版本 · '+(hit.error||'老同学未返回链接').replace(/ · 未提交任务$/,'')+' · 未提交任务';
         if(!web&&!hit.missing&&!webFallback?.isConnected){
           webFallback=action('LTX',{web:true},'改用网页获取');
           webFallback.title='在后台重新加载 LTXLib 详情页并尝试取链';
@@ -867,8 +833,8 @@ async function inspect(force=false){
     if(info===undefined)return;
     if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
-      const b=action('LTX',null,'自动发送 LTX 到虚拟机迅雷');
-      b.title='优先将本页同番号的 LTX ED2K 发送到虚拟机迅雷，其次是文件名和链接均明确标注 LTX 破解的磁力。多条时可选择，未匹配时查询 LTXLib。';
+      const b=action('LTX',null,'自动发送 LTX 到虚拟机迅雷 · 老同学');
+      b.title='只将老同学（LTXLib）的同番号链接发送到虚拟机迅雷。要发送 JavDB 上的资源，请点击对应行的发送按钮。';
       actions.append(b);
     }
     manual();

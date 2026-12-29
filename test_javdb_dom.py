@@ -63,13 +63,15 @@ const setValue=tab=>(k,v)=>{
 const GM_registerMenuCommand=()=>{};
 let loadMovie,opened=0,closed=0;
 function GM_openInTab(url,opts){
-  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong'].includes(test)||opts.active!==false||
+  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy','ed-loading'].includes(test)||opts.active!==false||
      !url.startsWith('https://ltxlib.dpdns.org/movie/JQJ-016#bridge=')||opened++)
     throw Error('unexpected tab');
   setTimeout(()=>loadMovie(new URL(url)),50);
   return {close(){closed++}};
 }
 const magnet=id=>'magnet:?xt=urn:btih:'+id.repeat(40);
+const remoteEd=file('JQJ-016-LTX.mp4','8');
+const remote4k=file('JQJ-016-LTX-4K.mp4','9');
 if(test.startsWith('model-')){
   const name='JQJ-016-UC.LTX模型破解.torrent';
   const add=(label,dn,id)=>{
@@ -87,7 +89,7 @@ if(test.startsWith('model-')){
   add('JQJ-016-非LTX模型破解.torrent','JQJ-016-非LTX模型破解.torrent','9');
   if(test!=='model-mismatch')add(name,name,'c');
   if(test==='model-dup')add(name,name,'C');
-  if(test==='model-ed')addEd();
+  if(test==='model-ed'||test==='model-gated')addEd();
   if(test==='model-many'||test==='model-stale')add(name.replace('UC','4K'),name.replace('UC','4K'),'d');
 }
 let taskState=null,taskReads=0;
@@ -101,15 +103,28 @@ function GM_xmlhttpRequest(r){
     errors.push('unexpected cross-origin settings');
   if(r.method==='GET'){
     gets.push(r.url);
-    if(test.startsWith('lib-')||test==='ed-loading'){
+    if(test==='model-timeout')return r.ontimeout();
+    if(test==='model-403')return r.onload({status:403,finalUrl:r.url,responseText:'Access denied'});
+    if(test==='model-missing')return r.onload({status:404,finalUrl:r.url,responseText:''});
+    if(test==='model-gated'){
+      const item={code:'JQJ-016',link:null,linkType:null,linkPending:false,missing:false,size:8498410750};
+      return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify({mode:'movie',gated:true,code:item.code,firstPage:{items:[item]}})});
+    }
+    if(test.startsWith('lib-')||test==='ed-loading'||test==='model-copy'){
       if(test==='ed-loading')addEd();
       const title=test==='lib-other'?'JQJ-0169':'JQJ-016';
-      const caption=test==='lib-download'?'复制 ED2K 并打开迅雷':'复制 ED2K';
+      const caption=test==='lib-download'?'复制 ED2K 并打开迅雷':test==='model-copy'?'复制磁力':'复制 ED2K';
       const responseText='<h1>'+title+'</h1><div class="resource-acts"><button class="res-btn copy-btn">'+caption+'</button></div>';
       return r.onload({status:200,finalUrl:r.url,responseText});
     }
     if(test==='ed-pending')addEd();
-    if(test.startsWith('ed-'))return r.onload({status:503,finalUrl:r.url,responseText:''});
+    if(test==='ed-invalid'||test==='ed-503')return r.onload({status:503,finalUrl:r.url,responseText:''});
+    if(test.startsWith('ed-')){
+      const links=[remoteEd];
+      if(test==='ed-many'||test==='ed-stale')links.push(remote4k);
+      if(test==='ed-duplicate')links.push(remoteEd);
+      return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify({items:[{code:'JQJ-016',resources:links.map(link=>({link}))}]})});
+    }
     const href=magnet('a')+'&amp;dn=JQJ-016-LTX.mp4';
     let responseText='<h1>JQJ-016</h1>'+(test==='empty'?'':'<a href="'+href+'">JQJ-016</a>');
     if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)){
@@ -155,11 +170,7 @@ function GM_xmlhttpRequest(r){
   r.onload({status:200,responseText:r.url.endsWith('/status')?'{"count":0,"ltx":false}':'{"phase":"queued"}'});
 }
 function alert(s){errors.push(s)}
-function prompt(){
-  if(test==='model-stale')list.lastElementChild.querySelector('a').setAttribute('href',magnet('f'));
-  if(test==='model-many'||test==='model-stale')return '2';
-  throw Error('Unexpected prompt');
-}
+function prompt(){throw Error('Unexpected prompt')}
 </script>
 <script>
 function install(location, document, unsafeWindow, tab) {
@@ -181,12 +192,12 @@ function install(location, document, unsafeWindow, tab) {
       '<button class="copy-btn" title="添加到 aria2">添加到下载</button>'+
       '<button class="res-btn copy-btn" title="JQJ-016 [LTX模型破解]">复制 磁力</button></div></main>';
     const [code,download,copy]=doc.querySelectorAll('button');
-    if(test.startsWith('lib-')){
+    if(test.startsWith('lib-')||test==='ed-loading'){
       copy.innerText='复制 ED2K';
       copy.removeAttribute('title');
       if(test==='lib-attr')copy.dataset.link=encodeURIComponent(rawEd);
     }
-    if(test.startsWith('auto-')||test==='gated'){
+    if(test.startsWith('auto-')||test==='gated'||test==='model-gated'||test==='model-copy'){
       copy.removeAttribute('title');
       const related=doc.createElement('button');
       related.className='copy-btn';related.title='';related.textContent='复制 磁力';
@@ -196,6 +207,7 @@ function install(location, document, unsafeWindow, tab) {
     code.onclick=download.onclick=()=>errors.push('clicked unrelated control');
     copy.onclick=async()=>{
       copies++;
+      if(test==='ed-loading')return setTimeout(()=>clipboard.writeText(remoteEd),20);
       if(test.startsWith('lib-'))return setTimeout(()=>clipboard.writeText(test==='lib-wrong'?rawEd.replace('JQJ-016','JQJ-0169'):rawEd),20);
       if(test==='writeText')return setTimeout(()=>clipboard.writeText(magnet('b')),75);
       const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([magnet('b')+(test==='auto-wrong'?'&dn=JQJ-0169':'')],{type:'text/plain'})),75));
@@ -212,14 +224,24 @@ function install(location, document, unsafeWindow, tab) {
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
   if(test.startsWith('model-')){
-    await send();
+    if(gets.length||posts.length||!actions.textContent.includes('老同学'))throw Error('lookup before click');
+    const manual=test==='model-row'||test==='model-stale';
+    if(manual){
+      const row=list.lastElementChild,btn=row.querySelector('button');
+      if(test==='model-stale')row.querySelector('a').setAttribute('href',magnet('f'));
+      await click(btn);
+    }else await send();
     const job=posts[0];
-    const fallback=test==='model-mismatch';
-    const pick=fallback?'a':test==='model-many'?'d':'c';
-    if(errors.length||opened||gets.length!==Number(fallback)||posts.length!==Number(test!=='model-stale')||
-       (job&&(job.src!=='LTX'||job.code!=='JQJ-016'||
-        (test==='model-ed'?job.ed2k!==normalized:job.magnet!==magnet(pick)||job.sizeBytes!==(fallback?undefined:6*2**30)))))
-      throw Error('incorrect model selection '+gets.length+'/'+posts.length+' '+bar.innerText);
+    const blocked=['model-403','model-timeout','model-missing'].includes(test);
+    const background=test==='model-gated'||test==='model-copy';
+    const pick=manual?'c':background?'b':'a';
+    if(errors.length||queries.length||opened!==Number(background)||copies!==opened||closed!==opened||
+       gets.length!==Number(!manual)||gets.some(url=>url!=='https://ltxlib.dpdns.org/movie/JQJ-016')||
+       posts.length!==Number(!blocked&&test!=='model-stale')||
+       (blocked&&!bar.textContent.includes('未提交任务'))||
+       (job&&(job.src!=='LTX'||job.code!=='JQJ-016'||job.ed2k||job.magnet!==magnet(pick)||
+        job.sizeBytes!==(manual?6*2**30:undefined))))
+      throw Error('incorrect LTXLib priority '+gets.length+'/'+posts.length+' '+bar.innerText);
     document.body.dataset.result='pass';
     return;
   }
@@ -276,23 +298,24 @@ function install(location, document, unsafeWindow, tab) {
     return;
   }else if(test.startsWith('ed-')){
     if(test==='ed-late')addEd();
-    const btn=actions.firstElementChild;
-    if(test==='ed-row')await click(list.lastElementChild.querySelector('button'));
+    const manual=test==='ed-row'||test==='ed-conflict';
+    const btn=manual?list.lastElementChild.querySelector('button'):actions.firstElementChild;
+    if(manual)await click(btn);
     else await Promise.all([send(),click(btn)]);
     if(test==='ed-many'||test==='ed-stale'){
       const options=actions.querySelectorAll('button');
       if(posts.length||options.length!==2||!options[1].title.includes('4K'))throw Error('expected ED2K choices');
-      if(test==='ed-stale')list.lastElementChild.querySelector('a').setAttribute('href',rawEd);
+      if(test==='ed-stale')document.querySelector('.video-meta-panel a[href*="/tags"]').remove();
       await click(options[1]);
     }
-    const skip=['ed-stale','ed-invalid'].includes(test);
-    const chosen=test==='ed-many'?file('JQJ-016-LTX-4K.mp4','f'):normalized;
+    const skip=['ed-stale','ed-invalid','ed-503'].includes(test);
+    const chosen=manual?normalized:test==='ed-many'?remote4k:remoteEd;
     if(posts.length!==Number(!skip)||(!skip&&(posts[0].code!=='JQJ-016'||posts[0].src!=='LTX'||
        posts[0].ed2k!==chosen||posts[0].magnet||posts[0].sizeBytes!==5368709123)))
       throw Error('wrong ED2K submission: '+posts.length+' / '+bar.innerText);
     if(test==='ed-repaint'&&!btn.textContent.includes('中转已接收'))throw Error('lost accepted status');
-    if(test==='ed-conflict'&&!btn.textContent.includes('资源已变化'))throw Error('stale resource conflict');
-    if(gets.length!==Number(['ed-pending','ed-loading','ed-invalid'].includes(test))||queries.length||opened||copies||errors.length)
+    if(test==='ed-conflict'&&(!btn.disabled||!btn.textContent.includes('资源已变化')))throw Error('stale resource conflict');
+    if(gets.length!==Number(!manual)||queries.length||opened!==Number(test==='ed-loading')||closed!==opened||copies!==opened||errors.length)
       throw Error('unexpected side effects: '+gets.length+' lookups; '+errors.join(', '));
     document.body.dataset.result='pass';
     return;
@@ -359,7 +382,8 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','SONE').replace('-016','-576')
         self.wfile.write(content.encode())
 
-cases=('/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale',
+cases=('/model-main','/model-mismatch','/model-ed','/model-dup','/model-many','/model-stale','/model-row',
+       '/model-gated','/model-copy','/model-403','/model-timeout','/model-missing','/ed-503',
        '/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
        '/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
        '/ed-loading','/ed-repaint','/ed-conflict','/lib-copy','/lib-attr','/lib-wrong','/lib-other','/lib-download',
