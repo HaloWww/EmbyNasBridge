@@ -192,7 +192,7 @@ async function job(p){
       localStorage.removeItem(slot);
     }
     if(localStorage.getItem(slot)==='deleted:'+p.tid)return acknowledge();
-    if(localStorage.getItem(slot)!==p.tid)return api({...p,op:'cleaned',deleted:false});
+    if(p.receiptOnly||localStorage.getItem(slot)!==p.tid)return api({...p,op:'cleaned',deleted:false});
     const t=await taskDetail(p);
     if(!t)return;
     const list=t.meta?.res?.files;

@@ -1,0 +1,140 @@
+"""SMB workflow uses the real NAS reservation, copy and restart paths."""
+import os, sqlite3, tempfile, threading, unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import thunder
+
+@unittest.skipUnless(hasattr(os,'posix_fallocate'),'Linux project-quota worker')
+class SharedDiskTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name).resolve()
+        self.share=root/'Downloads'
+        self.share.mkdir()
+        self.dest=root/'library'
+        self.dest.mkdir()
+        self.app=SimpleNamespace(state=root,ssd=root,db=sqlite3.connect(':memory:',isolation_level=None),wake=threading.Event())
+        self.addCleanup(self.app.db.close)
+        self.app.db.row_factory=sqlite3.Row
+        self.app.db.execute('CREATE TABLE tasks(h TEXT PRIMARY KEY,phase TEXT,error TEXT)')
+        self.cfg=dict(THUNDER_SMB_ROOT=str(self.share),RESERVE_GIB='0',SSD_RESERVE_GIB='0')
+        self.t=thunder.Thunder(self.app,self.cfg)
+        self.h='a'*40
+        (root/'thunder.key').write_text('0'*64)
+        self.t.key='0'*64
+        self.add(self.h)
+        self.data=b'video123'*2048
+
+    def add(self,h):
+        self.app.db.execute("INSERT INTO tasks VALUES(?,'waiting','')",(h,))
+        self.t.assign(h,estimate=4096)
+        self.t.prepare(h,self.dest)
+
+    def poll(self):
+        return self.t.dispatch(dict(op='poll',many=True),None)['jobs']
+
+    def finish(self,job):
+        job=dict(job,tid=str(int(job['h'][0],16)+1))
+        self.t.dispatch(dict(job,op='progress',pct=99),None)
+        self.t.dispatch(dict(job,op='finish'),None)
+        (self.share/job['h']/'clip.mp4').write_bytes(self.data)
+        return dict(job,op='plan',native=True,files=[dict(name='clip.mp4',size=len(self.data))])
+
+    def test_five_jobs_completion_order_and_no_http(self):
+        for c in 'bcde':self.add(c*40)
+        jobs=self.poll()
+        self.assertEqual(len(jobs),5)
+        self.assertEqual(len(list((self.share/'.bridge-space').glob('*.hold'))),5)
+        plans=[self.finish(job) for job in jobs[::-1]]
+        self.assertTrue(self.t.dispatch(plans[-1],None)['wait'])
+        for p in plans:
+            self.assertTrue(self.t.dispatch(p,None)['native'])
+            self.assertTrue(self.t.transfer_active())
+            with self.assertRaises(ValueError):self.t.dispatch(dict(p,op='next'),None)
+            with self.assertRaises(ValueError):self.t.dispatch(dict(p,op='chunk'),b'v')
+            self.t.copy_local()
+            self.assertTrue(self.t.row(p['h'])['ready'])
+            self.assertEqual((self.t.folder(p['h'])/'clip.mp4').read_bytes(),self.data)
+            self.assertTrue((self.share/p['h']/'clip.mp4').exists())
+        self.poll()
+        self.assertEqual(list((self.share/'.bridge-space').iterdir()),[])
+
+    def test_resume(self):
+        with patch.object(thunder,'BATCH',4096):
+            p=self.finish(self.poll()[0])
+            self.t.dispatch(p,None)
+            original=self.t.receive
+            def stop(*args,**kwargs):
+                result=original(*args,**kwargs)
+                if result.get('offset')==4096:raise InterruptedError
+                return result
+            with patch.object(self.t,'receive',stop):self.t.copy_local()
+            self.assertEqual((self.t.folder(self.h)/'.part-0').stat().st_size,4096)
+            self.t=thunder.Thunder(self.app,self.cfg)
+            self.app.db.execute("UPDATE tasks SET error='interrupted'")
+            self.t.retry(self.h)
+            self.app.db.execute("UPDATE tasks SET error=''")
+            self.t.copy_local()
+            self.assertEqual((self.t.folder(self.h)/'clip.mp4').read_bytes(),self.data)
+
+    def test_source_changed(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        self.t.local_sources(self.h,p['files'])
+        src=self.share/self.h/'clip.mp4'
+        src.unlink()
+        src.write_bytes(b'x'*len(self.data))
+        self.t.copy_local()
+        self.assertIn('错误',self.t.row(self.h)['detail'])
+        self.assertFalse(self.t.row(self.h)['ready'])
+
+    def test_ambiguous_and_symlink(self):
+        f=self.finish(self.poll()[0])
+        folder=self.share/self.h
+        (folder/'extra').mkdir()
+        duplicate=folder/'extra'/'clip.mp4'
+        duplicate.write_bytes(self.data)
+        with self.assertRaises(ValueError):self.t.local_sources(self.h,f['files'])
+        duplicate.unlink()
+        duplicate.symlink_to(folder/'clip.mp4')
+        with self.assertRaises(ValueError):self.t.local_sources(self.h,f['files'])
+        duplicate.unlink()
+        self.assertTrue(self.t.dispatch(f,None)['native'])
+        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0)):
+            self.t.copy_local()
+        self.assertFalse(self.t.row(self.h)['ready'])
+
+    def test_lost_ack_cannot_delete_new_source(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        self.t.copy_local()
+        db=self.app.db
+        db.execute("UPDATE tasks SET phase='cleanup'")
+        db.execute("UPDATE thunder_source SET authorized=1")
+        self.assertEqual(self.poll(),[])  # expired permit, files unchanged
+        src=self.share/self.h/'clip.mp4'
+        src.unlink()
+        for restored in [False,True]:
+            if restored:src.write_bytes(self.data)
+            job,=self.poll()
+            self.assertTrue(job['receiptOnly'])
+            self.assertEqual(job['files'],[])
+        db.execute("UPDATE tasks SET error='late ack'")
+        self.t.retry(self.h)
+        db.execute("UPDATE tasks SET error=''")
+        job,=self.poll()
+        self.assertTrue(job['receiptOnly'])
+        self.t.dispatch(dict(job,op='cleaned',deleted=True),None)
+        self.assertEqual(self.poll(),[])
+        self.assertTrue(src.exists())
+
+    def test_space_and_mount(self):
+        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0)):
+            self.assertEqual(self.poll(),[])
+        self.share.rename(self.share.with_name('offline'))
+        self.assertEqual(self.poll(),[])
+        self.assertFalse(self.share.exists())
+
+if __name__=='__main__':unittest.main()

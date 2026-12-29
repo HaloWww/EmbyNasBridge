@@ -27,6 +27,8 @@ sandbox.api=async p=>{
  await sandbox.job(p);
  assert.equal(deleted,0);assert.equal(report,false);
  path=original;
+ await sandbox.job({...p,receiptOnly:true});
+ assert.equal(deleted,0);assert.equal(report,false);
  await sandbox.job({...p,files:[{...files[0],size:50}]});
  assert.equal(deleted,0);
  await sandbox.job(p);

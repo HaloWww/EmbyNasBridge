@@ -1913,7 +1913,7 @@ class Bridge:
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
             except WriterBusy:
-                self.note(t,'等待当前迅雷回传完成后继续顺序写入')
+                self.note(t,'等待当前视频完成顺序写入')
             except Deferred as e:
                 prior=self.db.execute('SELECT attempt FROM deferred WHERE h=?',(t['h'],)).fetchone()
                 attempt=1+(prior[0] if prior else 0)
@@ -1930,7 +1930,9 @@ class Bridge:
     def run(self):
         while True:
             with self.apply_lock:
-                try:self.cycle()
+                try:
+                    self.thunder.copy_local()
+                    self.cycle()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
             wait=int(env.get('POLL','15'))
             if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))

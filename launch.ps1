@@ -1,5 +1,31 @@
 $ErrorActionPreference='Stop'
 $exe='C:\Program Files\Thunder Network\Thunder\Program\Thunder.exe'
+# Map the private SSD share in the same interactive logon as Thunder.
+$profileFile=Join-Path $PSScriptRoot 'share.json'
+$shared=Test-Path -LiteralPath $profileFile -PathType Leaf
+if($shared){
+ Add-Type -AssemblyName System.Security
+ $cfg=Get-Content -Raw -LiteralPath $profileFile | ConvertFrom-Json
+ $remote=[string]$cfg.path
+ if($remote -notmatch '^\\\\[A-Za-z0-9.-]+\\[A-Za-z0-9_$-]+$'){throw 'Invalid share'}
+ $until=[DateTime]::UtcNow.AddMinutes(5)
+ do{
+   $mapping=Get-SmbMapping -LocalPath 'T:' -ErrorAction SilentlyContinue
+   if($mapping -and $mapping.RemotePath -ne $remote){throw 'T: is reserved by another share'}
+   if(!$mapping -and (Test-Path -LiteralPath 'T:\')){throw 'T: already in use'}
+   try{
+     if(!$mapping){
+       $bytes=[Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($cfg.protected),$null,'LocalMachine')
+       try{
+         $null=New-SmbMapping -LocalPath 'T:' -RemotePath $remote -UserName $cfg.user -Password ([Text.Encoding]::UTF8.GetString($bytes)) -Persistent $false -ErrorAction Stop
+       }finally{[Array]::Clear($bytes,0,$bytes.Length)}
+     }
+     if((Get-SmbMapping -LocalPath 'T:' -ErrorAction Stop).RemotePath -eq $remote -and (Test-Path -LiteralPath 'T:\Downloads' -PathType Container)){break}
+   }catch{}
+   if([DateTime]::UtcNow -ge $until){throw 'Thunder SSD unavailable; no local fallback'}
+   Start-Sleep -Seconds 3
+ }while($true)
+}
 Start-Transcript -Path (Join-Path $env:LOCALAPPDATA 'BridgeLaunch.log')
 # Never let Thunder mark existing jobs failed while Windows is attaching the data disk.
 $deadline=[DateTime]::UtcNow.AddMinutes(5)
@@ -13,7 +39,8 @@ $native=Join-Path $PSScriptRoot 'transfer.ps1'
 $session=(Get-Process -Id $PID).SessionId
 $worker=Get-CimInstance Win32_Process -Filter "Name='powershell.exe' AND SessionId=$session" |
  Where-Object {$_.CommandLine -match ('(?i)-File\s+"?'+[regex]::Escape($native)+'"?(?:\s|$)')}
-if($worker){Write-Host 'Transfer worker already running'}
+if($shared){Write-Host "NAS local file handling enabled"}
+elseif($worker){Write-Host 'Transfer worker already running'}
 elseif(Test-Path -LiteralPath $native){
  Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ('-NoProfile -File "' + $native + '"') -RedirectStandardOutput "$env:LOCALAPPDATA\BridgeTransfer.log" -RedirectStandardError "$env:LOCALAPPDATA\BridgeTransfer-error.log"
 }

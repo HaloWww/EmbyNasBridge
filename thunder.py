@@ -130,6 +130,9 @@ class Thunder:
             h TEXT PRIMARY KEY,inputs TEXT,sig TEXT,duration REAL)""")
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merge_pending(
             h TEXT PRIMARY KEY,temp TEXT,inputs TEXT,sig TEXT,duration REAL)""")
+        self.share=env.get('THUNDER_SMB_ROOT','')
+        self.local_dirty=True
+        app.db.execute('CREATE TABLE IF NOT EXISTS thunder_local(h TEXT PRIMARY KEY,manifest TEXT)')
         self.offer=None
         self.leases={}
         self.fallback=set()
@@ -373,6 +376,15 @@ class Thunder:
             video=self.download(t,row,stop)
             if self.app.identity(video)!=proof['source']:raise stop('迅雷源文件变化，保留副本')
             self.app.check_download(t,dest,True)
+            if db.execute('SELECT 1 FROM thunder_local WHERE h=?',(h,)).fetchone():
+                try:self.local_sources(h,json.loads(row['files']))
+                except (ValueError,OSError):
+                    if not src['authorized']:raise stop('共享 SSD 文件已变化，停止清理')
+                    # The agent can unlink just before its ACK arrives. Only
+                    # request a saved receipt; never authorize a second delete.
+                    self.agent_signal.set()
+                    self.app.note(t,'已请求清理，等候迅雷回执')
+                    return 'cleanup'
         # Legacy main-only receipts (2) have already released the NAS staging file.
         # The caller re-verifies the indexed destination before every authorization.
         if src['ack'] in (0,2):
@@ -417,7 +429,9 @@ class Thunder:
                 AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND (phase='cancelled' OR (phase='waiting' AND error!='')))""",(h,h))
             # Never reuse a previous deletion permit. A positive acknowledgement
             # survives retries so that NAS cleanup can resume without deleting twice.
-            db.execute("""UPDATE thunder_source SET ack=0,authorized=0 WHERE h=? AND ack IN (-1,0)
+            db.execute("""UPDATE thunder_source SET ack=0,authorized=CASE
+                WHEN ack=0 AND authorized>0 AND EXISTS(SELECT 1 FROM thunder_local l WHERE l.h=thunder_source.h)
+                THEN 1 ELSE 0 END WHERE h=? AND ack IN (-1,0)
                 AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error!='')""",(h,h))
 
     def reservations(self,p,now):
@@ -454,6 +468,140 @@ class Thunder:
         if self.holds-previous:self.agent_signal.set()
         return dict(wanted=wanted,floor=floor)
 
+    def local_root(self):
+        root=Path(self.share)
+        require(root.is_absolute() and root.is_dir() and root.resolve()==root and root.parent!=root)
+        return root
+
+    def local_reservations(self,now):
+        # The downloader cannot create holds on behalf of other tasks. Samba
+        # hides .bridge-space. The project quota and SSD floor are independent.
+        db=self.app.db
+        if not self.local_dirty and not db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+            WHERE t.phase='waiting' AND t.error='' AND j.tid='' AND j.ready=0 LIMIT 1""").fetchone():
+            return
+        self.local_dirty=True
+        root=self.local_root()
+        space=root/'.bridge-space'
+        space.mkdir(mode=0o700,exist_ok=True)
+        require(space.resolve()==space)
+        held={}
+        for file in space.iterdir():
+            if not re.fullmatch(r'[0-9a-f]{40}\.hold',file.name):continue
+            st=file.lstat()
+            self.stat_signature(st)
+            if st.st_blocks*512<st.st_size:
+                file.unlink()
+                continue
+            held[file.stem]=st.st_size
+        floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+        free=min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
+        plan=self.reservations(dict(held=held,free=free),now)['wanted']
+        for h,size in held.items():
+            if plan.get(h)!=size:(space/(h+'.hold')).unlink()
+        for h,size in plan.items():
+            require(re.fullmatch('[0-9a-f]{40}',h))
+            folder=root/h
+            if not folder.exists():
+                folder.mkdir(mode=0o770)
+                os.chmod(folder,0o770,follow_symlinks=False)
+            require(folder.resolve()==folder and folder.is_dir())
+            if held.get(h)==size:continue
+            path=space/(h+'.hold')
+            with path.open('xb') as file:
+                try:os.posix_fallocate(file.fileno(),0,size)
+                except OSError:
+                    path.unlink()
+                    raise
+            self.holds.add(h)
+            db.execute("UPDATE thunder_jobs SET detail='NAS SSD 已预留空间，等待迅雷接单' WHERE h=?",(h,))
+        self.local_dirty=bool(plan)
+
+    def local_sources(self,h,files):
+        # Search only this task's tree. Pin the full manifest before the first
+        # byte is copied. Never join a previous prefix to a replacement file.
+        require(re.fullmatch('[0-9a-f]{40}',h))
+        folder=self.local_root()/h
+        require(folder.resolve()==folder and folder.is_dir())
+        found={}
+        def fail(exc):raise exc
+        count=0
+        for path,dirs,names in os.walk(folder,onerror=fail):
+            count+=len(dirs)+len(names)
+            require(count<=4096)
+            for name in dirs:require(not (Path(path)/name).is_symlink())
+            for name in names:
+                item=Path(path)/name
+                st=item.lstat()
+                sig=self.stat_signature(st)
+                key=name.casefold(),st.st_size
+                found[key]=None if key in found else [str(item.relative_to(folder)),sig,st.st_ctime_ns]
+        entries=[found.get((f.get('original',f['name']).casefold(),f['size'])) for f in files]
+        require(all(entries) and len({e[0] for e in entries})==len(files))
+        raw=json.dumps(entries)
+        db=self.app.db
+        old=db.execute('SELECT manifest FROM thunder_local WHERE h=?',(h,)).fetchone()
+        if old:require(raw==old[0])
+        else:
+            require(not db.execute('SELECT 1 FROM thunder_parts WHERE h=?',(h,)).fetchone())
+            db.execute('INSERT INTO thunder_local VALUES(?,?)',(h,raw))
+        return folder,entries
+
+    @contextmanager
+    def local_open(self,folder,entry):
+        rel,sig,ctime=entry
+        fd=os.open(folder,os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for part in Path(rel).parts[:-1]:
+                child=os.open(part,os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                os.close(fd)
+                fd=child
+            with os.fdopen(os.open(Path(rel).name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),'rb') as stream:
+                def check():
+                    st=os.fstat(stream.fileno())
+                    require(self.stat_signature(st)==sig and st.st_ctime_ns==ctime)
+                check()
+                yield stream
+                check()
+        finally:os.close(fd)
+
+    def copy_local(self):
+        if not self.share:return
+        with self.lock:
+            h=self.transfer_head()
+            if not h:return
+            row=self.row(h)
+            if not row['files'] or not self.writer.acquire(False):return
+        try:
+            files=json.loads(row['files'])
+            folder,entries=self.local_sources(h,files)
+            request=dict(h=h,op='next',batch=True)
+            q=self.receive(request,None,row,time.monotonic(),None,local=True)
+            while not q.get('done'):
+                index=q['index']
+                with self.local_open(folder,entries[index]) as stream:
+                    stream.seek(q['offset'])
+                    while not q.get('done') and q['index']==index:
+                        data=stream.read(q['batchSize'])
+                        require(len(data)==q['batchSize'])
+                        st=os.fstat(stream.fileno())
+                        require(self.stat_signature(st)==entries[index][1] and st.st_ctime_ns==entries[index][2])
+                        request.update(op='chunk',index=index,offset=q['offset'])
+                        current=self.row(h)
+                        require(current['files']==row['files'] and not current['ready'] and
+                            self.app.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone())
+                        q=self.receive(request,data,current,time.monotonic(),None,local=True)
+                        del data
+        except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
+            reason='共享文件发生变化或与清单不符'
+            if isinstance(exc,OSError):reason='共享或目标盘读写失败 (errno %s)'%exc.errno
+            self.app.db.execute("UPDATE thunder_jobs SET detail=?,ready=0 WHERE h=?",
+                ('错误：'+reason+'，已保留下载文件',h))
+            self.app.wake.set()
+        finally:
+            self.writer.release()
+            self.agent_signal.set()
+
     def transfer_head(self):
         row=self.app.db.execute('''SELECT j.h FROM thunder_jobs j JOIN tasks t USING(h)
           LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
@@ -467,6 +615,8 @@ class Thunder:
     def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
         now=time.monotonic()
+        if self.share:
+            require(p['op'] not in ('next','chunk','verify','worker','reserve','fallback') and not data)
         if p['op']=='reserve':return self.reservations(p,now)
         if p['op']=='worker':
             self.worker_seen=now
@@ -499,15 +649,31 @@ class Thunder:
             if returning:self.app.wake.set()
         if p['op']=='poll':
             many=p.get('many') is True
+            if self.share:
+                require(many)
+                try:self.local_reservations(now)
+                except (ValueError,OSError):
+                    self.holds.clear()
+                    self.local_dirty=True
+                    db.execute("""UPDATE thunder_jobs SET detail='NAS 共享目录或预留空间不可用，暂停派发'
+                        WHERE tid='' AND detail NOT LIKE '错误%' AND h IN
+                        (SELECT h FROM tasks WHERE phase='waiting' AND error='')""")
             jobs=[]
             stamp=int(time.time())
-            pending=db.execute('''SELECT j.* FROM thunder_jobs j JOIN tasks t USING(h)
-                JOIN thunder_source s USING(h) WHERE t.phase='cleanup' AND t.error=''
-                AND s.ack IN (0,2) AND j.ready=1 AND s.authorized BETWEEN ? AND ? ORDER BY t.rowid''',
-                (stamp-45,stamp))
+            pending=db.execute('''SELECT j.*,s.authorized,l.h AS shared FROM thunder_jobs j JOIN tasks t USING(h)
+                JOIN thunder_source s USING(h) LEFT JOIN thunder_local l USING(h)
+                WHERE t.phase='cleanup' AND t.error='' AND s.ack IN (0,2) AND j.ready=1
+                AND s.authorized>0 AND s.authorized<=? AND (s.authorized>=? OR l.h IS NOT NULL)
+                ORDER BY t.rowid''',(stamp,stamp-45))
             for item in pending:
-                jobs.append(dict(action='cleanup',h=item['h'],nonce=item['nonce'],
-                                 tid=item['tid'],files=json.loads(item['files'])))
+                files=json.loads(item['files'])
+                if item['shared']:
+                    try:self.local_sources(item['h'],files)
+                    except (ValueError,OSError):files=[]
+                    if files and item['authorized']<stamp-45:continue
+                job=dict(action='cleanup',h=item['h'],nonce=item['nonce'],tid=item['tid'],files=files)
+                if not files:job['receiptOnly']=True
+                jobs.append(job)
                 if not many:return jobs[0]
             rows=db.execute('''SELECT j.*,s.uri,coalesce(b.finished,0) AS finished
                 FROM thunder_jobs j JOIN tasks t USING(h)
@@ -594,6 +760,9 @@ class Thunder:
             if db.execute('UPDATE thunder_space SET finished=? WHERE h=? AND finished=0',(time.time_ns(),h)).rowcount:
                 self.app.wake.set()
             turn=self.transfer_turn(h)
+            if self.share and not turn and not row['files']:
+                db.execute("UPDATE thunder_jobs SET detail='下载完成，等待 NAS 顺序写入',pct=100 WHERE h=?",(h,))
+                return dict(turn=False)
             if not turn and not row['files'] and row['detail']!='下载完成，等待顺序回传':
                 db.execute("UPDATE thunder_jobs SET detail='下载完成，等待顺序回传',pct=100 WHERE h=?",(h,))
             return dict(turn=turn)
@@ -625,7 +794,7 @@ class Thunder:
             self.app.wake.set()
             raise
 
-    def receive(self,p,data,row,now,received_digest):
+    def receive(self,p,data,row,now,received_digest,*,local=False):
         h=row['h']
         db=self.app.db
         folder=self.folder(h)
@@ -668,6 +837,7 @@ class Thunder:
                     db.execute("UPDATE thunder_jobs SET detail='错误：接收盘可用空间不足，已保留迅雷副本' WHERE h=?",(h,))
                     raise ValueError('space')
                 msg='迅雷顺序写入目标盘' if direct else '迅雷回传至 NAS SSD'
+                if self.share:msg='NAS 正在从共享 SSD 顺序写入'
                 db.execute('UPDATE thunder_jobs SET files=?,detail=?,pct=0 WHERE h=?',(raw,msg,h))
             folder.mkdir(mode=0o700,parents=not direct,exist_ok=True)
             if direct:
@@ -675,6 +845,12 @@ class Thunder:
                 sentinel=folder/'.ignore'
                 if not sentinel.exists():sentinel.touch(exist_ok=False)
                 require(not sentinel.is_symlink() and sentinel.is_file() and sentinel.stat().st_size==0)
+            if self.share:
+                if not row['files']:
+                    db.execute('UPDATE thunder_space SET received=MAX(received,?) WHERE h=?',
+                               (sum(f['size'] for f in clean),h))
+                self.app.wake.set()
+                return dict(native=True,pct=row['pct'])
             if (p.get('native') is True and self.worker_seen is not None and now-self.worker_seen<8
                     and h not in self.fallback and self.offer in (None,h)):
                 self.offer=h
@@ -704,7 +880,7 @@ class Thunder:
             if data:
                 require(p['op']=='chunk' and i==p['index'] and offset==p['offset'])
                 require(len(data)==min(limit,f['size']-offset))
-                require((received_digest or hashlib.sha256(data).hexdigest())==p['digest'])
+                if not local:require((received_digest or hashlib.sha256(data).hexdigest())==p['digest'])
                 if shutil.disk_usage(folder).free<=len(data)+reserve:
                     db.execute("UPDATE thunder_jobs SET detail='错误：接收盘空间不足，已暂停写入' WHERE h=?",(h,))
                     raise ValueError('space')
@@ -747,7 +923,9 @@ class Thunder:
             fd=os.open(folder,os.O_DIRECTORY)
             try:os.fsync(fd)
             finally:os.close(fd)
-        db.execute("UPDATE thunder_jobs SET ready=1,detail='迅雷回传已完成',pct=100 WHERE h=?",(h,))
+        if local:self.local_sources(h,files)
+        db.execute("UPDATE thunder_jobs SET ready=1,detail=?,pct=100 WHERE h=?",
+                   ('NAS 本地顺序写入完成' if local else '迅雷回传已完成',h))
         self.app.wake.set()
         self.leases.pop(h,None)
         self.fallback.discard(h)
@@ -781,6 +959,7 @@ class Thunder:
             p=json.loads(header)
             require(isinstance(p,dict))
             require(len(self.key)==64 and hmac.compare_digest(self.key,p.pop('key','')))
+            if self.share:require(n==len(header))
             limit=BATCH if p.get('op')=='chunk' and p.get('batch') is True else MAX
             require(n-len(header)<=limit)
             if n>MAX or p.get('op')=='chunk':
