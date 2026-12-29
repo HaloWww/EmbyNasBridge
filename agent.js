@@ -2,7 +2,13 @@
 const endpoint='http://192.168.8.10:8765/thunder';
 const key='__AGENT_KEY__';
 const text=new TextEncoder();
-const log=s=>document.querySelector('pre').textContent=new Date().toLocaleTimeString()+'  '+s;
+let lastLog='',lastLogAt=0;
+function log(s){
+  const now=Date.now();
+  if(s===lastLog&&now>=lastLogAt&&now-lastLogAt<15000)return;
+  document.querySelector('pre').textContent=new Date(now).toLocaleTimeString()+'  '+s;
+  lastLog=s;lastLogAt=now;
+}
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function api(p,data){
   const controller=new AbortController();
@@ -165,11 +171,22 @@ async function taskDetail(p){
   else await api({...p,op:'error',reason:missing?'missing':'detail'});
   failures.delete(p.nonce);
 }
+// Polling already supplies the heartbeat. Only suppress acknowledged, identical
+// observations; changed byte counts matter for the NAS disk-space budget.
+const progressAck=new Map();
+async function reportProgress(p,bytes,pct){
+  const old=progressAck.get(p.nonce),now=Date.now();
+  if(p.scheduler&&old&&old.tid===p.tid&&old.pct===pct&&old.total===bytes.total&&
+      old.received===bytes.received&&now>=old.at&&now-old.at<10000)return;
+  await api({op:'progress',h:p.h,nonce:p.nonce,tid:p.tid,pct,...bytes});
+  if(p.scheduler)progressAck.set(p.nonce,{at:now,tid:p.tid,pct,...bytes});
+}
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
   const slot='claim-'+p.nonce;
   const path='T:\\Downloads\\'+p.h;
   if(p.action==='cleanup'){
+    progressAck.delete(p.nonce);
     async function acknowledge(){
       await api({...p,op:'cleaned',deleted:true});
       localStorage.removeItem(slot);
@@ -191,6 +208,7 @@ async function job(p){
     return acknowledge();
   }
   if(!p.tid){
+    progressAck.delete(p.nonce);
     let id=localStorage.getItem(slot);
     if(!id){
       const expected=p.ed2k&&ed2kFile(p.ed2k);
@@ -221,13 +239,14 @@ async function job(p){
   if(Number.isSafeInteger(d.size)&&d.size>0)bytes.total=d.size;
   const downloaded=d.progress?.downloaded;
   if(Number.isSafeInteger(downloaded)&&downloaded>=0)bytes.received=downloaded;
+  if(d.status==='done'||d.status==='error')progressAck.delete(p.nonce);
   if(d.status==='error')return api({...p,...bytes,op:'error',reason:p.ed2k?'ed2k':'torrent'});
-  if(!d.meta?.opts?.path&&d.status!=='done')return api({...p,...bytes,op:'progress',pct:0});
+  if(!d.meta?.opts?.path&&d.status!=='done')return reportProgress(p,bytes,0);
   if(!inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return api({...p,op:'error',reason:'path'});
   if(d.status!=='done'){
     const pct=bytes.total?Math.min(100,Math.floor(100*(bytes.received||0)/bytes.total)):0;
     log(d.status+' '+pct+'%');
-    return api({...p,op:'progress',pct,...bytes});
+    return reportProgress(p,bytes,pct);
   }
   const expected=p.ed2k&&ed2kFile(p.ed2k);
   const list=d.meta?.res?.files;
@@ -331,6 +350,10 @@ let stablePolls=0,lastQueue='';
 async function tick(){
   const p=await api({op:'poll',many:true,wait:true});
   const jobs=p.jobs||(p.h?[p]:[]);
+  if(progressAck.size){
+    const active=new Set(jobs.map(j=>j.nonce));
+    for(const nonce of progressAck.keys())if(!active.has(nonce))progressAck.delete(nonce);
+  }
   for(const item of jobs){
     if(running.has(item.h))continue;
     const work=job({...item,scheduler:!!p.jobs})

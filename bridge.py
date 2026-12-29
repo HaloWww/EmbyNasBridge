@@ -1567,6 +1567,21 @@ class Bridge:
         return None
 
     def step(self,t):
+        if t['phase']=='waiting' and t['mode'] in ('new','version'):
+            # Progress lives in SQLite. Don't touch the library disk for every
+            # poll. Retain the normal recovery and policy checks for receipts
+            # and replacements whose authorization may have changed.
+            job=self.thunder.row(t['h'])
+            if (job and not self.db.execute('SELECT 1 FROM qb_copies WHERE h=?',(t['h'],)).fetchone()
+                    and (env.get('LTX_REPLACE')=='yes' or not self.replacement(t['h']))):
+                if not job['ready']:
+                    self.thunder.download(t,job,Stop)
+                    return 'waiting'
+                # Avoid re-probing completed files while a different job owns
+                # the writer. The final locked admission check remains mandatory.
+                if self.thunder.transfer_active():
+                    self.note(t,'等待迅雷完成目标盘顺序写入')
+                    return 'waiting'
         dest=self.target(t)
         mark=dest/'.bridge'
         if t['phase']=='indexing':

@@ -432,12 +432,23 @@ with fixture() as (root,b):
  x=b.thunder
  p=x.dispatch(dict(op='poll'),None)
  assert p['ed2k']==uri
+ waiting=dict(h=h,src='LTX',code='TEST-103',mode='new',phase='waiting')
+ with patch.object(b,'target',side_effect=AssertionError('progress touched library disk')):
+  assert b.step(waiting)=='waiting'
+  b.db.execute("UPDATE thunder_jobs SET detail='错误：测试' WHERE h=?",(h,))
+  try:b.step(waiting)
+  except Stop as exc:assert '测试' in str(exc)
+  else:raise AssertionError('waiting fast path swallowed an error')
+  b.db.execute("UPDATE thunder_jobs SET detail='' WHERE h=?",(h,))
  p.update(tid='777')
  x.dispatch(dict(p,op='progress',pct=100),None)
  files=[dict(name='TEST-103-LTX.mp4',original='index.html',size=9)]
  x.dispatch(dict(p,op='plan',files=files),None)
  data=b'testvideo'
  x.dispatch(dict(p,op='chunk',index=0,offset=0,digest=hashlib.sha256(data).hexdigest()),data)
+ with patch.object(x,'transfer_active',return_value=True),patch.object(b,'download',side_effect=AssertionError('re-probed media during transfer')):
+  assert b.step(waiting)=='waiting'
+ print('PASS waiting tasks avoid media disk probes and still report downloader errors')
  t=dict(h=h,src='LTX',code='TEST-103',mode='new',phase='cleanup')
  dest=b.target(t)
  dest.mkdir()

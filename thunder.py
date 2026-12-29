@@ -235,15 +235,17 @@ class Thunder:
             self.app.db.execute("UPDATE thunder_jobs SET detail='错误：接收盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
             raise ValueError('changed partial file') from None
 
+    def transfer_active(self):
+        return self.app.db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+            WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error=''
+            AND j.detail NOT LIKE '错误%' LIMIT 1""").fetchone() is not None
+
     @contextmanager
     def library_write(self):
         # Plan dispatch and admission must share the lock. Never start a long
         # merge or publication between two batches of the same transfer.
         with self.lock:
-            active=self.app.db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
-                WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error=''
-                AND j.detail NOT LIKE '错误%' LIMIT 1""").fetchone()
-            if active or not self.writer.acquire(False):raise WriterBusy()
+            if self.transfer_active() or not self.writer.acquire(False):raise WriterBusy()
         try:yield
         finally:self.writer.release()
 
@@ -375,6 +377,7 @@ class Thunder:
         # The caller re-verifies the indexed destination before every authorization.
         if src['ack'] in (0,2):
             db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
+            self.agent_signal.set()
             self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
                           'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
             return 'cleanup'
@@ -451,13 +454,15 @@ class Thunder:
         if self.holds-previous:self.agent_signal.set()
         return dict(wanted=wanted,floor=floor)
 
-    def transfer_turn(self,h):
-        if self.writer.locked():return False
+    def transfer_head(self):
         row=self.app.db.execute('''SELECT j.h FROM thunder_jobs j JOIN tasks t USING(h)
           LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
           AND j.ready=0 AND (j.files!='' OR s.finished>0) AND j.detail NOT LIKE '错误%'
           ORDER BY j.files='' ASC,s.finished,t.rowid LIMIT 1''').fetchone()
-        return not row or row[0]==h
+        return row[0] if row else None
+
+    def transfer_turn(self,h):
+        return not self.writer.locked() and self.transfer_head() in (None,h)
 
     def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
@@ -504,11 +509,20 @@ class Thunder:
                 jobs.append(dict(action='cleanup',h=item['h'],nonce=item['nonce'],
                                  tid=item['tid'],files=json.loads(item['files'])))
                 if not many:return jobs[0]
-            rows=db.execute('''SELECT j.*,s.uri FROM thunder_jobs j JOIN tasks t USING(h)
+            rows=db.execute('''SELECT j.*,s.uri,coalesce(b.finished,0) AS finished
+                FROM thunder_jobs j JOIN tasks t USING(h)
                 LEFT JOIN thunder_source s USING(h)
+                LEFT JOIN thunder_space b USING(h)
                 WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND j.detail NOT LIKE '错误%'
                 ORDER BY t.rowid''').fetchall()
+            # Once a download is complete the NAS knows its write order. Don't
+            # ask the desktop to re-read every completed torrent's manifest.
+            head=self.transfer_head() if many and any(r['finished'] for r in rows) else None
             for row in rows:
+                if many and row['tid']:
+                    lease=self.leases.get(row['h'])
+                    if lease and now<lease[1]:continue
+                    if row['finished'] and head and row['h']!=head:continue
                 if row['files'] and json.loads(row['files'])[0].get('recovery'):continue
                 if not row['tid'] and many:
                     if self.hold_time is None or now-self.hold_time>12:
@@ -572,6 +586,7 @@ class Thunder:
             pct=max(0,min(100,int(p['pct'])))
             if row['tid']!=tid or row['pct']!=pct or row['detail']!='迅雷下载中':
                 db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
+                if not row['tid']:self.worker_signal.set()
             return {}
         require(row['tid']==tid)
         if p['op']=='finish':
@@ -593,6 +608,7 @@ class Thunder:
             if p['op']=='fallback':
                 self.leases.pop(h)
                 self.fallback.add(h)
+                self.agent_signal.set()
                 if row['files'] and json.loads(row['files'])[0].get('recovery'):
                     db.execute("UPDATE thunder_jobs SET detail='错误：分卷补传失败，请核对文件、磁盘或网络后重试' WHERE h=?",(h,))
                 return {}
@@ -735,6 +751,7 @@ class Thunder:
         self.app.wake.set()
         self.leases.pop(h,None)
         self.fallback.discard(h)
+        self.agent_signal.set()
         return dict(done=True)
 
     def wait_for_previous(self,p):
@@ -793,7 +810,9 @@ class Thunder:
                 worker=p['op']=='worker'
                 if not out.get('h') and not out.get('jobs'):
                     signal=self.worker_signal if worker else self.agent_signal
-                    signal.wait(2)
+                    # New jobs, disk holds, transfer completion and cleanup all
+                    # wake their consumer. Stay below the 8s native worker TTL.
+                    signal.wait(5)
                     signal.clear()
                     with self.committed:out=self.dispatch(p,data)
                 out['waited']=True

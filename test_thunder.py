@@ -71,10 +71,17 @@ with tempfile.TemporaryDirectory() as d:
     assert t.dispatch(p,None)['native']
     worker=t.dispatch({'op':'worker'},None)
     assert worker['h']==h and worker['files'][0]['mainOnly']
+    assert not t.dispatch(dict(op='poll',many=True),None)['jobs'], 'do not recheck Thunder during a native transfer'
+    current=t.leases[h]
+    t.leases[h]=(current[0],0)
+    assert t.dispatch(dict(op='poll',many=True),None)['jobs'][0]['h']==h, 'expired worker must be recoverable'
+    t.leases[h]=current
     assert t.dispatch(p,None)['native']
     reject(lambda:t.dispatch(dict(p,op='next'),None))
     assert t.dispatch(dict(worker,op='next'),None)['offset']==0
+    t.agent_signal.clear()
     t.dispatch(dict(worker,op='fallback'),None)
+    assert t.agent_signal.is_set() and t.dispatch(dict(op='poll',many=True),None)['jobs'][0]['h']==h
     reject(lambda:t.dispatch(dict(worker,op='next'),None))
     assert not t.dispatch(p,None)
 
@@ -179,17 +186,24 @@ with tempfile.TemporaryDirectory() as d:
     (folder/'one.mp4').unlink()  # Interrupted NAS cleanup.
     assert t.cleanup(dict(h=legacy),t.row(legacy),target,ValueError)=='done'
     print('PASS concurrent cleanup, negative ack retry, stale destination and interrupted cleanup')
+    t.worker_signal.clear()
     for i,j in enumerate(jobs):
         j.update(tid=str(100+i))
         t.dispatch(dict(j,op='progress',pct=1,total=2**30,received=0),None)
+    assert t.worker_signal.is_set(), 'release holds as soon as the job is claimed'
     assert not reserve(4*2**30-sum(want.values()),want)
     assert t.dispatch(dict(jobs[2],op='finish'),None)['turn']
     assert not t.dispatch(dict(jobs[1],op='finish'),None)['turn']
+    assert [j['h'] for j in pollmany()]==[batch[0],batch[2]], 'continue downloads but skip the waiting transfer'
     assert t.dispatch(dict(jobs[1],op='plan'),None)['wait']
     t.worker_seen=None
     t.dispatch(dict(jobs[2],op='plan',files=[dict(name='first.mp4',size=1)]),None)
     assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
+    assert [j['h'] for j in pollmany()]==[batch[2]]
+    t.agent_signal.clear()
     assert t.dispatch(dict(jobs[2],op='chunk',index=0,offset=0,digest=hashlib.sha256(b'x').hexdigest()),b'x')['done']
+    assert t.agent_signal.is_set() and [j['h'] for j in pollmany()]==[batch[1]]
+    print('PASS suppress redundant native and queued transfer polls, fast handoff and lease recovery')
     assert t.dispatch(dict(jobs[1],op='finish'),None)['turn']
     assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
     print('PASS bounded reservations, parallel admission, completion order 3-2-1')
