@@ -8,6 +8,10 @@ hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
+slow_fields={'SLOW_REQUEUE','SLOW_MINUTES','SLOW_KIB'}
+fields.extend(sorted(slow_fields))
+limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
+defaults.update(SLOW_REQUEUE='no',SLOW_MINUTES='10',SLOW_KIB='200')
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -49,7 +53,7 @@ def audit(app,detail):
     app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
 
 def audit_delta(app,before,delta):
-    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'}
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE'}
     parts=[]
     for key,value in sorted(delta.items()):
         if key in visible:parts.append(f'{key}: {before[key]} → {value}')
@@ -70,17 +74,26 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
     running=getattr(app,'running_h',None)
     total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
-    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated
+    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
+        y.state AS rotation
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
+        LEFT JOIN thunder_yields y ON y.h=tasks.h
         WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
-        CASE WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END
+        CASE WHEN phase='queued' AND y.state='moved' THEN y.tail
+             WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END,coalesce(y.id,0)
         LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
     tasks=[]
     for row in app.db.execute(query,(term,running,20*page)):
         task=dict(row)
+        if task['phase']=='waiting' and not task['error']:
+            sample=app.thunder.samples.get(task['h'])
+            if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
+                task['speedKiB']=round(sample['rate']/1024,1)
+                if not task['rotation'] and sample['rate']<sample['identity'][2][1]:
+                    task['slowSeconds']=int(sample['at']-sample['start'])
         task['createdEstimated']=bool(task['createdEstimated'])
         if opened and task['h'] in opened:task['events']=logs(task['h'])
         if task['error'].startswith('错误：迅雷报告 ED2K 下载失败') and hasattr(app,'thunder'):
@@ -103,7 +116,10 @@ def view(app,env):
     mismatch=target.is_dir() and target.resolve()!=app.lib and not target.samefile(app.lib)
     metrics=dict(status=app.session_state,checked=app.last_check,hits=app.cache_hits,last=app.last_scrape,
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
-    return dict(thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
+    import time
+    seen=getattr(getattr(app,'thunder',None),'slow_client',None)
+    return dict(slowAgent=seen is not None and time.monotonic()-seen<30,
+                thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env,opened=[])['tasks'])
 
@@ -111,7 +127,7 @@ def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')
@@ -163,7 +179,7 @@ def update_locked(server,p,env,Stop):
     candidate=before|delta
     validate(candidate,{k:v for k,v in changes.items() if k in delta or k in hidden},Stop)
     if not app.apply_lock.acquire(False):
-        if not set(delta)<={'POLL','MAX_DOWNLOADS','WATCH_INTERVAL','WATCH_STABLE'}:
+        if not set(delta)<=({'POLL','MAX_DOWNLOADS','WATCH_INTERVAL','WATCH_STABLE'}|slow_fields):
             raise Stop('正在处理文件，请稍后保存')
         persist(app,candidate)
         env.update(delta)

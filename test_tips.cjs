@@ -27,8 +27,8 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  }
  const data={now:100,watch:'OK',events:[{level:'info',code:'TEST-771',detail:'step',stamp:99}],
    tasks:[{code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',created:90,progress:{detail:'copy',pct:43,since:90}},
-          {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true},
-          {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null}],total:24};
+          {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true,speedKiB:0,slowSeconds:301},
+          {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null,rotation:'moved'}],total:24};
  const pageTwo={code:'TEST-773',h:'l',mode:'new',src:'JavDB',phase:'done',created:40};
  let delay;
  const responses=async (path,init)=>{
@@ -49,6 +49,9 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  assert(flat(nodes.log).some(n=>n.tag==='progress'&&n.value===43));
  const list=nodes.log.children.at(-1),trace=nodes.log.children.find(n=>n.tag==='details');
  const [first,second,unknown]=list.children;
+ assert(flat(second).some(n=>n.textContent==='0 KiB/s · 连续低速 5 分 1 秒'));
+ assert(flat(unknown).some(n=>n.textContent==='已让位一次，不再自动删除'));
+ console.log('PASS stalled rate, slow timer and once-only rotation status');
  assert.equal(first.firstChild.tag,'time');
  assert.equal(first.firstChild.dateTime,new Date(90000).toISOString());
  assert.match(first.firstChild.firstChild.textContent,/^\d\d:\d\d:\d\d$/);

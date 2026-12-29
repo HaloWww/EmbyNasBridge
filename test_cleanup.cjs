@@ -91,6 +91,53 @@ sandbox.api=async p=>{
  console.log('PASS malformed ED2K links, size or name mismatch refused before reservation or transfer');
  console.log('PASS authorized torrent with extra files, traversal rejected');
  console.log('PASS ED2K alias, ownership, changed files and duplicate cleanup');
+ const permit='1'.repeat(32);
+ const active={h,nonce,tid:'712',scheduler:true,ed2k};
+ const pending={...active,action:'yieldReceipt',permit};
+ const running={id:'712',status:'running',size:6250,progress:{downloaded:30},meta:{opts:{path:original},res:{files:[{name:'index.html'}]}}};
+ let receipts=[],drop=false,detail=running;
+ sandbox.api=async r=>{
+   if(r.op==='progress')return {checkSlow:true};
+   if(r.op==='yieldPermit')return {permit,limit:204800};
+   assert.equal(r.op,'yieldReceipt');
+   if(drop)throw Error('lost receipt');
+   receipts.push(r.deleted);return {accepted:true};
+ };
+ sandbox.xunlei.tasks.detail=async()=>detail;
+ const before=deleted;
+ claim.set(slot,'712');
+ for(detail of [{...running,status:'done'},{...running,status:'paused'},{...running,id:'345'},
+      {...running,meta:{opts:{path:original+'-other'}}},{...running,progress:{downloaded:6250}},
+      {...running,meta:{opts:{path:original},res:{files:[{name:'..\\outside'}]}}}]){
+   await sandbox.yieldSlow(active);
+ }
+ detail=running;
+ claim.set(slot,'444');
+ await sandbox.yieldSlow(active);
+ assert.equal(deleted,before);
+ claim.set(slot,'712');
+ let attempts=0;
+ sandbox.xunlei.tasks.detail=async()=>++attempts===1?running:{...running,status:'done'};
+ await sandbox.yieldSlow(active);
+ assert.deepEqual(receipts,[false]);
+ assert.equal(deleted,before);
+ sandbox.xunlei.tasks.detail=async()=>running;
+ drop=true;
+ await assert.rejects(sandbox.job({...active}),/lost receipt/);
+ assert.equal(deleted,before+1);
+ drop=false;
+ await sandbox.job(pending);
+ assert.equal(deleted,before+1);
+ assert.deepEqual(receipts,[false,true]);
+ assert(!claim.has(slot));
+ assert(!claim.has('yield-'+permit));
+ claim.set(slot,'712');
+ claim.set('yield-'+permit,'pending:712');
+ sandbox.xunlei.tasks.detail=async()=>{throw Error('task_not_found')};
+ await sandbox.job(pending);
+ assert.equal(receipts.at(-1),true);
+ assert.equal(deleted,before+1);
+ console.log('PASS slow task ownership, pause, completion race, delete-once and lost receipts');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
 const multi=[

@@ -150,6 +150,121 @@ class Thunder:
             h TEXT PRIMARY KEY,parent TEXT,dev TEXT,ino TEXT)""")
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_parts(
             h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
+        self.samples={}
+        self.slow_client=None
+        # One durable decision per download. A lost HTTP reply must never
+        # authorize another delete. Existing task times and sources stay intact.
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_yields(
+            id INTEGER PRIMARY KEY,h TEXT UNIQUE,nonce TEXT,tid TEXT,permit TEXT,
+            state TEXT,tail INTEGER,stamp INTEGER)""")
+        app.db.execute("""CREATE TRIGGER IF NOT EXISTS thunder_move_tail AFTER UPDATE OF state ON thunder_yields
+            WHEN OLD.state='issued' AND NEW.state='moved' BEGIN
+            UPDATE thunder_jobs SET tid='',nonce=lower(hex(randomblob(16))),pct=0,detail=''
+                WHERE h=NEW.h AND nonce=NEW.nonce AND tid=NEW.tid AND ready=0 AND files='';
+            SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'stale download') END;
+            UPDATE thunder_space SET received=0 WHERE h=NEW.h AND finished=0;
+            SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'finished download') END;
+            UPDATE tasks SET phase='queued' WHERE h=NEW.h AND phase='waiting' AND error='';
+            SELECT CASE WHEN changes()!=1 THEN RAISE(ABORT,'inactive download') END;
+            END""")
+
+    def slow_policy(self):
+        if self.env.get('SLOW_REQUEUE')!='yes':return None
+        minutes=int(self.env.get('SLOW_MINUTES','10'))
+        kib=int(self.env.get('SLOW_KIB','200'))
+        limit=int(self.env.get('MAX_DOWNLOADS','1'))
+        if not (1<=minutes<=1440 and 1<=kib<=1048576 and 1<=limit<=32):return None
+        return minutes*60,kib*1024,limit
+
+    def can_yield(self,h,limit):
+        # Count only actual unfinished downloads. A queued replacement must be
+        # untouched; already rotated jobs cannot trigger a second round.
+        db=self.app.db
+        if db.execute("SELECT 1 FROM thunder_yields WHERE state='issued' OR h=? LIMIT 1",(h,)).fetchone():return False
+        if not db.execute("""SELECT 1 FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
+            WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
+            AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) LIMIT 1""").fetchone():return False
+        active=db.execute("""SELECT j.h FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
+            WHERE t.phase='waiting' AND t.error='' AND j.tid!='' AND j.ready=0 AND j.files=''
+            AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0""").fetchall()
+        return len(active)==limit and any(x[0]==h for x in active) and not db.execute(
+            'SELECT 1 FROM thunder_parts WHERE h=? UNION ALL SELECT 1 FROM thunder_local WHERE h=?',(h,h)).fetchone()
+
+    def slow_progress(self,p,now):
+        h=p['h']
+        policy=self.slow_policy()
+        n=p.get('received')
+        if (not policy or p.get('active') is not True or type(n)!=int or not 0<=n<2**50
+                or p['pct']>=100 or p.get('total') and n>=p['total']):
+            self.samples.pop(h,None)
+            return {}
+        old=self.samples.get(h)
+        # Monotonic, roughly ten-second windows also cover a stalled counter.
+        # Missing heartbeats, counter resets and configuration changes break continuity.
+        identity=(p['nonce'],p['tid'],policy)
+        if not old or old['identity']!=identity or not 0<=now-old['seen']<=25 or n<old['last']:
+            self.samples[h]=dict(identity=identity,seen=now,last=n,at=now,start=now,base=n,rate=None)
+            return {}
+        old.update(seen=now,last=n)
+        elapsed=now-old['at']
+        if elapsed<10:return {}
+        rate=(n-old['base'])/elapsed
+        old.update(at=now,base=n,rate=rate)
+        if rate>=policy[1]:old['start']=now
+        if now-old['start']>=policy[0] and self.can_yield(h,policy[2]):
+            return dict(checkSlow=True)
+        return {}
+
+    def authorize_yield(self,p,now):
+        h=p['h']
+        old=self.samples.get(h)
+        policy=self.slow_policy()
+        n=p.get('received')
+        if (not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
+                or old['rate'] is None or not 0<=now-old['at']<=5 or now-old['start']<policy[0]
+                or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
+                or not self.can_yield(h,policy[2])):return {}
+        token=secrets.token_hex(16)
+        self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
+            VALUES(?,?,?,?,'issued',?)""",(h,p['nonce'],p['tid'],token,int(time.time())))
+        self.samples.pop(h,None)
+        return dict(permit=token,limit=policy[1])
+
+    def yield_receipt(self,p):
+        db=self.app.db
+        h=p['h']
+        item=db.execute('SELECT * FROM thunder_yields WHERE h=? AND tid=? AND nonce=? AND permit=?',
+                        (h,p['tid'],p['nonce'],p['permit'])).fetchone()
+        require(item and type(p.get('deleted'))==bool)
+        if item['state']!='issued':
+            require((item['state']=='moved')==p['deleted'])
+            return dict(accepted=True)
+        if p['deleted'] and self.share:
+            # Thunder owns deletion. Never recursively remove unexpected NAS files.
+            root=self.local_root()/h
+            require(root.resolve()==root)
+            if root.exists():
+                def fail(exc):raise exc
+                for folder,dirs,files in os.walk(root,onerror=fail):
+                    if files or any((Path(folder)/d).is_symlink() for d in dirs):
+                        db.execute("UPDATE thunder_jobs SET detail='等待迅雷清理临时文件，暂不重新派发' WHERE h=?",(h,))
+                        return dict(accepted=False)
+        # Place immediately behind every existing row but ahead of future arrivals.
+        # The trigger changes claim, progress and scheduler phase atomically.
+        db.execute("""UPDATE thunder_yields SET state=?,tail=(SELECT max(rowid) FROM tasks)
+            WHERE h=? AND state='issued'""",('moved' if p['deleted'] else 'kept',h))
+        if p['deleted']:
+            self.holds.discard(h)
+            self.local_dirty=True
+        task=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
+        if hasattr(self.app,'note') and 'code' in task.keys():
+            self.app.note(task,'持续低速，迅雷已清理临时文件，保留链接移至队尾，本任务不再自动让位'
+                          if p['deleted'] else '低速让位未确认删除，保留任务，不再自动删除',level='warn')
+        self.app.wake.set()
+        return dict(accepted=True)
 
     @staticmethod
     def failed_ed2k(db,h):
@@ -649,6 +764,9 @@ class Thunder:
             if returning:self.app.wake.set()
         if p['op']=='poll':
             many=p.get('many') is True
+            capable=many and p.get('slowQueue') is True
+            if capable:self.slow_client=now
+            self.samples={h:v for h,v in self.samples.items() if now-v['seen']<=25}
             if self.share:
                 require(many)
                 try:self.local_reservations(now)
@@ -684,7 +802,13 @@ class Thunder:
             # Once a download is complete the NAS knows its write order. Don't
             # ask the desktop to re-read every completed torrent's manifest.
             head=self.transfer_head() if many and any(r['finished'] for r in rows) else None
+            issued={r['h']:r for r in db.execute("SELECT * FROM thunder_yields WHERE state='issued'")}
             for row in rows:
+                if row['h'] in issued:
+                    item=issued[row['h']]
+                    if capable and item['nonce']==row['nonce'] and item['tid']==row['tid']:
+                        jobs.append(dict(action='yieldReceipt',h=item['h'],nonce=item['nonce'],tid=item['tid'],permit=item['permit']))
+                    continue
                 if many and row['tid']:
                     lease=self.leases.get(row['h'])
                     if lease and now<lease[1]:continue
@@ -701,6 +825,7 @@ class Thunder:
             return jobs[0] if jobs else {}
         h=p['h']
         row=self.row(h)
+        if p['op']=='yieldReceipt':return self.yield_receipt(p)
         if p['op']=='cleaned':
             require(row and row['ready'] and p['tid']==row['tid'] and p['nonce']==row['nonce'])
             if p.get('deleted') is True and db.execute("SELECT 1 FROM thunder_source WHERE h=? AND ack=1",(h,)).fetchone():
@@ -714,6 +839,11 @@ class Thunder:
         require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone())
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
+        require(not db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone())
+        if p['op']=='yieldPermit':
+            require(row['tid'] and not row['files'])
+            return self.authorize_yield(p,now)
+        if p['op']!='progress':self.samples.pop(h,None)
         if p['op']=='error':
             # Do not copy arbitrary client messages or resource URLs into the panel.
             reason=p.get('reason')
@@ -753,7 +883,7 @@ class Thunder:
             if row['tid']!=tid or row['pct']!=pct or row['detail']!='迅雷下载中':
                 db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
                 if not row['tid']:self.worker_signal.set()
-            return {}
+            return self.slow_progress(p,now)
         require(row['tid']==tid)
         if p['op']=='finish':
             db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,0)',(h,))

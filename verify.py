@@ -2,6 +2,7 @@
 import hashlib, pathlib,sys,subprocess,tempfile,zipfile,os,shlex
 P=pathlib.Path
 files='.gitignore README.md LICENSE THUNDER.md BridgeDesktop.cs launch.ps1 setup-runner.ps1 update-agent.ps1 menu.png agent-label.png manifest.json index.html agent.js test_agent.cjs test_http.py test_thunder.py test_cleanup.cjs thunder.py bridge.py panel.py panel.html preview_mode.py test_preview_mode.py test_safety.py test_panel.py prepare.py rollback.py badge.patch nas.user.js bridge.env.example nasbridge.service fnos_boot.py Install.cmd UpdateBrowser.cmd install_windows.py test_installer.py test_bridge.py test_ui.cjs test_tips.cjs verify.py'.split()
+files.append('test_slow_queue.py')
 record=P('verification.txt')
 def readback(p):
     b=p.read_bytes()
@@ -28,6 +29,8 @@ run('python3','test_bridge.py')
 run('python3','test_panel.py')
 run('python3','test_preview_mode.py')
 run('python3','test_safety.py')
+run('python3','test_slow_queue.py')
+run(os.getenv('NODE','node'),'test_cleanup.cjs')
 run(os.getenv('NODE','node'),'--check','nas.user.js')
 run(os.getenv('NODE','node'),'test_ui.cjs')
 run(os.getenv('NODE','node'),'test_tips.cjs')

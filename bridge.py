@@ -1878,12 +1878,15 @@ class Bridge:
         self.retry_turn=not getattr(self,'retry_turn',True)
         active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error='' AND NOT EXISTS(SELECT 1 FROM thunder_jobs j LEFT JOIN thunder_space s USING(h) WHERE j.h=tasks.h AND (j.ready=1 OR s.finished>0 OR NOT ?))",(self.thunder.online(),)).fetchone()[0]
         tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
+            LEFT JOIN thunder_yields y ON y.h=tasks.h AND y.state='moved'
             WHERE tasks.phase NOT IN ('done','cancelled','skipped') AND tasks.error=''
             AND (phase!='deferred' OR coalesce(due,0)<=?)
             ORDER BY CASE WHEN phase='waiting' AND EXISTS(SELECT 1 FROM thunder_jobs j WHERE j.h=tasks.h AND ready=1) THEN 0
                      WHEN phase='queued' THEN 1 ELSE 2 END,
                      coalesce((SELECT finished FROM thunder_space s WHERE s.h=tasks.h),0),
-                     (phase='deferred')!=?,coalesce(due,0),mode='inbox',tasks.rowid''',
+                     (phase='deferred')!=?,coalesce(due,0),mode='inbox',
+                     CASE WHEN phase='queued' THEN coalesce(y.tail,tasks.rowid) ELSE tasks.rowid END,
+                     coalesce(y.id,0)''',
             (int(time.time()),int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
@@ -1905,7 +1908,8 @@ class Bridge:
                     self.note(t,'迅雷助手离线，等待恢复')
                     continue
                 if active>=int(env.get('MAX_DOWNLOADS','1')):
-                    self.note(t,'等待下载名额')
+                    moved=self.db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='moved'",(t['h'],)).fetchone()
+                    self.note(t,'低速已让位，排队等待重新下载' if moved else '等待下载名额')
                     continue
                 active+=1
             try:
@@ -2040,7 +2044,7 @@ class API(BaseHTTPRequestHandler):
                 finally:app.apply_lock.release()
             elif self.path=='/settings/save':
                 try:
-                    danger={'WATCH_LTX','LTX_REPLACE'}
+                    danger={'WATCH_LTX','LTX_REPLACE','SLOW_REQUEUE'}
                     changes=p.get('changes',{})
                     if isinstance(changes,dict) and any(changes.get(k)=='yes' and env.get(k)!='yes'
                             and k not in (p.get('confirmed') if isinstance(p.get('confirmed'),list) else []) for k in danger):

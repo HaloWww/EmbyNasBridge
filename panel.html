@@ -48,7 +48,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','磁力与 ED2K 均发送到虚拟机迅雷。离线时保留任务，恢复后继续。',{MAX_DOWNLOADS:'同时下载上限',POLL:'后台调度间隔（秒）'}],
+['下载器','名额满且有新任务排队时，持续低速的任务可以让位。迅雷会删除本次下载的临时文件，保留链接放到队尾，轮到时从头下载。每个任务最多让位一次。',{MAX_DOWNLOADS:'同时下载上限',SLOW_REQUEUE:'低速任务自动让位',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低于此速度时计时（KiB/s）',POLL:'后台调度间隔（秒）'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -67,6 +67,9 @@ const tips={
  EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
  MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。迅雷先预留空间，先下完的先回传，媒体盘一次只写一部。',
+ SLOW_REQUEUE:'开启会丢弃慢任务的部分下载进度。先保留链接，再让迅雷清理临时文件，确认成功才移到队尾。没有新任务等位时继续下载。',
+ SLOW_MINUTES:'连续低于阈值多久才让位，填 1–1440 分钟。速度恢复、暂停或助手掉线会重新计时。',
+ SLOW_KIB:'填 1–1048576。每约 10 秒按实际新增字节测速。填 200 表示每秒不足 200 KiB 才计时，达到 200 就重新计时。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
@@ -110,7 +113,7 @@ function addHelp(box,input,k,label){
  btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
  line.append(name,btn);box.append(line,tip);
 }
-const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE'];
+const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
@@ -277,6 +280,9 @@ function taskView(root){
    const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+phase));
    if(t.error){const error=make('p',t.error);error.className='bad';extra.append(error)}
+   if(t.speedKiB!=null)extra.append(make('small',t.speedKiB+' KiB/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));
+   if(t.rotation&&['queued','waiting'].includes(t.phase))extra.append(make('small',
+      t.rotation==='issued'?'等待迅雷确认临时文件清理':t.rotation==='moved'?'已让位一次，不再自动删除':'已保留原任务，不再自动删除'));
    line.replaceChildren(summary,row.log);
    if(t.phase==='skipped'&&t.mode==='inbox'&&!t.normalOnly&&t.src!=='LTX'){
     const redo=make('button','按 LTX 重新导入');
@@ -406,6 +412,8 @@ function show(){
   }).catch(e=>history.textContent=e.message);
  }
  if(name==='下载器')el('log').append(make('p','Windows 迅雷助手'+(state.thunderOnline?'在线':'离线')+'（重新读取可刷新）'));
+ if(name==='下载器'&&state.values.SLOW_REQUEUE==='yes'&&!state.slowAgent)
+   el('log').append(make('p','等待支持低速让位的 NAS Agent 上线。当前不会自动删除慢任务。'));
  if(state.pathWarning)el('log').append(make('p','⚠ '+state.pathWarning));
  if(name==='自动导入')el('log').append(make('p','目录扫描：'+state.watch+'（点重新读取刷新）'));
  if(!tab)taskView(el('log'));
@@ -429,6 +437,7 @@ el('save').onclick=async()=>{
  const draft=Object.freeze({...changes}),revision=state.revision;
  const edited=()=>revision!==state.revision||JSON.stringify(changes)!==JSON.stringify(draft);
  if(!Object.keys(draft).length)return msg('没有修改');
+ if(draft.SLOW_REQUEUE==='yes'&&!confirm('允许迅雷删除符合条件的慢任务和临时文件？链接会保留，轮到该任务时从头下载。'))return;
  if((draft.WATCH_DIR||draft.WATCH_NORMAL_DIR)&&!confirm('启用这个待导入目录？同盘直接移走源视频，跨盘确认收录后删除源视频。'))return;
  if(draft.WATCH_LTX==='yes'&&!confirm('仅把原导入目录（含子目录）作为 LTX 并重查已跳过文件？收录成功后删除导入源视频。开启覆盖时，确认收录后删除低于 4K 的旧普通版。'))return;
  if(draft.LTX_REPLACE==='yes'&&!confirm('允许用 LTX 替换同一媒体库内其他硬盘上的普通版？此前跳过的 LTX 任务也将重新检查。4K 和清晰度不明的原版与 LTX 并存。其他被替换的原版及配套文件在收录后永久删除。'))return;
@@ -452,7 +461,7 @@ el('save').onclick=async()=>{
  }
 
  if(edited())return msg('设置在确认后发生变化，未保存，请重新确认',true);
- const confirmed=['WATCH_LTX','LTX_REPLACE'].filter(k=>draft[k]==='yes');
+ const confirmed=['WATCH_LTX','LTX_REPLACE','SLOW_REQUEUE'].filter(k=>draft[k]==='yes');
  const latest=await api('save',{revision,changes:draft,confirmed});
  if(draft.PANEL_KEY)key=draft.PANEL_KEY;
  const dirty=edited();

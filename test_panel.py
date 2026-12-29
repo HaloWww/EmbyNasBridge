@@ -82,6 +82,13 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         x=call()
         assert 'SECRET-EMBY' not in str(x)
         rev=x['revision']
+        assert x['values']['SLOW_REQUEUE']=='no' and not x['slowAgent']
+        for invalid in [{'SLOW_KIB':'-1'},{'SLOW_MINUTES':'0'},{'SLOW_KIB':'1.5'},{'SLOW_MINUTES':'1441'},{'SLOW_REQUEUE':'yes'}]:
+            call('save',400,revision=rev,changes=invalid)
+        enabled=call('save',revision=rev,changes={'SLOW_REQUEUE':'yes','SLOW_MINUTES':'12','SLOW_KIB':'235'},confirmed=['SLOW_REQUEUE'])
+        assert enabled['values']['SLOW_REQUEUE']=='yes' and enabled['values']['SLOW_KIB']=='235'
+        rev=call('save',revision=enabled['revision'],changes={'SLOW_REQUEUE':'no'})['revision']
+        print('PASS slow queue validates units, confirmation and live updates')
         for invalid in [{'JAVDB_COOKIE':'bad-format'},{'POLL':'0'},{'QB':'https://example.com'},{'STATE':env['LIBRARY']},{'WATCH_DIR':env['SSD']},{'WATCH_INTERVAL':'0'},{'EMBY':'http://other'}]:
             call('save',400,revision=rev,changes=invalid)
         with socket.socket() as sock:
