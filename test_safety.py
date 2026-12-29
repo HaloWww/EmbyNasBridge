@@ -183,6 +183,27 @@ try:Bridge.subtitle_map(['TEST-123.mp4',bad],'TEST-123-LTX')
 except Stop:pass
 else:raise AssertionError()
 print('PASS conflicting underscore subtitle blocked')
+# fnOS can update ACLs immediately after exclusive creation, before path stat.
+with tempfile.TemporaryDirectory() as td:
+ p=Path(td)/'.part'
+ with p.open('xb') as f:
+  before=os.fstat(f.fileno())
+  time.sleep(.02)
+  p.chmod(0o640)
+  assert p.stat().st_ctime_ns!=before.st_ctime_ns
+  Bridge.check_open_part(p,before,False)
+  def rejected(st,existing=False):
+   try:Bridge.check_open_part(p,st,existing)
+   except Stop:pass
+   else:raise AssertionError('changed partial accepted')
+  rejected(before,True)
+  q=Path(td)/'other'
+  os.link(p,q);rejected(before);q.unlink()
+  f.write(b'x');f.flush();rejected(before);rejected(os.fstat(f.fileno()))
+  p.rename(q);p.symlink_to(q);rejected(os.fstat(f.fileno()),True)
+  p.unlink();p.touch();rejected(before)
+ print('PASS only a fresh, empty, unchanged inode tolerates an ACL timestamp update')
+
 # Simulate a crash between creation of .part and persistence of its receipt.
 with fixture() as (root,b),patch.object(mod,'resolution',return_value=(1920,1080)):
  f=root/'WATCH_DIR'/'TEST-123.mp4';f.write_bytes(b'data')
@@ -361,8 +382,8 @@ with fixture() as (root,b),patch.dict(os.environ,TOKEN='local-test-token',PANEL_
  with mod.PanelServer(('127.0.0.1',0),mod.API) as server,patch.object(Bridge,'status',slow):
   server.app=b
   url='http://127.0.0.1:'+str(server.server_port)
-  def post(route,key):
-   return requests.post(url+route,json=dict(code='TEST-123'),headers=dict(Authorization='Bearer '+key),timeout=6)
+  def post(route,key,body=None):
+   return requests.post(url+route,json=body if body is not None else dict(code='TEST-123'),headers=dict(Authorization='Bearer '+key),timeout=6)
   serve=threading.Thread(target=server.serve_forever,daemon=True)
   serve.start()
   replies=[]
@@ -372,6 +393,21 @@ with fixture() as (root,b),patch.dict(os.environ,TOKEN='local-test-token',PANEL_
    assert entered.wait(2)
    with b.apply_lock:
     assert post('/settings/live',os.environ['PANEL_KEY']).ok and not replies
+   key=os.environ['TOKEN']
+   h='a'*40
+   b.db.execute("insert into tasks values(?,'FC2-123456','LTX','new','waiting','')",(h,))
+   b.db.execute("insert into thunder_jobs(h,detail,pct) values(?,'迅雷下载中',31)",(h,))
+   for i in range(105):
+    b.db.execute("insert into tasks values(?,'FC2-123456','JavDB','new',?,'')",(str(i),('done','cancelled','skipped')[i%3]))
+   def find():return post('/tasks',key,dict(code='FC2-PPV-123456')).json()
+   assert len(find())==1 and find()[0]['h']==h and find()[0]['pct']==31 and find()[0]['src']=='LTX'
+   assert post('/tasks',key).json()==[] and post('/tasks',key,dict(code='')).status_code==400
+   assert post('/tasks',key,dict(h=h)).json()[0]['code']=='FC2-123456'
+   b.db.execute("update tasks set error='test' where h=?",(h,))
+   assert find()[0]['error']=='test'
+   b.db.execute("update tasks set phase='cancelled' where h=?",(h,))
+   assert find()==[]
+   print('PASS exact active task by code beyond 100 rows during a blocked Emby request')
   finally:
    release.set()
    worker.join()

@@ -70,6 +70,12 @@ function GM_openInTab(url,opts){
   return {close(){closed++}};
 }
 const magnet=id=>'magnet:?xt=urn:btih:'+id.repeat(40);
+let taskState=null,taskReads=0;
+const task={h:'d'.repeat(40),code:'JQJ-016',src:'LTX',phase:'waiting',detail:'迅雷下载中',pct:37,online:true,thunder:1};
+if(test==='restore'||test==='restore-error')taskState={...task,error:test==='restore-error'?'写入失败':''};
+if(test==='restore-legacy')taskState={...task,src:'JavDB',phase:'indexing'};
+if(test==='restore-small')taskState={...task,pct:0,received:1572864};
+if(test==='restore-offline')taskState={...task,online:false};
 function GM_xmlhttpRequest(r){
   if(r.url.startsWith('https://ltxlib.dpdns.org/')&&(r.headers?.Authorization||r.anonymous!==false||r.redirect!=='error'))
     errors.push('unexpected cross-origin settings');
@@ -101,8 +107,24 @@ function GM_xmlhttpRequest(r){
     const items=[{code:'JQJ-016',link:magnet('e')}];
     return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify({items})});
   }
+  if(r.url===location.origin+'/tasks'){
+    taskReads++;
+    const payload=JSON.parse(r.data);
+    if(payload.code!=='JQJ-016'&&payload.h!==task.h)errors.push('wrong task lookup');
+    if(payload.h)return r.onload({status:200,responseText:JSON.stringify([taskState])});
+    if(test==='restore-timeout'&&taskReads===1)return r.ontimeout();
+    const data=[{...task,code:'JQJ-0169',h:'b'.repeat(40)},...['done','skipped','cancelled'].map(phase=>({...task,phase,h:'e'.repeat(40)}))];
+    if(taskState)data.push(test==='restore-legacy'?{h:task.h,code:task.code,src:taskState.src,phase:taskState.phase}:taskState);
+    return r.onload({status:200,responseText:JSON.stringify(data)});
+  }
   if(r.url===location.origin+'/add'){
     posts.push(JSON.parse(r.data));
+    if(test==='restore-submit'||test==='restore-lost'){
+      taskState=task;
+      list.innerHTML='';
+      if(test==='restore-lost')return r.ontimeout();
+      return r.onload({status:200,responseText:JSON.stringify({phase:'queued',h:task.h})});
+    }
     if(test==='ed-repaint')list.lastElementChild.remove();
     if(test==='ed-conflict'){
       list.lastElementChild.querySelector('a').setAttribute('href',file('JQJ-016-LTX.mp4','b'));
@@ -165,6 +187,43 @@ function install(location, document, unsafeWindow, tab) {
   const actions=bar.children[2];
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
+  if(test.startsWith('restore')){
+    const expect=s=>{
+      if(!actions.textContent.includes(s)||!actions.querySelector('button:disabled')||list.querySelector('button'))
+        throw Error('lost state '+s+' / '+bar.innerText);
+    };
+    const refresh=()=>click(bar.children[3]);
+    const submitting=['restore-submit','restore-lost'].includes(test);
+    if(test==='restore-timeout'){
+      if(!actions.textContent.includes('无法确认下载状态')||list.querySelector('button'))throw Error('unsafe timeout');
+      await refresh();
+    }
+    if(submitting){
+      await click(list.querySelector('button'));
+      if(!actions.querySelector('button:disabled'))throw Error('missing receipt after row removal');
+      await refresh();
+    }else if(!taskState){
+      if(!actions.textContent.includes('自动发送')||!list.querySelector('button'))throw Error('stale history');
+      taskState=task;
+      setValue('other')('nas:last-submit',{code:task.code});
+      await new Promise(r=>setTimeout(r,10));
+    }
+    const label={'restore-error':'写入失败','restore-offline':'离线','restore-legacy':'普通版 · 等待 Emby 核对','restore-small':'已收到 1.5 MiB'}[test]||'迅雷下载中 37%';
+    expect(label);
+    addLtx();
+    document.querySelector('.video-meta-panel a[href*="/tags"]').remove();
+    await new Promise(r=>setTimeout(r,10));
+    expect(label);
+    taskState={...task,phase:'cleanup'};
+    await refresh();
+    expect('清理下载副本');
+    taskState={...task,phase:'cancelled'};
+    await refresh();
+    if(!list.querySelector('button:not(:disabled)')||actions.textContent||gets.length||opened||errors.length||posts.length!==Number(submitting))
+      throw Error('unexpected submission, stale lock or lookup '+errors.join(','));
+    document.body.dataset.result='pass';
+    return;
+  }
   if(actions.childElementCount!==1||!actions.textContent.includes('自动发送 LTX 到虚拟机迅雷'))
     throw Error('ambiguous primary action');
   if(gets.length||posts.length||copies)throw Error('unexpected request on page load');
@@ -262,7 +321,8 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','IPX').replace('-016','-177')
         self.wfile.write(content.encode())
 
-cases=('/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
+cases=('/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
+       '/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
        '/ed-loading','/ed-repaint','/ed-conflict','/lib-copy','/lib-attr','/lib-wrong','/lib-other','/lib-download',
        '/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
        '/attached','/writeText','/readonly','/wrong-tab')

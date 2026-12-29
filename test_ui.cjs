@@ -65,6 +65,11 @@ async function run(type){
       assert.equal(r.redirect,'error');
       assert.equal(r.anonymous,true);
       assert.equal(r.headers.Authorization,'Bearer '+data.token);
+      if(r.url.endsWith('/tasks')){
+        const query=JSON.parse(r.data);
+        assert(query.code===code||query.h==='existing');
+        return r.onload({status:200,responseText:'[]'});
+      }
       calls.push({path:r.url,body:JSON.parse(r.data)});
       if(r.url.endsWith('/add')&&calls.length===2){
         if(type==='submitabort')return r.onabort();
@@ -167,7 +172,7 @@ async function run(type){
     await btn.onclick(event);
     assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+'a'.repeat(40));
     if(type==='submitfailed'){
-      assert.match(btn.textContent,/已有任务失败/);
+      assert.match(btn.textContent,/任务失败/);
       assert.equal(btn.title,'fixture');assert.equal(btn.disabled,true);
       await btn.onclick(event);assert.equal(calls.length,2);
     }else if(type==='submitconflict'){

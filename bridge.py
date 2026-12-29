@@ -1300,6 +1300,18 @@ class Bridge:
                     raise Stop('发布前检测到视频被修改，暂停入库并保留文件')
         finally:os.close(fd)
 
+    @staticmethod
+    def check_open_part(part,st,existing):
+        # fnOS may apply the directory ACL between open(O_EXCL) and lstat.
+        # Only a *new*, still-empty inode may differ in ctime. An existing
+        # partial must pass the original full identity and checkpoint checks.
+        path_st=part.lstat()
+        if (st.st_nlink!=1 or path_st.st_nlink!=1 or not os.path.samestat(st,path_st)
+                or st.st_size!=path_st.st_size or st.st_mtime_ns!=path_st.st_mtime_ns
+                or (existing and st.st_ctime_ns!=path_st.st_ctime_ns)
+                or (not existing and st.st_size!=0)):
+            raise Stop('暂存文件已变化')
+
     def publish(self,t,video,meta):
         dest=self.target(t)
         plan=self.replacement(t['h'])
@@ -1395,7 +1407,7 @@ class Bridge:
                 if source==video:
                     if self.stat_identity(os.fstat(a.fileno()))!=original:raise Stop('源视频已变化，停止写入')
                     st=os.fstat(b.fileno())
-                    if st.st_nlink!=1 or self.stat_identity(st)!=self.identity(part):raise Stop('暂存文件已变化')
+                    self.check_open_part(part,st,existing)
                     if existing:
                         owner=self.db.execute('SELECT device,inode,source FROM partials WHERE h=?',(t['h'],)).fetchone()
                         if owner and tuple(owner)!=(st.st_dev,str(st.st_ino),original):raise Stop('暂存文件身份变化，已停止')
@@ -1988,10 +2000,16 @@ class API(BaseHTTPRequestHandler):
                     elif self.path=='/settings/read':result=panel.view(reader,cfg)
                     elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
                     elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)
-                    elif self.path=='/tasks' and p.get('h'):
-                        rows=reader.db.execute('''SELECT t.h,t.phase,t.error,j.detail,j.pct,
+                    elif self.path=='/tasks' and (p.get('h') or 'code' in p):
+                        if p.get('h'):
+                            where,arg='t.h=?',p['h']
+                        else:
+                            # Same exclusion as submit(): failed tasks still block a new download.
+                            where,arg="t.code=? AND t.phase NOT IN ('done','cancelled','skipped') ORDER BY t.rowid DESC LIMIT 1",code_of(p['code'])
+                        rows=reader.db.execute('''SELECT t.h,t.code,t.src,t.phase,t.error,j.detail,j.pct,s.received,
                             j.h IS NOT NULL AS thunder FROM tasks t LEFT JOIN thunder_jobs j USING(h)
-                            WHERE t.h=?''',(p['h'],))
+                            LEFT JOIN thunder_space s ON s.h=t.h
+                            WHERE '''+where,(arg,))
                         result=[dict(x,online=app.thunder.online()) for x in rows]
                     else:result=[dict(x) for x in reader.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path=='/settings/preview':
