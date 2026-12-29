@@ -208,6 +208,7 @@ class Bridge:
         self.next_prune=0
         self.catalog_lock=Lock()
         self.db.execute('CREATE INDEX IF NOT EXISTS tasks_code ON tasks(code)')
+        self.db.execute("CREATE INDEX IF NOT EXISTS tasks_active_phase ON tasks(phase) WHERE error=''")
         self.db.execute('CREATE TABLE IF NOT EXISTS imports(h TEXT PRIMARY KEY,path TEXT,identity TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS inbox_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS coexist(h TEXT PRIMARY KEY)')
@@ -1876,22 +1877,36 @@ class Bridge:
                 self.note(dict(h='',code='目录扫描'),self.watch_info,level='error')
         local_busy=False
         self.retry_turn=not getattr(self,'retry_turn',True)
-        active=self.db.execute("SELECT COUNT(*) FROM tasks WHERE phase='waiting' AND error='' AND NOT EXISTS(SELECT 1 FROM thunder_jobs j LEFT JOIN thunder_space s USING(h) WHERE j.h=tasks.h AND (j.ready=1 OR s.finished>0 OR NOT ?))",(self.thunder.online(),)).fetchone()[0]
-        tasks=self.db.execute('''SELECT tasks.* FROM tasks LEFT JOIN deferred USING(h)
-            LEFT JOIN thunder_yields y ON y.h=tasks.h AND y.state='moved'
+        # A task with a yield decision cannot yield again. Limit admissions
+        # from this group, never evict or reset downloads already in Thunder.
+        limit=int(env.get('MAX_DOWNLOADS','1'))
+        reserve=min(limit-1,max(0,int(env.get('SLOW_NEW_SLOTS','1')))) if env.get('SLOW_REQUEUE')=='yes' else 0
+        # A missed heartbeat does not release a claim. If the agent returns
+        # during this cycle, all existing downloads still count toward the cap.
+        active,protected=self.db.execute("""SELECT count(*),count(y.h) FROM tasks
+            LEFT JOIN thunder_yields y USING(h) LEFT JOIN thunder_jobs j USING(h)
+            LEFT JOIN thunder_space s USING(h)
+            WHERE phase='waiting' AND error='' AND coalesce(y.confirmed,0)=0
+            AND coalesce(j.ready,0)=0 AND coalesce(s.finished,0)=0""").fetchone()
+        tasks=self.db.execute('''SELECT tasks.*,y.state AS rotation,j.h IS NOT NULL AS assigned
+            FROM tasks LEFT JOIN deferred USING(h)
+            LEFT JOIN thunder_yields y ON y.h=tasks.h
+            LEFT JOIN thunder_jobs j ON j.h=tasks.h
+            LEFT JOIN thunder_space s ON s.h=tasks.h
             WHERE tasks.phase NOT IN ('done','cancelled','skipped') AND tasks.error=''
+            AND coalesce(y.confirmed,0)=0
             AND (phase!='deferred' OR coalesce(due,0)<=?)
-            ORDER BY CASE WHEN phase='waiting' AND EXISTS(SELECT 1 FROM thunder_jobs j WHERE j.h=tasks.h AND ready=1) THEN 0
+            ORDER BY CASE WHEN phase='waiting' AND j.ready=1 THEN 0
                      WHEN phase='queued' THEN 1 ELSE 2 END,
-                     coalesce((SELECT finished FROM thunder_space s WHERE s.h=tasks.h),0),
+                     coalesce(s.finished,0),
                      (phase='deferred')!=?,coalesce(due,0),mode='inbox',
-                     CASE WHEN phase='queued' THEN coalesce(y.tail,tasks.rowid) ELSE tasks.rowid END,
+                     CASE WHEN phase='queued' AND y.state='moved' THEN y.tail ELSE tasks.rowid END,
                      coalesce(y.id,0)''',
             (int(time.time()),int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
             if (self.thunder.online() and t['phase'] in ('local','waiting','deferred','queued')
-                    and not (self.thunder.row(t['h']) and t['phase'] in ('queued','waiting')) and self.db.execute(
+                    and not (t['assigned'] and t['phase'] in ('queued','waiting')) and self.db.execute(
                     "SELECT 1 FROM thunder_targets JOIN thunder_jobs j USING(h) JOIN tasks t USING(h) "
                     "WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error='' AND t.h!=? LIMIT 1",
                     (t['h'],)).fetchone()):
@@ -1904,14 +1919,15 @@ class Bridge:
                 local_busy=True
             if t['phase']=='deferred':retry_used=True
             if t['phase']=='queued':
-                if not self.thunder.online() and self.thunder.row(t['h']):
+                if not self.thunder.online() and t['assigned']:
                     self.note(t,'迅雷助手离线，等待恢复')
                     continue
-                if active>=int(env.get('MAX_DOWNLOADS','1')):
-                    moved=self.db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='moved'",(t['h'],)).fetchone()
-                    self.note(t,'低速已让位，排队等待重新下载' if moved else '等待下载名额')
+                if active>=limit:
+                    self.note(t,'低速已让位，排队等待重新下载' if t['rotation']=='moved' else '等待下载名额')
                     continue
-                active+=1
+                if t['rotation'] and protected>=limit-reserve:
+                    self.note(t,f'为新任务保留 {reserve} 个名额，等待其他下载完成')
+                    continue
             try:
                 self.running_h=t['h']
                 self.step_probes={}
@@ -1925,7 +1941,10 @@ class Bridge:
                 elif phase=='indexing' and t['phase']!='indexing':self.note(t,'等待 Emby 核对影片路径和大小')
                 elif phase=='cleanup' and t['phase']!='cleanup':self.note(t,'等待清理下载副本')
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
-                if phase=='waiting' and t['phase']=='queued':self.thunder.worker_signal.set()
+                if phase=='waiting' and t['phase']=='queued':
+                    active+=1
+                    if t['rotation']:protected+=1
+                    self.thunder.worker_signal.set()
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
             except WriterBusy:

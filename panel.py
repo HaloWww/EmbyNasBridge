@@ -8,10 +8,10 @@ hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
-slow_fields={'SLOW_REQUEUE','SLOW_MINUTES','SLOW_KIB'}
+slow_fields={'SLOW_REQUEUE','SLOW_MINUTES','SLOW_KIB','SLOW_NEW_SLOTS'}
 fields.extend(sorted(slow_fields))
-limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
-defaults.update(SLOW_REQUEUE='no',SLOW_MINUTES='10',SLOW_KIB='200')
+limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576),SLOW_NEW_SLOTS=(0,31))
+defaults.update(SLOW_REQUEUE='no',SLOW_MINUTES='10',SLOW_KIB='200',SLOW_NEW_SLOTS='1')
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -75,7 +75,7 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
     total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
     query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
-        y.state AS rotation
+        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
         LEFT JOIN thunder_yields y ON y.h=tasks.h
         WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0

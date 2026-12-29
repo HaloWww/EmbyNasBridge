@@ -152,11 +152,15 @@ class Thunder:
             h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
         self.samples={}
         self.slow_client=None
+        self.recheck_at={}
         # One durable decision per download. A lost HTTP reply must never
         # authorize another delete. Existing task times and sources stay intact.
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_yields(
             id INTEGER PRIMARY KEY,h TEXT UNIQUE,nonce TEXT,tid TEXT,permit TEXT,
-            state TEXT,tail INTEGER,stamp INTEGER)""")
+            state TEXT,tail INTEGER,stamp INTEGER,confirmed INTEGER NOT NULL DEFAULT 0)""")
+        if 'confirmed' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
+            app.db.execute('ALTER TABLE thunder_yields ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0')
+        app.db.execute('CREATE INDEX IF NOT EXISTS thunder_yield_state ON thunder_yields(state,confirmed)')
         app.db.execute("""CREATE TRIGGER IF NOT EXISTS thunder_move_tail AFTER UPDATE OF state ON thunder_yields
             WHEN OLD.state='issued' AND NEW.state='moved' BEGIN
             UPDATE thunder_jobs SET tid='',nonce=lower(hex(randomblob(16))),pct=0,detail=''
@@ -176,21 +180,39 @@ class Thunder:
         if not (1<=minutes<=1440 and 1<=kib<=1048576 and 1<=limit<=32):return None
         return minutes*60,kib*1024,limit
 
-    def can_yield(self,h,limit):
+    @staticmethod
+    def hold_size(size):
+        return size+max(16*2**20,size//100)
+
+    def local_free(self):
+        root=self.local_root()
+        floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+        return min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
+
+    def can_yield(self,h,limit,received):
         # Count only actual unfinished downloads. A queued replacement must be
         # untouched; already rotated jobs cannot trigger a second round.
         db=self.app.db
-        if db.execute("SELECT 1 FROM thunder_yields WHERE state='issued' OR h=? LIMIT 1",(h,)).fetchone():return False
-        if not db.execute("""SELECT 1 FROM tasks t JOIN thunder_jobs j USING(h)
+        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR h=? LIMIT 1",(h,)).fetchone():return False
+        candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
             JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
             WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
             AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) LIMIT 1""").fetchone():return False
-        active=db.execute("""SELECT j.h FROM tasks t JOIN thunder_jobs j USING(h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) ORDER BY t.rowid LIMIT 1""").fetchone()
+        if not candidate or not candidate[0]:return False
+        active=db.execute("""SELECT j.h,b.received,MAX(0,b.estimate-b.received) AS remaining
+            FROM tasks t JOIN thunder_jobs j USING(h)
             JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
             WHERE t.phase='waiting' AND t.error='' AND j.tid!='' AND j.ready=0 AND j.files=''
-            AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0""").fetchall()
-        return len(active)==limit and any(x[0]==h for x in active) and not db.execute(
+            AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)""").fetchall()
+        if len(active)!=limit or not any(x['h']==h and received>=x['received'] for x in active):return False
+        if self.share:
+            # Do not count bytes that might be released by the pending deletion.
+            try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+            except (ValueError,OSError):return False
+            if self.hold_size(candidate[0])+sum(x['remaining'] for x in active if x['h']!=h)>budget:return False
+        return not db.execute(
             'SELECT 1 FROM thunder_parts WHERE h=? UNION ALL SELECT 1 FROM thunder_local WHERE h=?',(h,h)).fetchone()
 
     def slow_progress(self,p,now):
@@ -214,7 +236,7 @@ class Thunder:
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
         if rate>=policy[1]:old['start']=now
-        if now-old['start']>=policy[0] and self.can_yield(h,policy[2]):
+        if now-old['start']>=policy[0] and self.can_yield(h,policy[2],n):
             return dict(checkSlow=True)
         return {}
 
@@ -226,12 +248,27 @@ class Thunder:
         if (not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
                 or old['rate'] is None or not 0<=now-old['at']<=5 or now-old['start']<policy[0]
                 or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
-                or not self.can_yield(h,policy[2])):return {}
+                or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
         self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
             VALUES(?,?,?,?,'issued',?)""",(h,p['nonce'],p['tid'],token,int(time.time())))
         self.samples.pop(h,None)
         return dict(permit=token,limit=policy[1])
+
+    def cleared_folder(self,h):
+        # Only look at directory entries. An unavailable share, unexpected file
+        # or symlink must never be interpreted as permission to reuse the path.
+        def fail(exc):raise exc
+        try:
+            require(re.fullmatch(r'[0-9a-f]{40}',h))
+            root=self.local_root()/h
+            try:root.lstat()
+            except FileNotFoundError:return True
+            if root.is_symlink() or not root.is_dir() or root.resolve()!=root:return False
+            for folder,dirs,files in os.walk(root,onerror=fail):
+                if files or any((Path(folder)/d).is_symlink() for d in dirs):return False
+            return True
+        except (OSError,ValueError,RuntimeError):return False
 
     def yield_receipt(self,p):
         db=self.app.db
@@ -242,20 +279,26 @@ class Thunder:
         if item['state']!='issued':
             require((item['state']=='moved')==p['deleted'])
             return dict(accepted=True)
-        if p['deleted'] and self.share:
-            # Thunder owns deletion. Never recursively remove unexpected NAS files.
-            root=self.local_root()/h
-            require(root.resolve()==root)
-            if root.exists():
-                def fail(exc):raise exc
-                for folder,dirs,files in os.walk(root,onerror=fail):
-                    if files or any((Path(folder)/d).is_symlink() for d in dirs):
-                        db.execute("UPDATE thunder_jobs SET detail='等待迅雷清理临时文件，暂不重新派发' WHERE h=?",(h,))
-                        return dict(accepted=False)
+        require(not item['confirmed'] or p['deleted'])
+        if p['deleted'] and (self.share or item['confirmed']) and not self.cleared_folder(h):
+            # The agent has already removed the task. Persist the receipt so it
+            # can forget the claim, then recheck locally without a second delete.
+            self.recheck_at[h]=time.monotonic()+30
+            if not item['confirmed']:
+                db.execute("UPDATE thunder_yields SET confirmed=1 WHERE h=? AND state='issued'",(h,))
+                msg='迅雷任务已删除，目录有残留或暂时无法核对，保留文件并自动复查'
+                db.execute("UPDATE thunder_jobs SET detail=? WHERE h=?",(msg,h))
+                task=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
+                if hasattr(self.app,'note') and task:self.app.note(task,msg,level='warn')
+                self.holds.discard(h)
+                self.local_dirty=True
+                self.app.wake.set()
+            return dict(accepted=True)
         # Place immediately behind every existing row but ahead of future arrivals.
         # The trigger changes claim, progress and scheduler phase atomically.
-        db.execute("""UPDATE thunder_yields SET state=?,tail=(SELECT max(rowid) FROM tasks)
+        db.execute("""UPDATE thunder_yields SET state=?,confirmed=0,tail=(SELECT max(rowid) FROM tasks)
             WHERE h=? AND state='issued'""",('moved' if p['deleted'] else 'kept',h))
+        self.recheck_at.pop(h,None)
         if p['deleted']:
             self.holds.discard(h)
             self.local_dirty=True
@@ -561,6 +604,7 @@ class Thunder:
             coalesce(s.received,0) received FROM thunder_jobs j JOIN tasks t USING(h)
             LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
             AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
             ORDER BY j.tid!='' DESC,t.rowid''').fetchall()
         wanted={}
         previous=self.holds
@@ -572,7 +616,7 @@ class Thunder:
             if r['tid']:
                 budget-=max(0,r['size']-r['received'])
                 continue
-            amount=r['size']+max(16*2**20,r['size']//100)
+            amount=self.hold_size(r['size'])
             if amount<=budget:
                 budget-=amount
                 wanted[h]=amount
@@ -609,8 +653,7 @@ class Thunder:
                 file.unlink()
                 continue
             held[file.stem]=st.st_size
-        floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
-        free=min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
+        free=self.local_free()
         plan=self.reservations(dict(held=held,free=free),now)['wanted']
         for h,size in held.items():
             if plan.get(h)!=size:(space/(h+'.hold')).unlink()
@@ -806,7 +849,11 @@ class Thunder:
             for row in rows:
                 if row['h'] in issued:
                     item=issued[row['h']]
-                    if capable and item['nonce']==row['nonce'] and item['tid']==row['tid']:
+                    if item['nonce']!=row['nonce'] or item['tid']!=row['tid']:continue
+                    if item['confirmed']:
+                        if now>=self.recheck_at.get(row['h'],0):
+                            self.yield_receipt(dict(item,deleted=True))
+                    elif capable:
                         jobs.append(dict(action='yieldReceipt',h=item['h'],nonce=item['nonce'],tid=item['tid'],permit=item['permit']))
                     continue
                 if many and row['tid']:
