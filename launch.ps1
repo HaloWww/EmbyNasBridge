@@ -1,18 +1,36 @@
 $ErrorActionPreference='Stop'
 $exe='C:\Program Files\Thunder Network\Thunder\Program\Thunder.exe'
 Start-Transcript -Path (Join-Path $env:LOCALAPPDATA 'BridgeLaunch.log')
+# Never let Thunder mark existing jobs failed while Windows is attaching the data disk.
+$deadline=[DateTime]::UtcNow.AddMinutes(5)
+while(!(Test-Path -LiteralPath 'T:\Downloads' -PathType Container)){
+ if([DateTime]::UtcNow -ge $deadline){throw 'T:\Downloads unavailable; not starting Thunder'}
+ Start-Sleep -Seconds 2
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing -Path "$PSScriptRoot\BridgeDesktop.cs"
 $native=Join-Path $PSScriptRoot 'transfer.ps1'
-if(Test-Path -LiteralPath $native){
+$session=(Get-Process -Id $PID).SessionId
+$worker=Get-CimInstance Win32_Process -Filter "Name='powershell.exe' AND SessionId=$session" |
+ Where-Object {$_.CommandLine -match ('(?i)-File\s+"?'+[regex]::Escape($native)+'"?(?:\s|$)')}
+if($worker){Write-Host 'Transfer worker already running'}
+elseif(Test-Path -LiteralPath $native){
  Start-Process powershell.exe -WindowStyle Hidden -ArgumentList ('-NoProfile -File "' + $native + '"') -RedirectStandardOutput "$env:LOCALAPPDATA\BridgeTransfer.log" -RedirectStandardError "$env:LOCALAPPDATA\BridgeTransfer-error.log"
 }
-Start-Sleep 8
-Start-Process $exe
+if([BridgeDesktop]::Window($exe,$true) -ne [IntPtr]::Zero){
+ Write-Host 'Agent already open'
+ Stop-Transcript
+ exit 0
+}
+if([BridgeDesktop]::Window($exe,$false) -eq [IntPtr]::Zero){
+ Start-Sleep 8
+ Start-Process $exe
+}
+$opened=$false
 
 for($n=0;$n -lt 32;$n++){
  Start-Sleep 6
- if([BridgeDesktop]::Window($exe,$true) -ne [IntPtr]::Zero){Write-Host 'Agent open';break}
+ if([BridgeDesktop]::Window($exe,$true) -ne [IntPtr]::Zero){Write-Host 'Agent open';$opened=$true;break}
  $win=[BridgeDesktop]::Window($exe,$false)
  Write-Host 'Window' $win
  if($win -eq [IntPtr]::Zero){if($n -eq 6){Start-Process $exe};continue}
@@ -20,7 +38,13 @@ for($n=0;$n -lt 32;$n++){
  [void][BridgeDesktop]::ShowWindow($win,9)
  [void][BridgeDesktop]::SetForegroundWindow($win)
  Start-Sleep 1
- if([BridgeDesktop]::Click($win,"$PSScriptRoot\menu.png",$true)){Write-Host 'Menu';Start-Sleep 2}
+ if([BridgeDesktop]::GetForegroundWindow() -ne $win){Write-Host 'Waiting for Thunder to be in foreground';continue}
+ # Retry the label before toggling the menu again on slow boots.
+ if([BridgeDesktop]::Click($win,"$PSScriptRoot\agent-label.png",$false)){
+  Write-Host 'Agent requested';Start-Sleep 6;continue
+ }
+ if([BridgeDesktop]::Click($win,"$PSScriptRoot\menu.png",$true)){Write-Host 'Menu';Start-Sleep 4}
  if([BridgeDesktop]::Click($win,"$PSScriptRoot\agent-label.png",$false)){Write-Host 'Agent requested';Start-Sleep 6}
 }
 Stop-Transcript
+if(!$opened){throw 'NAS Agent did not open; check BridgeLaunch.log'}

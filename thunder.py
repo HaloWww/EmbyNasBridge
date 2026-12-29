@@ -1,6 +1,10 @@
 """Authenticated pull queue for one local Thunder desktop agent."""
 import ctypes,hashlib,hmac,json,os,re,secrets,shutil,stat,threading,time
 from pathlib import Path
+from contextlib import contextmanager
+
+class WriterBusy(Exception):pass
+class MergeError(ValueError):pass
 
 MAX=4*1024**2
 BATCH=8*MAX
@@ -60,21 +64,22 @@ def join_mp4(paths,out,scratch=None,reserve=0):
         if mixed:
             # Permit only a timing difference. Compare short normalized headers,
             # never change the actual encoded video or its frame rate.
-            require(first[0]['codec_name']=='h264' and re.fullmatch('1/[0-9]+',first[0]['time_base']))
+            if first[0]['codec_name']!='h264' or not re.fullmatch('1/[0-9]+',first[0]['time_base']):raise MergeError('分卷视频编码或时间基准不兼容')
             scale=first[0]['time_base'][2:]
             for i,(path,pair) in enumerate(zip(paths,tracks)):
                 v,a=config(pair)
-                require(a==first[1] and dict(v,time_base=first[0]['time_base'],
-                        extradata_hash=first[0]['extradata_hash'])==first[0])
+                if a!=first[1]:raise MergeError('第 %d 段音频参数不一致'%(i+1))
+                if dict(v,time_base=first[0]['time_base'],extradata_hash=first[0]['extradata_hash'])!=first[0]:
+                    raise MergeError('第 %d 段分辨率或视频编码不一致'%(i+1))
                 sample=root/f'test{i}.mp4'
                 ff(['-i',str(path),'-t','0.5','-map','0','-c','copy','-bsf:v',
                     'h264_metadata=tick_rate=60',str(sample)],60)
                 digest=streams(sample)[0]['extradata_hash']
                 if i==0:expected=digest
-                require(digest==expected)
+                if digest!=expected:raise MergeError('第 %d 段视频编码参数不兼容'%(i+1))
             for i,(path,pair) in enumerate(zip(paths,tracks)):
                 if pair[0]['time_base']==first[0]['time_base']:continue
-                require(shutil.disk_usage(root).free>path.stat().st_size*1.05+reserve)
+                if shutil.disk_usage(root).free<=path.stat().st_size*1.05+reserve:raise MergeError('状态盘可用空间不足以调整分卷时间基准')
                 inputs[i]=root/f'scaled{i}.mp4'
                 ff(['-i',str(path),'-map','0','-c','copy','-video_track_timescale',scale,str(inputs[i])])
                 adjusted=streams(inputs[i])
@@ -102,7 +107,7 @@ def join_mp4(paths,out,scratch=None,reserve=0):
     require(config(merged)==first)
     for cut in cuts[:-1]:
         ff(['-ss',str(max(0,cut-1)),'-i',str(out),'-t','2','-fps_mode','passthrough',
-            '-enc_time_base:v','-1','-f','null','-'],90)
+            '-enc_time_base:v',merged[0]['time_base'],'-f','null','-'],90)
     return float(merged[0]['duration'])
 
 class Thunder:
@@ -123,6 +128,8 @@ class Thunder:
             h TEXT PRIMARY KEY,estimate INTEGER,received INTEGER DEFAULT 0,finished INTEGER DEFAULT 0)""")
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merges(
             h TEXT PRIMARY KEY,inputs TEXT,sig TEXT,duration REAL)""")
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merge_pending(
+            h TEXT PRIMARY KEY,temp TEXT,inputs TEXT,sig TEXT,duration REAL)""")
         self.offer=None
         self.leases={}
         self.fallback=set()
@@ -228,6 +235,39 @@ class Thunder:
             self.app.db.execute("UPDATE thunder_jobs SET detail='错误：接收盘断点文件发生变化，保留迅雷副本' WHERE h=? AND ready=0",(h,))
             raise ValueError('changed partial file') from None
 
+    @contextmanager
+    def library_write(self):
+        # Plan dispatch and admission must share the lock. Never start a long
+        # merge or publication between two batches of the same transfer.
+        with self.lock:
+            active=self.app.db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+                WHERE j.ready=0 AND j.files!='' AND t.phase='waiting' AND t.error=''
+                AND j.detail NOT LIKE '错误%' LIMIT 1""").fetchone()
+            if active or not self.writer.acquire(False):raise WriterBusy()
+        try:yield
+        finally:self.writer.release()
+
+    def commit_merge(self,h,folder,dest,entries,pending):
+        # Persist verified inputs and output identity BEFORE rename. A restart
+        # on either side of rename can finish without remuxing the video.
+        temp,raw,sig,duration=pending
+        require(re.fullmatch(r'\.joining-[a-f0-9]{24}',temp) and json.loads(raw)==entries)
+        stage=folder/temp
+        if os.path.lexists(stage):
+            require(not os.path.lexists(dest) and self.signature(stage)==sig)
+            exchange(stage,dest,1)
+        require(self.signature(dest)==sig)
+        if hasattr(os,"O_DIRECTORY"):
+            fd=os.open(folder,os.O_DIRECTORY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        db=self.app.db
+        db.execute("INSERT OR IGNORE INTO thunder_merges VALUES(?,?,?,?)",(h,raw,sig,duration))
+        saved=db.execute("SELECT inputs,sig,duration FROM thunder_merges WHERE h=?",(h,)).fetchone()
+        require(tuple(saved)==(raw,sig,duration))
+        db.execute("DELETE FROM thunder_merge_pending WHERE h=?",(h,))
+        return duration
+
     def assembled(self,t,folder,files,stop):
         import subprocess
         h=t['h']
@@ -248,35 +288,47 @@ class Thunder:
         saved=db.execute('SELECT inputs,sig,duration FROM thunder_merges WHERE h=?',(h,)).fetchone()
         try:
             entries=inputs()
-            if saved:
+            pending=db.execute('SELECT temp,inputs,sig,duration FROM thunder_merge_pending WHERE h=?',(h,)).fetchone()
+            if pending:
+                with self.library_write():
+                    duration=self.commit_merge(h,folder,dest,entries,pending)
+                self.app.note(t,'恢复已校验的合并结果，未重新读取分卷')
+            elif saved:
                 require(json.loads(saved[0])==entries and self.signature(dest)==saved[1])
-                duration=saved[2]
             else:
                 if t['phase'] not in ('waiting','deferred'):raise stop('合并记录缺失，禁止清理')
-                require(not os.path.lexists(dest) and set(os.listdir(folder))==set(entries))
+                if os.path.lexists(dest) or set(os.listdir(folder))!=set(entries):
+                    raise stop('分卷目录有未登记文件，保留文件待核对')
                 reserve=int(self.env.get('RESERVE_GIB','10'))*2**30
-                require(shutil.disk_usage(folder).free>sum(f['size'] for f in files)*1.05+reserve)
-                self.app.note(t,'正在无损合并分卷并核对音视频帧数和时长')
+                if shutil.disk_usage(folder).free<=sum(f['size'] for f in files)*1.05+reserve:
+                    raise stop('目标盘可用空间不足以合并分卷，保留原件')
                 temp=folder/('.joining-'+secrets.token_hex(12))
-                try:
-                    with self.writer:
+                with self.library_write():
+                    self.app.note(t,'正在无损合并分卷并核对音视频帧数和时长')
+                    try:
                         duration=join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
                         require(entries==inputs())
                         with temp.open('rb') as f:os.fsync(f.fileno())
-                        exchange(temp,dest,1)
-                        fd=os.open(folder,os.O_DIRECTORY)
-                        try:os.fsync(fd)
-                        finally:os.close(fd)
-                        db.execute('INSERT INTO thunder_merges VALUES(?,?,?,?)',
-                            (h,json.dumps(entries),self.signature(dest),duration))
-                finally:temp.unlink(missing_ok=True)
+                        pending=(temp.name,json.dumps(entries),self.signature(temp),duration)
+                        if hasattr(os,"O_DIRECTORY"):
+                            fd=os.open(folder,os.O_DIRECTORY)
+                            try:os.fsync(fd)
+                            finally:os.close(fd)
+                        db.execute('INSERT INTO thunder_merge_pending VALUES(?,?,?,?,?)',(h,*pending))
+                    except Exception:
+                        temp.unlink(missing_ok=True)
+                        raise
+                    self.commit_merge(h,folder,dest,entries,pending)
                 self.app.note(t,'无损合并完成，已核对 %d 段，合计 %.2f 秒'%(len(files),duration))
             bundle=self.app.download_inventory(t,folder,dest,[dict(name=dest.name,size=dest.stat().st_size,progress=1)])
             bundle['entries'].update(entries)
             self.app.download_bundle=bundle
             return dest
-        except (ValueError,OSError,KeyError,subprocess.SubprocessError) as exc:
-            raise stop('分卷参数、合并校验、可用空间或文件身份异常，保留原件') from exc
+        except MergeError as exc:raise stop(str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:raise stop('分卷探测或合并超时，保留原件') from exc
+        except subprocess.CalledProcessError as exc:raise stop('分卷处理失败：'+Path(exc.cmd[0]).name+' 返回 '+str(exc.returncode)) from exc
+        except OSError as exc:raise stop('分卷读写失败，系统错误 '+str(exc.errno)) from exc
+        except (ValueError,KeyError) as exc:raise stop('分卷文件身份、帧数或时长校验失败，保留原件') from exc
 
     def download(self,t,row,stop):
         if not row['ready']:
@@ -433,13 +485,13 @@ class Thunder:
             token=secrets.token_hex(16)
             self.leases[h]=(token,now+45)
             return dict(h=h,nonce=row['nonce'],tid=row['tid'],files=json.loads(row['files']),lease=token)
+        if p['op']=='verify':
+            require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
+            return dict(verified=True)
         if not p.get('lease'):
             returning=p['op']=='poll' and not self.online()
             self.last=now
             if returning:self.app.wake.set()
-        if p['op']=='verify':
-            require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
-            return dict(verified=True)
         if p['op']=='poll':
             many=p.get('many') is True
             jobs=[]

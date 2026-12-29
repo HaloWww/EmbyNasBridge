@@ -17,6 +17,11 @@ with tempfile.TemporaryDirectory() as d:
     h='c'*40
     t.assign(h)
     assert t.row(h) and not t.online()
+    block=bytes(MAX)
+    assert t.dispatch(dict(op='verify',digest=hashlib.sha256(block).hexdigest()),block)['verified']
+    assert not t.online(), 'diagnostic request must not impersonate desktop agent'
+    reject(lambda:t.dispatch(dict(op='verify',digest='bad'),block))
+    assert not t.online()
     assert not t.dispatch(dict(op='poll'),None)
     app.db.execute("insert into tasks values(?,'waiting','')",(h,))
     p=t.dispatch(dict(op='poll'),None)
@@ -295,3 +300,35 @@ if shutil.which('ffmpeg') and shutil.which('ffprobe'):
         reject(lambda:join_mp4([one,make(4,27,'320x240')],root/'wrong.mp4',root))
         assert not (root/'wrong.mp4').exists()
         print('PASS real FFmpeg 27+27, 27+28, changed resolution and frame totals')
+
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp).resolve()
+    db=sqlite3.connect(':memory:',isolation_level=None)
+    db.row_factory=sqlite3.Row
+    db.execute('CREATE TABLE tasks(h TEXT,phase TEXT,error TEXT)')
+    t=Thunder(SimpleNamespace(state=root,db=db),{})
+    h='d'*40
+    db.execute("INSERT INTO tasks VALUES(?,'waiting','')",(h,))
+    db.execute("INSERT INTO thunder_jobs(h,files) VALUES(?,'[{}]')",(h,))
+    try:
+        with t.library_write():raise AssertionError('transfer interrupted')
+    except thunder.WriterBusy:pass
+    db.execute('UPDATE thunder_jobs SET ready=1')
+    with t.library_write():assert not t.transfer_turn(h)
+    assert t.transfer_turn(h)
+    for n in range(3):
+        stage=root/('.joining-'+str(n)*24)
+        output=root/f'out{n}.mp4'
+        stage.write_bytes(b'complete')
+        record=(stage.name,'{}',t.signature(stage),100.0)
+        db.execute('insert into thunder_merge_pending values(?,?,?,?,?)',(str(n),*record))
+        if n:stage.rename(output)
+        if n==2:
+            output.write_bytes(b'wrong')
+            reject(lambda:t.commit_merge(str(n),root,output,{},record))
+            assert output.read_bytes()==b'wrong'
+        else:
+            assert t.commit_merge(str(n),root,output,{},record)==100.0
+            assert output.read_bytes()==b'complete'
+    assert db.execute('select count(*) from thunder_merges').fetchone()[0]==2
+    print('PASS writer admission, recovery before/after rename and changed output refusal')

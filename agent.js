@@ -67,7 +67,15 @@ function ed2kFile(uri){
   }catch{return null}
 }
 // A short second chapter must never be discarded as an advertising clip.
+function ambiguousVideo(f){
+  // Even unsupported formats must prevent whole-task deletion.
+  if(/\.(mts|m2ts|vob|flv|rmvb|mpg|mpeg|3gp|asf|iso)$/i.test(f.name))return true;
+  if(!video.test(f.name))return false;
+  const stem=f.name.normalize('NFKC').replace(video,'');
+  return /\d{2,}(?:[AB上下]|(?:part|cd|disc|disk|vol)\d+)(?:[._ -]|$)|\d{2,}[._ -]+(?:0|00|[1-9]\d)(?:[._ -]|$)/i.test(stem);
+}
 function splitVideo(files){
+  if(files.some(ambiguousVideo))return true;
   const names=files.filter(f=>video.test(f.name)).map(f=>f.name.normalize('NFKC').toUpperCase().replace(video,''));
   const roots=new Set(names);
   return names.some(name=>{
@@ -85,10 +93,10 @@ function numberedParts(list){
   let key;
   for(const f of list){
     if(subtitle.test(f.name)&&f.download!==false)return null;
-    if(!video.test(f.name))continue;
+    if(!video.test(f.name)){if(ambiguousVideo(f))return null;continue;}
     const m=f.name.match(/^([a-z0-9@_. -]*\d{2,9})([._ -])(0?[1-9]|1[0-2])([-_. ]C)?\.mp4$/i);
     if(!m){
-      if(!validSize(f.size)||f.size>32*1024**2||splitVideo([f]))return null;
+      if(!discardableClip(f))return null;
       continue;
     }
     const id=JSON.stringify([m[1],m[2],m[4]]);
@@ -101,9 +109,16 @@ function numberedParts(list){
   return parts.map(({f})=>f);
 }
 function completeSeries(list,files){
-  if(!splitVideo(list))return true;
+  if(!splitVideo(list)){
+    const remaining=list.filter(f=>video.test(f.name)&&!files.some(r=>(r.original||r.name)===f.name&&r.size===f.size));
+    return remaining.every(discardableClip);
+  }
   const parts=numberedParts(list);
   return !!parts&&parts.length===files.length&&parts.every((f,i)=>f.name===files[i].name&&f.size===files[i].size);
+}
+function discardableClip(f){
+  return validSize(f.size)&&f.size<=32*1024**2&&!splitVideo([f])&&
+    !/(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|[a-z]{2,12}[-_ ]*\d{2,9})(?![a-z0-9])/i.test(f.name);
 }
 function chooseFiles(list,expected){
   const videos=list.filter(f=>video.test(f.name));
@@ -112,6 +127,7 @@ function chooseFiles(list,expected){
   // for an unfinished main file or guess between equal-sized candidates.
   if(videos.some(f=>!Number.isSafeInteger(f.size)||f.size<=0))return [];
   videos.sort((a,b)=>b.size-a.size);
+  if(!videos.slice(1).every(discardableClip))return [];
   if(videos[0].size===videos[1].size||videos[0].download===false)return [];
   const subs=list.filter(f=>subtitle.test(f.name));
   const stem=videos[0].name.replace(video,'').toLowerCase();
@@ -219,6 +235,7 @@ async function job(p){
      (p.ed2k&&(!expected||list.length!==1||list[0].size!==expected.size||
         ![expected.name,'index.html'].includes(list[0].name))))
     return api({...p,op:'error',reason:'files'});
+  if(list.some(f=>!video.test(f.name)&&ambiguousVideo(f)))return api({...p,op:'error',reason:'multipart'});
   const candidates=list.map((f,i)=>({
     name:expected?expected.name:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download
   })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
@@ -310,6 +327,7 @@ async function job(p){
   }
 }
 const running=new Map();
+let stablePolls=0,lastQueue='';
 async function tick(){
   const p=await api({op:'poll',many:true,wait:true});
   const jobs=p.jobs||(p.h?[p]:[]);
@@ -321,7 +339,13 @@ async function tick(){
     running.set(item.h,work);
   }
   if(!running.size)log('Online | Waiting for NAS tasks');
-  return p.waited?(jobs.length?700:0):2000;
+  const identity=jobs.map(item=>item.h+':'+item.tid).join(',');
+  const stable=identity===lastQueue&&jobs.length&&jobs.every(item=>item.tid&&!item.action);
+  stablePolls=stable?Math.min(6,stablePolls+1):0;
+  lastQueue=identity;
+  if(!p.waited)return 2000;
+  if(!jobs.length)return 0;
+  return stablePolls<3?700:stablePolls<6?1200:2000;
 }
 async function run(){
   while(true){

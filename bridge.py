@@ -7,7 +7,7 @@ from socketserver import ThreadingMixIn
 from contextlib import contextmanager
 import copy
 from urllib.parse import unquote
-from thunder import Thunder, exchange
+from thunder import Thunder, exchange, WriterBusy
 import panel, secrets, hashlib, errno
 from urllib.parse import urlsplit, parse_qs
 from xml.etree import ElementTree
@@ -91,6 +91,7 @@ def write_nfo(tree,nfo):
 def split_hint(stem):
     import unicodedata
     s=unicodedata.normalize('NFKC',stem).upper()
+    if re.search(r'\d{2,}(?:[AB上下]|(?:PART|CD|DISC|DISK|VOL)\d+)(?:[._ -]|$)|\d{2,}[._ -]+(?:0|00|[1-9]\d)(?:[._ -]|$)',s):return True
     return bool(re.search(r'(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|'
                           r'\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)',s))
 
@@ -1642,7 +1643,7 @@ class Bridge:
             if not meta:meta=self.scrape(t)
             self.note(t,'检查入库位置和重复影片')
             try:
-                with self.thunder.writer:self.publish(t,video,meta)
+                with self.thunder.library_write():self.publish(t,video,meta)
             except Exception:
                 published=dest/'.bridge'
                 if t['mode']=='inbox' and not (published.is_file() and published.read_text()==t['h']):
@@ -1896,6 +1897,8 @@ class Bridge:
                 if phase=='waiting' and t['phase']=='queued':self.thunder.worker_signal.set()
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
+            except WriterBusy:
+                self.note(t,'等待当前迅雷回传完成后继续顺序写入')
             except Deferred as e:
                 prior=self.db.execute('SELECT attempt FROM deferred WHERE h=?',(t['h'],)).fetchone()
                 attempt=1+(prior[0] if prior else 0)

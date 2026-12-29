@@ -201,6 +201,11 @@ vm.runInNewContext(agent,sandbox);
  assert.equal(creates.length,3);assert.equal(new Set(creates).size,3);
  gates.forEach((release,i)=>release({id:String(31+i)}));
  await new Promise(resolve=>setImmediate(resolve));
+ sandbox.api=async p=>p.op==='poll'?{jobs:[{...jobs[0],tid:'31'}],waited:true}:{};
+ for(let i=0;i<6;i++)await sandbox.tick();
+ assert.equal(await sandbox.tick(),2000);
+ sandbox.api=async p=>({jobs:[],waited:true});
+ assert.equal(await sandbox.tick(),0);
  console.log('PASS three parallel creations and no re-submission while running');
  console.log('One task, resumed after interruption at 32 MiB, video + subtitle passed')
 })().catch(e=>{console.error(e);process.exitCode=1});

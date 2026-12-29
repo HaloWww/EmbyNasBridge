@@ -50,6 +50,15 @@ sandbox.api=async p=>{
    await sandbox.job(job);assert.equal(deleted,1);assert.equal(report,false);
    list.pop();
  }
+ for(const name of ['ABC-123A.mp4','ABC-123part2.mp4','ABC-123-13.mp4','ABC-123.mts','XYZ-456.mp4','ABC-123B.mp4']){
+   list.push({name,size:900,status:'done'});
+   await sandbox.job(job);assert.equal(deleted,1);assert.equal(report,false);
+   list.pop();
+ }
+ const pair=[{name:'ABC-123.mp4',size:2e9},{name:'XYZ-456.mp4',size:1e9}];
+ assert.equal(sandbox.chooseFiles(pair,null).length,0);
+ assert.equal(sandbox.completeSeries(pair,[pair[0]]),false);
+ assert.equal(sandbox.splitVideo([{name:'080826-101.mp4'}]),false);
  const realApi=sandbox.api;
  sandbox.api=async p=>{assert.equal(p.deleted,true);throw Error('lost acknowledgement')};
  await assert.rejects(sandbox.job(job),/lost acknowledgement/);
