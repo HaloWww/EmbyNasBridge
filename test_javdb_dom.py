@@ -26,7 +26,29 @@ const rows=['jqj-016','JQJ-016','JQJ-016-LTX-无水印'].map((name,i)=>
 list.innerHTML=rows.slice(0,2).join('');
 function addLtx(){list.insertAdjacentHTML('beforeend',rows[2])}
 if(test!=='late'&&test!=='empty')addLtx();
-if(test!=='collapsed')list.parentElement.hidden=false;
+if(test!=='collapsed'&&test!=='ed-hidden')list.parentElement.hidden=false;
+const file=(name,hash='a')=>'ed2k://|file|'+encodeURIComponent(name)+'|5368709123|'+hash.repeat(32)+'|/';
+const rawEd=file('JQJ-016.mp4 LTX'), normalized=file('JQJ-016-LTX.mp4');
+function addEd(uri=rawEd,label='JQJ-016.mp4 LTX'){
+  const wrapper=document.createElement('div');
+  wrapper.className='item';
+  wrapper.innerHTML='<div class="magnet-name"><a><span class="name"></span><span class="meta">5 GB</span></a></div>';
+  const anchor=wrapper.querySelector('a');
+  anchor.setAttribute('href',uri);
+  anchor.firstChild.textContent=label;
+  list.append(wrapper);
+  return anchor;
+}
+if(test.startsWith('ed-')){
+  // An ordinary file, a misleading row label and a different code must not win.
+  addEd(file('JQJ-016.mp4','d'),'JQJ-016.mp4');
+  addEd(file('JQJ-016.mp4','b'));
+  addEd(file('JQJ-016-LTX.mp4','c'),'JQJ-0169-LTX.mp4');
+  addEd(file('JQJ-0169-LTX.mp4','e'));
+  if(!['ed-late','ed-pending','ed-loading','ed-invalid'].includes(test))addEd(test==='ed-hidden'?encodeURIComponent(rawEd):rawEd);
+  if(test==='ed-duplicate')addEd(file('JQJ-016-LTX.mp4','A'));
+  if(test==='ed-many'||test==='ed-stale')addEd(file('JQJ-016-LTX-4K.mp4','f'),'JQJ-016-LTX-4K.mp4');
+}
 const posts=[], gets=[], queries=[], errors=[], values=new Map([['url',location.origin],['token','x'.repeat(32)]]);
 const GM_getValue=(k,fallback)=>values.has(k)?structuredClone(values.get(k)):fallback;
 const GM_deleteValue=k=>values.delete(k);
@@ -41,7 +63,7 @@ const setValue=tab=>(k,v)=>{
 const GM_registerMenuCommand=()=>{};
 let loadMovie,opened=0,closed=0;
 function GM_openInTab(url,opts){
-  if(!['gated','auto-read','auto-wrong'].includes(test)||opts.active!==false||
+  if(!['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong'].includes(test)||opts.active!==false||
      !url.startsWith('https://ltxlib.dpdns.org/movie/JQJ-016#bridge=')||opened++)
     throw Error('unexpected tab');
   setTimeout(()=>loadMovie(new URL(url)),50);
@@ -53,6 +75,15 @@ function GM_xmlhttpRequest(r){
     errors.push('unexpected cross-origin settings');
   if(r.method==='GET'){
     gets.push(r.url);
+    if(test.startsWith('lib-')||test==='ed-loading'){
+      if(test==='ed-loading')addEd();
+      const title=test==='lib-other'?'JQJ-0169':'JQJ-016';
+      const caption=test==='lib-download'?'复制 ED2K 并打开迅雷':'复制 ED2K';
+      const responseText='<h1>'+title+'</h1><div class="resource-acts"><button class="res-btn copy-btn">'+caption+'</button></div>';
+      return r.onload({status:200,finalUrl:r.url,responseText});
+    }
+    if(test==='ed-pending')addEd();
+    if(test.startsWith('ed-'))return r.onload({status:503,finalUrl:r.url,responseText:''});
     const href=magnet('a')+'&amp;dn=JQJ-016-LTX.mp4';
     let responseText='<h1>JQJ-016</h1>'+(test==='empty'?'':'<a href="'+href+'">JQJ-016</a>');
     if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)){
@@ -70,7 +101,14 @@ function GM_xmlhttpRequest(r){
     const items=[{code:'JQJ-016',link:magnet('e')}];
     return r.onload({status:200,finalUrl:r.url,responseText:JSON.stringify({items})});
   }
-  if(r.url===location.origin+'/add')posts.push(JSON.parse(r.data));
+  if(r.url===location.origin+'/add'){
+    posts.push(JSON.parse(r.data));
+    if(test==='ed-repaint')list.lastElementChild.remove();
+    if(test==='ed-conflict'){
+      list.lastElementChild.querySelector('a').setAttribute('href',file('JQJ-016-LTX.mp4','b'));
+      return r.onload({status:200,responseText:'{"conflict":true,"hits":[]}'});
+    }
+  }
   else if(r.url!==location.origin+'/status')errors.push('unexpected URL');
   r.onload({status:200,responseText:r.url.endsWith('/status')?'{"count":0,"ltx":false}':'{"phase":"queued"}'});
 }
@@ -97,6 +135,11 @@ function install(location, document, unsafeWindow, tab) {
       '<button class="copy-btn" title="添加到 aria2">添加到下载</button>'+
       '<button class="res-btn copy-btn" title="JQJ-016 [LTX模型破解]">复制 磁力</button></div></main>';
     const [code,download,copy]=doc.querySelectorAll('button');
+    if(test.startsWith('lib-')){
+      copy.innerText='复制 ED2K';
+      copy.removeAttribute('title');
+      if(test==='lib-attr')copy.dataset.link=encodeURIComponent(rawEd);
+    }
     if(test.startsWith('auto-')||test==='gated'){
       copy.removeAttribute('title');
       const related=doc.createElement('button');
@@ -107,6 +150,7 @@ function install(location, document, unsafeWindow, tab) {
     code.onclick=download.onclick=()=>errors.push('clicked unrelated control');
     copy.onclick=async()=>{
       copies++;
+      if(test.startsWith('lib-'))return setTimeout(()=>clipboard.writeText(test==='lib-wrong'?rawEd.replace('JQJ-016','JQJ-0169'):rawEd),20);
       if(test==='writeText')return setTimeout(()=>clipboard.writeText(magnet('b')),75);
       const payload=new Promise(resolve=>setTimeout(()=>resolve(new Blob([magnet('b')+(test==='auto-wrong'?'&dn=JQJ-0169':'')],{type:'text/plain'})),75));
       await clipboard.write([new ClipboardItem({'text/plain':payload})]);
@@ -121,11 +165,43 @@ function install(location, document, unsafeWindow, tab) {
   const actions=bar.children[2];
   const click=b=>b.onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   const send=()=>click(actions.firstElementChild);
-  if(actions.childElementCount!==1||!actions.textContent.includes('从 LTXLib 获取并发送'))
+  if(actions.childElementCount!==1||!actions.textContent.includes('自动发送 LTX 到虚拟机迅雷'))
     throw Error('ambiguous primary action');
   if(gets.length||posts.length||copies)throw Error('unexpected request on page load');
   if(test==='late')addLtx(); // Same tick, before MutationObserver delivery.
-  if(test==='empty'){
+  if(test.startsWith('lib-')){
+    await send();
+    const ok=['lib-copy','lib-attr'].includes(test);
+    const tab=ok||test==='lib-wrong';
+    if(gets.length!==1||queries.length||opened!==Number(tab)||opened!==closed||copies!==Number(tab&&test!=='lib-attr')||
+       posts.length!==Number(ok)||(ok&&(posts[0].src!=='LTX'||posts[0].ed2k!==normalized))||
+       errors.length||clipboard.writeText!==original.writeText||values.has('ltx:request'))
+      throw Error('wrong dynamic ED2K handling: '+opened+'/'+copies+'/'+posts.length+' / '+errors.join(', ')+' / '+bar.innerText);
+    document.body.dataset.result='pass';
+    return;
+  }else if(test.startsWith('ed-')){
+    if(test==='ed-late')addEd();
+    const btn=actions.firstElementChild;
+    if(test==='ed-row')await click(list.lastElementChild.querySelector('button'));
+    else await Promise.all([send(),click(btn)]);
+    if(test==='ed-many'||test==='ed-stale'){
+      const options=actions.querySelectorAll('button');
+      if(posts.length||options.length!==2||!options[1].title.includes('4K'))throw Error('expected ED2K choices');
+      if(test==='ed-stale')list.lastElementChild.querySelector('a').setAttribute('href',rawEd);
+      await click(options[1]);
+    }
+    const skip=['ed-stale','ed-invalid'].includes(test);
+    const chosen=test==='ed-many'?file('JQJ-016-LTX-4K.mp4','f'):normalized;
+    if(posts.length!==Number(!skip)||(!skip&&(posts[0].code!=='JQJ-016'||posts[0].src!=='LTX'||
+       posts[0].ed2k!==chosen||posts[0].magnet||posts[0].sizeBytes!==5368709123)))
+      throw Error('wrong ED2K submission: '+posts.length+' / '+bar.innerText);
+    if(test==='ed-repaint'&&!btn.textContent.includes('中转已接收'))throw Error('lost accepted status');
+    if(test==='ed-conflict'&&!btn.textContent.includes('资源已变化'))throw Error('stale resource conflict');
+    if(gets.length!==Number(['ed-pending','ed-loading','ed-invalid'].includes(test))||queries.length||opened||copies||errors.length)
+      throw Error('unexpected side effects: '+gets.length+' lookups; '+errors.join(', '));
+    document.body.dataset.result='pass';
+    return;
+  }else if(test==='empty'){
     await send();
     if(posts.length||!bar.textContent.includes('HTTP 200'))throw Error('expected empty lookup: '+bar.innerText);
     addLtx();
@@ -186,7 +262,9 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','IPX').replace('-016','-177')
         self.wfile.write(content.encode())
 
-cases=('/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
+cases=('/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
+       '/ed-loading','/ed-repaint','/ed-conflict','/lib-copy','/lib-attr','/lib-wrong','/lib-other','/lib-download',
+       '/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
        '/attached','/writeText','/readonly','/wrong-tab')
 with tempfile.TemporaryDirectory() as tmp,ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
     thread=threading.Thread(target=server.serve_forever,daemon=True)

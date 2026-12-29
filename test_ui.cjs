@@ -131,7 +131,7 @@ async function run(type){
   if(jq){
     const quick=active()[0];
     assert.equal(active().length,1);
-    assert.match(quick.textContent,/从 LTXLib 获取并发送/);
+    assert.match(quick.textContent,/自动发送 LTX 到虚拟机迅雷/);
     if(type==='jqrowlate')items.push(late);
     else if(late){
       await quick.onclick(event);

@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.12
+// @version      0.7.13
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -61,17 +61,23 @@ function namedMagnet(raw,match,label){
   if(id)return 'magnet:?xt=urn:btih:'+id;
 }
 // The NAS identifies an ED2K file by hash and size, even if two controls name it differently.
+function fileKey(uri){
+  const [,,,size,hash]=uri.split('|');
+  return hash.toLowerCase()+':'+size;
+}
 function addFile(files,uri){
   if(!uri)return;
-  const [,,name,size,hash]=uri.split('|');
-  const key=hash.toLowerCase()+':'+size;
-  if(!files.has(key))files.set(key,{uri,label:decodeURIComponent(name)});
+  const key=fileKey(uri);
+  if(!files.has(key))files.set(key,{uri,label:decodeURIComponent(uri.split('|')[2])});
 }
 function edFiles(root,match){
   const files=new Map();
-  for(const node of root.querySelectorAll('a[href^="ed2k:" i],a[href^="ed2k%3a" i],[data-ed2k],[data-clipboard-text^="ed2k" i]')){
-    const uri=ed2k(node.dataset.ed2k||node.dataset.clipboardText||node.getAttribute?.('href'),match);
-    addFile(files,uri);
+  const selector='a[href^="ed2k:" i],a[href^="ed2k%3a" i],[data-ed2k],[data-clipboard-text^="ed2k" i],'+
+    '.resource-acts [data-url],.resource-acts [data-link],.resource-acts [data-copy],.resource-acts textarea';
+  for(const node of root.querySelectorAll(selector)){
+    const data=node.dataset||{};
+    for(const raw of [data.ed2k,data.clipboardText,node.getAttribute?.('href'),data.url,data.link,data.copy,node.value])
+      addFile(files,ed2k(raw,match));
   }
   return files;
 }
@@ -86,7 +92,7 @@ function links(root) {
 }
 // Capture only the site's selected copy operation. Never read the OS clipboard.
 // LTXLib can pass a pending text/plain Blob to write() before the link exists.
-async function buttonMagnet(button,match,wait=4500,detailCode){
+async function buttonMagnet(button,match,wait=4500,detailCode,temporary=false){
   let finish,timer,settled=false,clicking=true,waitingBlob=false;
   const ready=new Promise(resolve=>{finish=resolve});
   const restore=[];
@@ -95,7 +101,9 @@ async function buttonMagnet(button,match,wait=4500,detailCode){
     const raw=text.trim();
     if(!/^(?:ed2k(?::|%3a)|magnet:\?)/i.test(raw))return false;
     const value=ed2k(raw,match)||namedMagnet(raw,match,clicking&&detailCode||button.title);
-    if(!value&&!clicking)return false;
+    // Never forward a failed automatic copy from our temporary tab to the OS.
+    // In a user's own tab, an unrelated async write still belongs to the user.
+    if(!value&&!clicking&&!temporary)return false;
     settled=true;
     finish(value);
     return true;
@@ -172,7 +180,13 @@ if(location.hostname==='ltxlib.dpdns.org'){
   }
   return;
 }
+function copyCaption(button){
+  const label=[button.innerText||button.textContent,button.title,button.getAttribute?.('aria-label')].filter(Boolean).join(' ');
+  if(button.form||button.closest?.('a[href]')||/下载|下載|迅雷|download|打开|開啟|open\b/i.test(label))return '';
+  return /复制|複製|copy/i.test(label)?label:'';
+}
 async function readMovie(key,req){
+  const temporary=initialHash==='#bridge='+key.slice('lookup:'.length);
   let result={error:'LTXLib 详情页未出现同番号的复制按钮或链接'};
   for(let i=0;i<60&&Date.now()<req.expires;i++){
     if(i)await sleep(100);
@@ -194,6 +208,7 @@ async function readMovie(key,req){
 
     const codePattern=codeMatch(req.code);
     const files=edFiles(page,codePattern);
+    if(files.size)return {rows:[...files.values()]};
     // The detail action may have no filename at all (IPX-177). Related cards
     // use a different button class and must never inherit the page's code.
     const detail=b=>b.matches?.('.resource-acts button.res-btn.copy-btn')&&
@@ -201,10 +216,9 @@ async function readMovie(key,req){
     const copies=[...page.querySelectorAll('.resource-acts button.copy-btn,button.copy-btn[title]')]
       .filter(b=>{
         if(b.matches&&!detail(b)&&!codePattern.test(b.title||''))return false;
-        const caption=[b.innerText,b.title,b.getAttribute?.('aria-label')].filter(Boolean).join(' ');
         // Only a dedicated copy control, never a protocol/download or form action.
-        if(b.disabled||b.form||b.closest?.('a[href]')||/下载|下載|迅雷|download|打开|開啟|open\b/i.test(caption))return false;
-        if(!/复制|複製|copy/i.test(caption))return false;
+        const caption=copyCaption(b);
+        if(b.disabled||!caption)return false;
         const named=codePattern.test(caption);
         const link=/磁力|magnet|ed2k|电驴|電驢/i.test(caption);
         return (named&&(link||/\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm)\b/i.test(caption)))||
@@ -217,7 +231,7 @@ async function readMovie(key,req){
         if(location.pathname!='/movie/'+req.code||!GM_getValue(key)||Date.now()>req.expires)return;
         try{
           const context=detail(button)?req.code:undefined;
-          const magnet=await buttonMagnet(button,codePattern,Math.min(5000,req.expires-Date.now()-250),context);
+          const magnet=await buttonMagnet(button,codePattern,Math.min(5000,req.expires-Date.now()-250),context,temporary);
           if(magnet?.startsWith('ed2k:'))addFile(files,magnet);
           // buttonMagnet already checked the original dn before stripping URL parameters.
           else if(magnet)found.set(magnet.toLowerCase(),{magnet,label:(codePattern.test(button.title)?button.title:req.code)+' · '+magnet.slice(-8)});
@@ -379,6 +393,11 @@ function directResult(r,code,url,probe=false){
   }
   if(files.size)return {rows:[...files.values()]};
   if(rows.length)return {rows};
+  // Some detail pages have a dedicated ED2K copy control but no linkPending
+  // field. A bare protocol mention in text or a recommendation is insufficient.
+  const edCopy=!!root.querySelector?.('.resource-acts button.copy-btn')&&
+    [...root.querySelectorAll('title,h1')].some(n=>match.test(n.textContent))&&
+    [...root.querySelectorAll('.resource-acts button.copy-btn')].some(b=>/ed2k|电驴|電驢/i.test(copyCaption(b)));
   const reason=records.pending?'详情数据只有资源状态，链接需要网页加载':
     matched?'ED2K 番号匹配，但文件扩展名或尾标未通过核对':
     checked?'ED2K 文件名与当前番号不符，未通过核对':
@@ -387,7 +406,7 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true};
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,pending:records.pending===true||edCopy};
 }
 function directRequest(url,options,parse){
   return new Promise(resolve=>{
@@ -458,12 +477,13 @@ async function pageLookup(code,open){
     tab?.close();
   }
 }
-async function resolveLtx(code){
+async function resolveLtx(code,preferLocal=false){
   const page=await pageLookup(code,false);
   if(page?.rows?.length||page?.missing)return page;
   const hit=await directLookup(code);
   if(!page&&hit.pending&&!hit.rows?.length){
     if(pageCode()!==code||availability()!=='available')return {error:'当前页面已变化，未提交任务'};
+    if(preferLocal&&pageLtxFiles().length)return hit;
     ltx.textContent='LTXLib 正在后台加载详情页，等待复制链接…';
     try{
       return await pageLookup(code,true)||{error:'LTXLib 临时页没有返回链接 · 未提交任务'};
@@ -480,7 +500,7 @@ async function lookup(code,web){
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
   if(!web&&prev?.expires>Date.now())return prev.hit;
-  const hit=web?await pageLookup(code,true):await resolveLtx(code);
+  const hit=web?await pageLookup(code,true):await resolveLtx(code,true);
   if(hit?.rows?.length)GM_setValue(cache,{hit,expires:Date.now()+60000});
   return hit||{error:'LTXLib 未返回结果'};
 }
@@ -558,16 +578,28 @@ function listResources(){
   }
   return rows;
 }
+// Re-read the list even before MutationObserver fires. Keep the row identity so a
+// choice cannot be sent after its href, edition or displayed filename changes.
+function pageLtxFiles(){
+  const files=new Map();
+  for(const item of listResources().values()){
+    if(item.src!=='LTX'||!item.uri)continue;
+    const key=fileKey(item.uri);
+    if(!files.has(key))files.set(key,item);
+  }
+  return [...files.values()];
+}
 let webFallback;
-function showThunder(rows){
+function showThunder(rows,source){
   const files=rows.map(row=>ed2k(row.uri,matchesCode));
   if(!files.length||files.some(uri=>!uri))throw Error('ED2K 文件名与番号不匹配');
-  clearActions();
-  ltx.textContent='LTXLib · ED2K（'+files.length+'）';
+  for(const b of [...actions.children]){b.remove();buttons.delete(b)}
+  ltx.textContent=source+' · 多条 LTX ED2K，请选择文件';
   files.forEach((uri,i)=>{
-    const suffix=files.length===1?'':' '+(i+1);
-    const remote=action('LTX',{uri},'发送到虚拟机迅雷'+suffix);
-    remote.title=decodeURIComponent(uri.split('|')[2]);
+    const [,,name,size]=uri.split('|');
+    const remote=action('LTX',{...rows[i],uri,source},
+      '发送文件 '+(i+1)+' · '+(Number(size)/2**30).toFixed(2)+' GiB');
+    remote.title=decodeURIComponent(name);
     actions.append(remote);
   });
 }
@@ -628,9 +660,17 @@ async function send(event,button,src,item){
       button.textContent='获取链接中…';
       const web=item?.web===true;
       const lookupStart=Date.now();
-      const hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
-      if(!current())return;
-      lookupMs=Date.now()-lookupStart;
+      let rows=web?[]:pageLtxFiles();
+      let hit;
+      if(!rows.length){
+        hit=await lookup(code,web).catch(()=>({error:web?'无法打开 LTXLib，请重试':'LTXLib 直连失败'}));
+        if(!current())return;
+        lookupMs=Date.now()-lookupStart;
+        // The list may have loaded while the lookup was pending. The explicit
+        // web retry and the read-only check always remain LTXLib-only.
+        if(!web)rows=pageLtxFiles();
+      }
+      if(rows.length)hit={rows,source:'JavDB 本页'};
       if(!hit.rows?.length){
         ltx.textContent='LTX：有版本 · '+(hit.error||'未取得链接');
         if(!web&&!hit.missing&&!webFallback?.isConnected){
@@ -640,30 +680,32 @@ async function send(event,button,src,item){
         }
         return;
       }
-      if(hit.rows[0].uri&&hit.rows.length>1){showThunder(hit.rows);return}
-      clearActions(button);
+      if(hit.rows[0].uri&&hit.rows.length>1){showThunder(hit.rows,hit.source||'LTXLib');return}
       button.textContent='发送中…';
       ltx.textContent='LTX：有版本 · '+(hit.source||'LTXLib')+(hit.rows[0].uri?' ED2K':' 磁力')+'（'+hit.rows.length+'）';
       const index=hit.rows.length===1?0:Number(prompt('选择资源序号\n'+hit.rows.map((x,i)=>(i+1)+' '+x.label).join('\n')))-1;
-      item=hit.rows[index];
-      if(!item)return;
+      if(!hit.rows[index])return;
+      item={...hit.rows[index],source:hit.source};
     }
     if(!current())return;
     const p=item.uri?{code,src,ed2k:ed2k(item.uri,matchesCode)}:
       {code,src,magnet:namedMagnet(item.magnet,src==='LTX'?matchesCode:null,item.label)};
     if(!p.ed2k&&!p.magnet)throw Error('链接未通过核对，请重新检查');
-    if(item.row)p.sizeBytes=rowSize(item.row);
+    if(p.ed2k)p.sizeBytes=Number(p.ed2k.split('|')[3]);
+    else if(item.row)p.sizeBytes=rowSize(item.row);
     let submitted=Date.now();
     let r=await api('/add',p,server);
-    if(!current())return;
+    // Once accepted, a list repaint must not turn success into a retry prompt.
+    // Still validate the original row before every additional submission.
     if(r.conflict){
+      if(!current())return;
       const upgrade=r.upgrade&&src==='LTX';
       const mode=prompt(code+' 已存在\n'+r.hits.map(x=>x.name).join('\n')+'\n输入 1 独立保留新版'+(upgrade?'，2 升级，收录后删除旧版':'')+'，取消则跳过');
       if((mode!=='1'&&!(upgrade&&mode==='2'))||!current())return;
       submitted=Date.now();
       r=await api('/add',{...p,mode:mode==='1'?'version':'upgrade'},server);
-      if(!current())return;
     }
+    if(!button.isConnected||pageCode()!==code)return;
     if(r.error){
       button.title=r.error;
       button.textContent='已有任务失败 · 请在中转面板重试';
@@ -671,12 +713,9 @@ async function send(event,button,src,item){
     }
     if(r.phase==='cancelled')throw Error('任务已取消');
     if(!r.phase)throw Error('中转未确认任务，请检查中转面板');
-    if(item.row){
-      clearActions(button);
-    }else if(item.uri){
-      clearActions(button);
-      ltx.textContent='LTXLib ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
-    }
+    clearActions(button);
+    if(item.uri&&src==='LTX')
+      ltx.textContent=(item.row?'JavDB 本页':item.source||'LTXLib')+' · LTX ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
     button.title=(lookupMs?'LTXLib 取链 '+lookupMs+' ms · ':'')+'NAS 应答耗时 '+(Date.now()-submitted)+' ms';
     button.textContent='中转已接收 · '+phaseText(r.phase);
     if(r.h&&!['done','skipped'].includes(r.phase)){
@@ -757,8 +796,8 @@ async function inspect(force=false){
     if(info===undefined)return;
     if(info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'){
-      const b=action('LTX',null,'从 LTXLib 获取并发送到虚拟机迅雷');
-      b.title='仅使用 LTXLib 的资源，必要时临时在后台加载详情页。磁力发送到 NAS，ED2K 同样直接发送到虚拟机迅雷。';
+      const b=action('LTX',null,'自动发送 LTX 到虚拟机迅雷');
+      b.title='优先将本页同番号的 LTX ED2K 发送到虚拟机迅雷，有多条时由你选择。没有匹配链接时再查 LTXLib。';
       actions.append(b);
     }
     manual();
