@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread, Lock, Event, BoundedSemaphore
 from socketserver import ThreadingMixIn
 from contextlib import contextmanager
-import copy
+import copy, datetime, tempfile, unicodedata
 from urllib.parse import unquote
 from thunder import Thunder, exchange, WriterBusy
 import panel, secrets, hashlib, errno
@@ -127,6 +127,133 @@ def code_of(s):
         raise Stop('番号格式无效')
     return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
 
+def page_cover(value):
+    # Page data is untrusted. Only fetch static cover paths, never arbitrary
+    # destinations, query parameters, redirect targets or embedded credentials.
+    if not isinstance(value,str) or len(value)>1100:return ''
+    if not re.fullmatch(r'https://(?:c[0-9]{1,2}\.jdbstatic\.com/covers|(?:(?:img|cdn)\.)?javdb\.com|pics\.dmm\.co\.jp|ltxlib\.dpdns\.org)/[A-Za-z0-9_./~-]+\.(?:jpe?g|png|webp)',value,re.I|re.ASCII):return ''
+    if any(part in ('','.','..') for part in urlsplit(value).path.split('/')[1:]):return ''
+    return value
+
+def clean_page(raw,code):
+    if not isinstance(raw,dict):return {}
+    def text(v,limit):
+        if not isinstance(v,str) or len(v)>limit*2:return ''
+        v=' '.join(unicodedata.normalize('NFKC',v).split())
+        if len(v)>limit or re.search(r'[\x00-\x1f\ud800-\udfff\ufffe\uffff]|(?:https?|magnet|ed2k):|<[^>]+>',v,re.I):return ''
+        return v
+    def category(v):
+        return '' if re.search(r'(?i)LTX|(?:^|\W)(?:4K|8K|UHD|2160P|4320P)(?:$|\W)',v) else v
+    result={}
+    for src in ('ltx','javdb'):
+        item=raw.get(src)
+        if not isinstance(item,dict):continue
+        try:
+            if code_of(item.get('code'))!=code:continue
+        except Stop:continue
+        info={'code':code}
+        title=text(item.get('title'),480)
+        prefix=re.match(r'^([A-Za-z0-9]{2,18}-(?:PPV-)?\d{2,9})\b',title,re.I)
+        if prefix:
+            if code_of(prefix[1].upper())!=code:continue
+            title=title[prefix.end():].lstrip(' -:|')
+        if title and not re.fullmatch(r'JavDB|LTX(?:Lib)?|加载中|影片详情|资源详情|破解版',title,re.I):info['title']=title
+        for k in ('plot','director','maker','label','series'):
+            v=text(item.get(k),1200 if k=='plot' else 100)
+            if k=='plot' and v and re.search(r'javdb|ltxlib|影片資料庫|影片数据库|番[號号]搜磁[鏈链]|管理你的成人影片|分享你的想法|manageyouradultvideos|searchmagnet',re.sub(r'\s','',v),re.I):continue
+            if k in ('label','series'):v=category(v)
+            if v:info[k]=v
+        for k in ('actors','genres'):
+            values=item.get(k)
+            if not isinstance(values,list):continue
+            names=[text(name,80) for name in values[:20]]
+            if k=='genres':names=[category(name) for name in names]
+            names=list(dict.fromkeys(filter(None,names)))
+            if names:info[k]=names
+        date=text(item.get('date'),10)
+        if re.fullmatch(r'(?:19|20)\d{2}-\d{2}-\d{2}',date):
+            try:info['date']=datetime.date.fromisoformat(date).isoformat()
+            except ValueError:pass
+        runtime=item.get('runtime')
+        if type(runtime)==int and 0<runtime<=1440:info['runtime']=runtime
+        cover=page_cover(item.get('cover'))
+        if cover:info['cover']=cover
+        if len(info)>1:result[src]=info
+    return result if len(json.dumps(result,ensure_ascii=False).encode())<=20000 else {}
+
+def page_fields(page):
+    # Fall back per field, not per site. Never use page tags to select a version.
+    fields={**page.get('javdb',{}),**page.get('ltx',{})}
+    for key in ('code','cover'):fields.pop(key,None)
+    covers=list(dict.fromkeys(page[s]['cover'] for s in ('ltx','javdb') if s in page and page[s].get('cover')))
+    return fields,covers
+
+def overlay_page(nfo,code,fields):
+    """Fill a partial page from scraper/cache results, retaining local-only tags."""
+    if not fields:return
+    tree=ElementTree.parse(nfo)
+    root=tree.getroot()
+    if root.findtext('id','').upper()!=code:raise Stop('元数据番号不符')
+    def put(tag,value):
+        if not value:return
+        node=root.find(tag)
+        if node is None:node=ElementTree.SubElement(root,tag)
+        node.text=str(value)
+    for k in ('plot','director','runtime','maker'):put(k,fields.get(k))
+    put('studio',fields.get('maker'))
+    if 'title' in fields:
+        for k in ('title','originaltitle'):put(k,code+' '+fields['title'])
+    if 'date' in fields:
+        for k in ('releasedate','premiered'):put(k,fields['date'])
+        put('year',fields['date'][:4])
+    if 'actors' in fields:
+        for node in root.findall('actor'):root.remove(node)
+        for name in fields['actors']:
+            actor=ElementTree.SubElement(root,'actor')
+            ElementTree.SubElement(actor,'name').text=name
+            ElementTree.SubElement(actor,'role').text='Actor'
+    if 'genres' in fields:
+        old=set(root.findall('genre'))
+        names={n.text for n in old}
+        for n in old:root.remove(n)
+        for n in root.findall('tag'):
+            if n.text in names and n.text not in ('4K','LTX'):root.remove(n)
+        for name in fields['genres']:ElementTree.SubElement(root,'genre').text=name
+    tags={n.text for n in root.findall('tag')}
+    for name in [fields.get('series') or fields.get('label'),*fields.get('genres',[])]:
+        if name and name not in tags:
+            ElementTree.SubElement(root,'tag').text=name
+            tags.add(name)
+    write_nfo(tree,nfo)
+
+def render_page(folder,code,page):
+    """Runs with the same isolated environment and artwork rules as scrape_cli."""
+    from scrape_cli import Movie, make_artwork, write_nfo as make_nfo
+    from PIL import Image
+    fields,covers=page_fields(clean_page(page,code))
+    if not fields.get('title') or not covers:return False
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        out=Path(tmp)
+        source=out/'cover'
+        for url in covers:
+            try:
+                with requests.get(url,stream=True,allow_redirects=False,timeout=(3,6)) as response:
+                    if response.status_code!=200 or int(response.headers.get('Content-Length',0))>16*2**20:continue
+                    with source.open('wb') as f:
+                        for chunk in response.iter_content(65536):
+                            if f.tell()+len(chunk)>16*2**20:raise ValueError('cover too large')
+                            f.write(chunk)
+                with Image.open(source,formats=('JPEG','PNG','WEBP')) as img:
+                    if min(img.size)<160 or img.width*img.height>32000000:continue
+                    img.verify()
+                make_artwork(source,out)
+            except (requests.RequestException,ValueError,OSError,Image.DecompressionBombError,SyntaxError):
+                continue
+            make_nfo(Movie(code=code,**fields),out/'movie.nfo')
+            for name in ART:(out/name).replace(folder/name)
+            return True
+    return False
+
 def terms_for(code):
     code=code_of(code)
     terms=[code.replace('-',sep) for sep in ('-','_',' ','')]
@@ -191,6 +318,9 @@ class Bridge:
         self.db=sqlite3.connect(self.state/'tasks.db',check_same_thread=False,isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS page_metadata(h TEXT PRIMARY KEY,code TEXT NOT NULL,payload TEXT NOT NULL)')
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS forget_page AFTER UPDATE OF phase ON tasks
+            WHEN NEW.phase IN ('done','cancelled') BEGIN DELETE FROM page_metadata WHERE h=NEW.h; END""")
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
@@ -575,6 +705,20 @@ class Bridge:
         if self.separate(t['h']):return self.lib/(t['code']+(' - LTX' if t['src']=='LTX' else ' - 4K'))
         return self.lib/(t['code']+(' - '+t['src']+'-'+t['h'][:10] if t['mode']=='version' else ''))
 
+    def store_page(self,h,code,raw):
+        page=clean_page(raw,code)
+        if page:
+            self.db.execute('INSERT OR REPLACE INTO page_metadata VALUES(?,?,?)',
+                            (h,code,json.dumps(page,ensure_ascii=False,separators=(',',':'))))
+        else:self.db.execute('DELETE FROM page_metadata WHERE h=?',(h,))
+
+    def load_page(self,h,code):
+        row=self.db.execute('SELECT payload FROM page_metadata WHERE h=? AND code=?',(h,code)).fetchone()
+        if row:
+            try:return clean_page(json.loads(row[0]),code)
+            except (ValueError,RecursionError):pass
+        return {}
+
     def enqueue(self,p):
         c=code_of(p['code'])
         ed=p.get('ed2k')
@@ -629,10 +773,12 @@ class Bridge:
                 self.thunder.retry(h)
                 self.db.execute('DELETE FROM replacements WHERE h=?',(h,))
                 self.db.execute('DELETE FROM coexist WHERE h=?',(h,))
+                self.store_page(h,c,p.get('page'))
                 self.db.execute("UPDATE tasks SET mode=?,phase=?,error='' WHERE h=? AND phase='cancelled'",(mode,phase,h))
             else:
                 # Preserve the route and estimate for policy-skipped downloads, too.
                 self.thunder.assign(h,ed,estimate)
+                self.store_page(h,c,p.get('page'))
                 self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,'')",(h,c,p['src'],mode,phase))
         return dict(h=h,phase=phase)
 
@@ -898,17 +1044,35 @@ class Bridge:
         if (d/'ready').is_file() and (d/'ready').read_bytes()==t['src'].encode() and valid(d):
             self.note(t,'复用已完成的刮削结果')
             return d
+        page=self.load_page(t['h'],code)
+        fields,covers=page_fields(page)
         if days and valid(cache) and cache.stat().st_mtime>=time.time()-days*86400:
             self.note(t,'命中元数据缓存')
             self.cache_hits+=1
             self.last_scrape=code+' · 复用缓存'
+            if fields:
+                for name in ART:shutil.copyfile(cache/name,d/name)
+                overlay_page(d/'movie.nfo',code,fields)
+                (d/'ready').write_bytes(t['src'].encode())
+                return d
             return cache
         cfg=d/'empty.toml'
         cfg.write_text('')
         child={k:env[k] for k in ('PATH','LANG','VIRTUAL_ENV') if k in env}
         child.update(TMPDIR=str(self.tmp),HOME=str(d),BRIDGE_BADGE=t['src'],
                      PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
-        for private in (False,True):
+        rendered=private=False
+        if fields.get('title') and (fields.get('actors') or fields.get('date')) and covers:
+            self.note(t,'使用随任务发送的网页资料，正在获取封面')
+            try:
+                proc=subprocess.run([sys.executable,str(HOME/'bridge.py'),'--render-page'],
+                    input=json.dumps([code,page]).encode(),cwd=d,env=child,timeout=22,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                rendered=proc.returncode==0 and valid(d)
+            except subprocess.TimeoutExpired:pass
+            if not rendered:self.note(t,'网页封面不可用，改用原有刮削流程补齐')
+        elif page:self.note(t,'网页资料不完整，继续刮削补齐')
+        for private in (() if rendered else (False,True)):
             if private:
                 if not env.get('JAVDB_COOKIE'):raise Deferred('需要登录或页面不可用')
                 try:child['JAVDB_COOKIE']=panel.cookie_header(env['JAVDB_COOKIE'])
@@ -931,8 +1095,12 @@ class Bridge:
                 if '封面' in reason or 'image' in reason.lower():raise Deferred('封面获取或处理失败')
                 raise Deferred('刮削器执行失败，未确认是登录问题')
         if not valid(d):raise Stop('刮削结果不完整或番号不符')
+        if not rendered and fields:overlay_page(d/'movie.nfo',code,fields)
         (d/'ready').write_bytes(t['src'].encode())
-        self.last_scrape=code+(' · 登录后成功' if private else ' · 公开页面成功')
+        if rendered:
+            self.last_scrape=code+' · 使用网页资料'
+            self.note(t,'已使用随任务发送的网页资料，跳过在线搜索和详情页')
+        else:self.last_scrape=code+(' · 登录后成功' if private else ' · 公开页面成功')
         if days:
             try:
                 root.mkdir(exist_ok=True,mode=0o700)
@@ -2158,6 +2326,9 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 if __name__=='__main__':
+    if sys.argv[1:]==['--render-page']:
+        code,page=json.load(sys.stdin)
+        sys.exit(0 if render_page(Path.cwd(),code_of(code),page) else 1)
     if len(env['TOKEN'])<32 or not all(env[k] for k in ('EMBY','EMBY_KEY','EMBY_LIBRARY')):
         sys.exit('请填写独立密钥和配置')
     BUILD=hashlib.sha256(b''.join((HOME/n).read_bytes() for n in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py'))).hexdigest()

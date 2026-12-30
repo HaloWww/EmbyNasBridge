@@ -1,0 +1,180 @@
+"""Isolated page-to-NFO regression tests. Only generated images and local files."""
+import io
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree
+
+from PIL import Image
+import bridge
+
+CODE='TEST-123'
+LTX='https://ltxlib.dpdns.org/img/poster.jpg'
+JDB='https://c0.jdbstatic.com/covers/a/poster.jpg'
+PAGE=dict(ltx=dict(code=CODE,title='Title A',actors=['Actor A'],cover=LTX,genres=['A','4K','LTX破解']),
+          javdb=dict(code=CODE,title='Title B',actors=['Actor B'],date='2024-02-29',runtime=96,cover=JDB))
+
+
+class Response:
+    def __init__(self,status=200,content=None):
+        self.status_code=status
+        self.headers={}
+        self.data=io.BytesIO()
+        if content is None:Image.new('RGB',(640,320),'white').save(self.data,'JPEG')
+        else:self.data.write(content)
+    def __enter__(self):return self
+    def __exit__(self,*args):self.data.close()
+    def iter_content(self,n):yield self.data.getvalue()
+
+
+class PageTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        config=dict(EMBY='http://127.0.0.1',EMBY_KEY='fake',EMBY_LIBRARY='/movies',EMBY_FOLDER_ID='1234',
+                    ALLOW_SHARED_DEVICE='yes',TOKEN='x'*32,RESERVE_GIB='0',SSD_RESERVE_GIB='0',
+                    JAVDB_COOKIE='session=private',CACHE_DAYS='30')
+        for key in ('STATE','SSD','STAGE','LIBRARY','SCRATCH'):
+            path=self.root/key
+            path.mkdir()
+            config[key]=str(path)
+        env=patch.dict(os.environ,config)
+        env.start()
+        self.addCleanup(env.stop)
+        deny=patch('requests.sessions.Session.request',side_effect=AssertionError('external request'))
+        deny.start()
+        self.addCleanup(deny.stop)
+        self.b=self.connect()
+        self.payload=dict(code=CODE,magnet='magnet:?xt=urn:btih:'+'1'*40,src='LTX',page=PAGE)
+
+    def connect(self):
+        b=bridge.Bridge()
+        b.thunder.key='k'*64
+        b.candidates=lambda c:{}
+        self.addCleanup(b.lock.close)
+        self.addCleanup(b.db.close)
+        self.addCleanup(b.e.close)
+        return b
+
+    def submit(self):
+        h=self.b.enqueue(self.payload)['h']
+        return dict(self.b.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone())
+
+    def test_persist_duplicate_cancel_and_done(self):
+        task=self.submit()
+        h=task['h']
+        self.b.lock.close()
+        self.b.db.close()
+        self.b=self.connect()
+        self.payload['page']={'javdb':PAGE['javdb']}
+        self.assertEqual(self.submit()['h'],h)
+        self.assertEqual(self.b.load_page(h,CODE)['ltx']['title'],'Title A')
+        self.assertEqual(self.b.load_page(h,'TEST-124'),{})
+        self.b.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(h,))
+        self.assertFalse(self.b.load_page(h,CODE))
+        self.assertEqual(self.submit()['phase'],'queued')
+        self.assertEqual(self.b.load_page(h,CODE),self.payload['page'])
+        self.b.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(h,))
+        self.assertFalse(self.b.load_page(h,CODE))
+
+    def test_validation(self):
+        plots=bridge.clean_page(dict(ltx=dict(code=CODE,plot='LTXLib 影片資料庫'),
+                                     javdb=dict(code=CODE,plot='Original synopsis')),CODE)
+        self.assertEqual(bridge.page_fields(plots)[0]['plot'],'Original synopsis')
+        bad=dict(code=CODE,title='TEST-124 Wrong',maker='producer')
+        self.assertEqual(bridge.clean_page({'ltx':bad,'javdb':PAGE['javdb']},CODE),{'javdb':PAGE['javdb']})
+        for item in (None,{},[],{'code':'TEST-1234','title':'wrong'},dict(code=CODE,actors=[{},None],
+                plot='<html>bad</html>',date='2024-02-30',runtime=True,cookie='private',director='\ud800',
+                label='4K',series='ltx',genres=['LTX破解','4K','UHD'],title='https://example.org')):
+            self.assertEqual(bridge.clean_page({'ltx':item},CODE),{})
+        for url in ('http://127.0.0.1/a.jpg',LTX+'?token=1',LTX+'/../a.jpg',LTX.replace('org/','org.evil/'),
+                    JDB.replace('c0.','admin@c0.'),JDB.replace('/covers/','/private/'),LTX+'#x.jpg'):
+            self.assertFalse(bridge.page_cover(url))
+        self.assertEqual(bridge.clean_page({'ltx':dict(code='FC2-PPV-123456',title='Test')},'FC2-123456')
+                         ['ltx']['title'],'Test')
+
+    def test_artwork_priority_dedup_and_redirect(self):
+        with patch('bridge.requests.get',side_effect=[Response(302),Response()]) as get:
+            self.assertTrue(bridge.render_page(self.root,CODE,PAGE))
+            self.assertEqual([c.args[0] for c in get.call_args_list],[LTX,JDB])
+            for c in get.call_args_list:
+                self.assertFalse(c.kwargs['allow_redirects'])
+                self.assertNotIn('cookies',c.kwargs)
+        with patch('bridge.requests.get',return_value=Response(content=b'not an image')) as get:
+            self.assertFalse(bridge.render_page(self.root,CODE,dict(PAGE,ltx=dict(PAGE['ltx'],cover=JDB))))
+            get.assert_called_once()
+        large=Response()
+        large.headers['Content-Length']=str(17*2**20)
+        with patch('bridge.requests.get',return_value=large):
+            self.assertFalse(bridge.render_page(self.root,CODE,dict(ltx=PAGE['ltx'])))
+
+    def test_real_renderer_skip_search_retry_and_cache(self):
+        # The child runs the deployed entrypoint. Intercept HTTP in that child
+        # before imports, without exposing a network server or a real cookie.
+        task=self.submit()
+        (self.root/'sitecustomize.py').write_text("""
+import os,requests,io
+from PIL import Image
+from pathlib import Path
+def fixture(session,method,url,**kw):
+    assert 'JAVDB_COOKIE' not in os.environ
+    assert method.upper()=='GET' and url=="""+repr(LTX)+"""
+    Path('once').touch(exist_ok=False)
+    img=io.BytesIO()
+    Image.new('RGB',(640,320),'white').save(img,'JPEG')
+    r=requests.Response()
+    r.status_code=200
+    r._content=img.getvalue()
+    r._content_consumed=True
+    return r
+requests.sessions.Session.request=fixture
+""")
+        paths=[str(self.root),*(str(Path(p).resolve()) for p in os.environ.get('PYTHONPATH','').split(os.pathsep))]
+        with patch.dict(os.environ,PYTHONPATH=os.pathsep.join(paths)):
+            d=self.b.scrape(task)
+        self.assertTrue((d/'once').exists())
+        self.assertIn('网页资料',self.b.last_scrape)
+        meta=ElementTree.parse(d/'movie.nfo')
+        self.assertEqual(meta.findtext('title'),CODE+' Title A')
+        self.assertEqual(meta.findtext('actor/name'),'Actor A')
+        self.assertEqual(meta.findtext('premiered'),'2024-02-29')
+        self.assertEqual(meta.findtext('runtime'),'96')
+        self.assertEqual([n.text for n in meta.findall('tag')],['A'])
+        self.assertNotEqual((d/'thumb.jpg').read_bytes(),(d/'fanart.jpg').read_bytes())
+        with patch('bridge.subprocess.run',side_effect=AssertionError('repeated scrape')):
+            self.assertEqual(self.b.scrape(task),d)
+            (d/'ready').unlink()
+            self.b.store_page(task['h'],CODE,{'ltx':dict(code=CODE,title='New title')})
+            self.assertEqual(self.b.scrape(task),d)
+            self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
+            self.assertEqual(self.b.cache_hits,1)
+
+    def test_incomplete_and_failed_cover_keep_existing_flow(self):
+        self.payload['src']='JavDB'
+        task=self.submit()
+        def fallback(cmd,**kw):
+            self.assertEqual(kw['env']['BRIDGE_BADGE'],'JavDB')
+            if '--render-page' in cmd:raise subprocess.TimeoutExpired(cmd,22)
+            self.assertTrue(cmd[1].endswith('scrape_cli.py'))
+            for name in bridge.ART[1:]:(kw['cwd']/name).write_bytes(b'test')
+            (kw['cwd']/'movie.nfo').write_text('<movie><id>TEST-123</id><title>old</title><actor><name>B</name></actor><studio>S</studio></movie>')
+            return subprocess.CompletedProcess(cmd,0)
+        with patch.dict(os.environ,CACHE_DAYS='0'),patch('bridge.subprocess.run',side_effect=fallback) as run:
+            d=self.b.scrape(task)
+            self.assertEqual(run.call_count,2)
+            meta=ElementTree.parse(d/'movie.nfo')
+            self.assertEqual(meta.findtext('title'),CODE+' Title A')
+            self.assertEqual(meta.findtext('actor/name'),'Actor A')
+            self.assertEqual(meta.findtext('studio'),'S')
+            (d/'ready').unlink()
+            self.b.store_page(task['h'],CODE,{'ltx':dict(code=CODE,title='Partial')})
+            self.b.scrape(task)
+            self.assertEqual(run.call_count,3)
+            self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' Partial')
+
+
+if __name__=='__main__':unittest.main()

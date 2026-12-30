@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.18
+// @version      0.7.19
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -24,6 +24,7 @@ const initialHash=location.hash;
 if(document.readyState==='loading')
   await new Promise(resolve=>document.addEventListener('DOMContentLoaded',resolve,{once:true}));
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let readingMovie=false;
 function ed2k(raw,match){
   if(typeof raw!=='string'||raw.length>4096)return;
   try{
@@ -176,29 +177,29 @@ async function buttonMagnet(button,match,wait=4500,detailCode,temporary=false,di
   }
 }
 if(location.hostname==='ltxlib.dpdns.org'){
-  let active=false;
   async function answer(id){
-    if(active||typeof id!=='string'||!/^[0-9a-f-]{36}$/.test(id))return;
+    if(readingMovie||typeof id!=='string'||!/^[0-9a-f-]{36}$/.test(id))return;
     const key='lookup:'+id,req=GM_getValue(key);
     if(!req||req.accepted||req.result||!(req.expires>Date.now())||
        location.pathname!=='/movie/'+req.code)return;
-    active=true;
+    readingMovie=true;
     try{
       GM_setValue(key,{...req,accepted:true});
       const result=await readMovie(key,req).catch(()=>({error:'LTXLib 详情页读取失败，请重新核对'}));
       if(result&&GM_getValue(key)&&req.expires>Date.now()&&location.pathname==='/movie/'+req.code)
-        GM_setValue(key,{...req,result});
-    }finally{active=false}
+        GM_setValue(key,{...req,result:attachInfo(result,pageInfo(document,req.code,'ltx'))});
+    }finally{readingMovie=false}
   }
   const id=initialHash.match(/^#bridge=([0-9a-f-]{36})$/)?.[1];
-  if(id)await answer(id);
+  if(id){await answer(id);return}
   else if(typeof GM_addValueChangeListener==='function'){
     GM_addValueChangeListener('ltx:request',(_key,_old,id,remote)=>{
       if(remote)answer(id).catch(()=>{});
     });
   }
-  return;
+  if(!/^\/movie\/[A-Z0-9]{2,18}(-[A-Z0-9]{1,12}){1,3}$/.test(location.pathname)||!document.createElement)return;
 }
+const onLtx=location.hostname==='ltxlib.dpdns.org';
 function copyCaption(button){
   const label=[button.innerText||button.textContent,button.title,button.getAttribute?.('aria-label')].filter(Boolean).join(' ');
   if(button.form||button.closest?.('a[href]')||/下载|下載|迅雷|download|打开|開啟|open\b/i.test(label))return '';
@@ -325,7 +326,7 @@ GM_registerMenuCommand('任务状态 / 重试',async()=>{
     if(Number.isInteger(i)&&i>0&&rows[i-1]?.error)await api('/retry',{h:rows[i-1].h},target);
   }catch(e){alert(e.message)}
 });
-const cacheKey=code=>'ltxlib:0717:'+code;
+const cacheKey=code=>'ltxlib:0719:'+code;
 // Read only complete URI literals. Never evaluate a remote script or fetch its dependencies.
 function embeddedFiles(text,match,files){
   if(!text||text.length>4000000||!/ed2k/i.test(text))return;
@@ -338,7 +339,121 @@ function embeddedFiles(text,match,files){
 }
 // LTXLib embeds initial movie records as JSON, sometimes with pending links.
 // Bind a hash-only magnet to a matching item, never to an adjacent search hit.
-function movieRecords(data,code){
+// Copy a small, code-bound set of public fields. Never send HTML, scripts,
+// comments, download URLs, cookies or account information with the metadata.
+function pageInfo(root,code,source,record=null,linkedData){
+  try{
+    if(!root||!code)return;
+    const ltx=source==='ltx',match=codeMatch(code);
+    const clean=(v,max=240)=>{
+      if(typeof v!=='string')return '';
+      const s=v.normalize('NFKC').replace(/\s+/g,' ').trim();
+      return !s||/(?:https?:|ed2k:|magnet:|<[^>]+>)/i.test(s)?'':s.slice(0,max).replace(/[\uD800-\uDBFF]$/,'');
+    };
+    const list=v=>[...new Set((Array.isArray(v)?v:typeof v==='string'?v.split(/[,，、|/]/):[v])
+      .map(x=>clean(typeof x==='string'?x:x?.name,80)).filter(Boolean))].slice(0,20);
+    const q=s=>root.querySelector?.(s);
+    const txt=n=>n?.innerText||n?.textContent||'';
+    const meta=name=>q('meta[property="'+name+'"],meta[name="'+name+'"]')?.getAttribute?.('content');
+    const id=v=>String(v||'').normalize('NFKC').trim().toUpperCase().replace(/[-_ .]/g,'').replace(/^FC2PPV/,'FC2');
+    let item=record;
+    if(ltx&&!item){
+      const init=q('script#__LTX_INIT__')?.textContent;
+      if(init&&init.length<4000000)try{
+        const data=JSON.parse(init);
+        if(!data.code||id(data.code)===id(code))item=(data.firstPage?.items||data.items)?.find?.(x=>id(x?.code)===id(code));
+      }catch{}
+    }
+    if(item&&id(item.code)!==id(code))return;
+    const structured=item?.metadata||item?.meta||item?.movie||{};
+    if(structured.code&&id(structured.code)!==id(code))return;
+    const panel=q('.video-meta-panel');
+    const heading=ltx?Array.from(root.querySelectorAll?.('main h1, main h2, .movie-title, h1, .detail-title')||[],txt).find(s=>match.test(s)):
+      txt(q('h2.title .current-title')||q('h2.title, .video-detail .title, h1.title'));
+    const pageTitle=meta('og:title')||txt(q('title'))||root.title;
+    if(ltx&&!item&&!match.test(heading)&&!match.test(pageTitle))return;
+    if(!ltx&&id(txt(panel?.querySelector?.('.first-block .value')))!==id(code))return;
+    let ld={};
+    for(const script of linkedData||root.querySelectorAll?.('script[type="application/ld+json"]')||[]){
+      if(!script.textContent||script.textContent.length>200000)continue;
+      try{
+        const data=JSON.parse(script.textContent);
+        const entries=Array.isArray(data)?data:(data?.['@graph']||[data]);
+        const entry=entries.find(o=>['VideoObject','Movie'].includes(o?.['@type'])&&
+          (match.test(o.name)||id(o.identifier)===id(code)));
+        if(entry){ld=entry;break}
+      }catch{}
+    }
+    const fields=Object.create(null);
+    for(const row of panel?.querySelectorAll?.('.panel-block')||[]){
+      const key=clean(txt(row.querySelector?.('strong'))).replace(/[:：\s]/g,'').toLowerCase();
+      const value=row.querySelector?.('.value');
+      if(!key||!value)continue;
+      fields[key]={text:txt(value),names:Array.from(value.querySelectorAll?.('a')||[],n=>txt(n))};
+    }
+    const field=(...keys)=>keys.map(k=>fields[k]).find(Boolean)||{};
+    const value=(...keys)=>keys.flatMap(k=>[structured[k],item?.[k]]).find(v=>v&&(!Array.isArray(v)||v.length));
+    const names=(v,f)=>list(v||(f.names?.length?f.names:f.text));
+    const single=(v,f)=>list(v)[0]||clean(f.names?.[0]||f.text,100);
+    const result={code};
+    for(const candidate of [value('title','movieTitle','originalTitle','titleJa'),heading,ld.name,
+      match.test(pageTitle)?pageTitle:null,value('name')]){
+      const title=clean(candidate,480).replace(/\s*[-|｜]\s*(?:JavDB|LTX(?:Lib)?)\b.*$/i,'')
+        .replace(match,' ').trim().replace(/^[-:·|｜\s]+/,'');
+      if(title&&!/^(?:JavDB|LTX(?:Lib)?|详情|影片详情|加载中|复制磁力|磁力链接|资源详情|无码破解|破解版)$|\.(?:mkv|mp4|avi|ts|wmv|zip|torrent)(?:\s+LTX)?$/i.test(title)){
+        result.title=title;break;
+      }
+    }
+    result.actors=names(value('actors','actresses','cast','actor','stars')||ld.actor,field('演員','演员','出演者','actor','cast'));
+    result.genres=names(value('genres','tags','categories','genre')||ld.genre,field('類別','类别','ジャンル','genre','category'));
+    result.maker=single(value('maker','studio','producer'),field('片商','製作商','メーカー','maker','studio'));
+    result.label=single(value('label'),field('發行','发行','レーベル','label'));
+    result.series=single(value('series'),field('系列','シリーズ','series'));
+    result.director=single(value('director','directors')||ld.director,field('導演','导演','監督','director'));
+    result.plot=clean(value('plot','description','summary','intro')||txt(q('.video-description, .movie-description, .plot, #description'))||
+      ld.description||meta('description')||meta('og:description'),1200);
+    const date=String(value('releaseDate','release_date','date','releasedAt')||field('日期','發行日期','发行日期','発売日','date').text||ld.datePublished||'').match(/((?:19|20)\d\d)[-/.年](\d{1,2})[-/.月](\d{1,2})/);
+    if(date)result.date=date[1]+'-'+date[2].padStart(2,'0')+'-'+date[3].padStart(2,'0');
+    const time=String(value('runtime','duration','durationMinutes')||field('時長','时长','収録時間','runtime','duration').text||'').match(/^(\d{1,4})(?:\s*(?:分|min)|$)/i);
+    if(time&&Number(time[1])>0&&Number(time[1])<=1440)result.runtime=Number(time[1]);
+    const cover=q(ltx?'.movie-cover img, img.movie-cover, .detail-cover img, img.cover, .movie-poster img, img.poster':'img.video-cover, .column-video-cover img, a.bigImage img');
+    const image=value('coverUrl','cover_url','cover','posterUrl','poster','image')||ld.image||ld.thumbnailUrl;
+    const pic=Array.isArray(image)?image[0]:image;
+    for(const link of [cover?.getAttribute?.('data-original'),cover?.getAttribute?.('data-large'),pic?.url||pic,cover?.getAttribute?.('data-src'),cover?.getAttribute?.('src'),meta('og:image'),meta('twitter:image')]){
+      if(typeof link!=='string'||!link.trim()||link.length>1100)continue;
+      try{
+        const url=new URL(link,ltx?'https://ltxlib.dpdns.org/movie/'+code:'https://javdb.com/');
+        if(url.protocol!=='https:'||url.username||url.password||url.port||!/\.(jpe?g|png|webp)$/i.test(url.pathname))continue;
+        if(!/^(?:c[0-9]{1,2}\.jdbstatic\.com|(?:img|cdn)\.javdb\.com|javdb\.com|pics\.dmm\.co\.jp|ltxlib\.dpdns\.org)$/.test(url.hostname))continue;
+        result.cover=url.origin+url.pathname;break;
+      }catch{}
+    }
+    for(const k of Object.keys(result))if(!result[k]||!result[k].length&&Array.isArray(result[k]))delete result[k];
+    if(Object.keys(result).length>1)return result;
+  }catch{ /* Optional metadata must never prevent sending the selected link. */ }
+}
+function attachInfo(hit,meta){
+  if(meta)hit.metadata={...meta,...hit.metadata};
+  return hit;
+}
+function withPageInfo(p,ltxMeta,code){
+  try{
+    const javdb=!onLtx?pageInfo(document,code,'javdb'):undefined;
+    const cached=GM_getValue(cacheKey(code));
+    const sources=[cached?.expires>Date.now()?cached.hit:null,discovery?.expires>Date.now()?discovery.hit:null,
+      verified?.expires>Date.now()?verified.hit:null,{metadata:ltxMeta}];
+    let ltx;
+    for(const hit of sources)if(hit?.metadata?.code===code)ltx={...ltx,...hit.metadata};
+    if(!ltx&&!javdb)return;
+    const info={ltx,javdb};
+    const encoder=new TextEncoder();
+    for(const part of [null,javdb,ltx]){
+      if(part)delete part.plot;
+      if(encoder.encode(JSON.stringify(info)).length<=20000){p.page=info;break}
+    }
+  }catch{}
+}
+function movieRecords(data,code,root={},linkedData){
   if(!data||typeof data!=='object'||(data.mode&&data.mode!=='movie')||
      (data.code&&data.code!==code))return {};
   const items=data.firstPage?.items??data.items;
@@ -348,9 +463,10 @@ function movieRecords(data,code){
   if(exact&&!items.length&&data.firstPage?.total===0&&counts?.all===0)
     return {missing:true,error:'LTXLib：没有对应资源'};
   const match=codeMatch(code),magnets=new Map(),files=new Map();
-  let pending=false,found=false,listed=false;
+  let pending=false,found=false,listed=false,metadata;
   for(const item of items){
     if(item?.code!==code)continue;
+    metadata=metadata||pageInfo(root,code,'ltx',item,linkedData);
     found=true;
     // Gated movie pages can confirm a release without including its address.
     // Counts alone can describe another movie, or an entry still awaiting release.
@@ -369,8 +485,8 @@ function movieRecords(data,code){
       else addFile(files,ed2k(raw,match));
     }
   }
-  if(magnets.size||files.size)return {rows:[...(magnets.size?magnets:files).values()]};
-  return {listed,pending,query:found&&pending&&data.gated===false&&exact};
+  if(magnets.size||files.size)return {rows:[...(magnets.size?magnets:files).values()],metadata};
+  return {listed,pending,metadata,query:found&&pending&&data.gated===false&&exact};
 }
 function directResult(r,code,url,probe=false){
   const raw=r.responseText||'';
@@ -387,6 +503,7 @@ function directResult(r,code,url,probe=false){
   t.innerHTML=r.responseText;
   const root=t.content;
   const scripts=[...root.querySelectorAll('script,style,noscript')];
+  const linkedData=scripts.filter(n=>n.tagName==='SCRIPT'&&n.type==='application/ld+json');
   for(const node of scripts)node.remove();
   if(root.querySelector?.('input[type=password]'))return {error:'LTXLib 返回登录页（HTTP 200）'};
   const text=root.textContent.normalize('NFKC').replace(/\s/g,'').toUpperCase();
@@ -398,12 +515,13 @@ function directResult(r,code,url,probe=false){
   const init=scripts.find(n=>n.tagName==='SCRIPT'&&n.id==='__LTX_INIT__');
   const payload=init?.textContent||(/^\s*\{/.test(raw)?raw:'');
   if(payload&&payload.length<=4000000){
-    try{records=movieRecords(JSON.parse(payload),code)}catch{}
+    try{records=movieRecords(JSON.parse(payload),code,root,linkedData)}catch{}
     if(records.rows||records.missing)return records;
   }
   const magnets=links(root);
+  const metadata=records.metadata||pageInfo(root,code,'ltx',null,linkedData);
   const rows=magnets.filter(x=>namedMagnet(x.magnet,match,x.label));
-  if(!probe&&rows.length)return {rows};
+  if(!probe&&rows.length)return {rows,metadata};
   // Report how far validation got without logging filenames or URLs.
   let checked=false,matched=false;
   const fileMatch={test(name){
@@ -421,8 +539,8 @@ function directResult(r,code,url,probe=false){
         embeddedFiles(value,fileMatch,files);
     }
   }
-  if(files.size)return {rows:[...files.values()]};
-  if(rows.length)return {rows};
+  if(files.size)return {rows:[...files.values()],metadata};
+  if(rows.length)return {rows,metadata};
   // Some detail pages have a dedicated copy control but no linkPending
   // field. A bare protocol mention in text or a recommendation is insufficient.
   const detailCopy=!!root.querySelector?.('.resource-acts button.copy-btn')&&
@@ -436,7 +554,7 @@ function directResult(r,code,url,probe=false){
     root.querySelector?.('.resource-acts,.copy-btn')?'有复制控件，但响应中没有可读取的链接':
     /ed2k/i.test(raw)?'响应提到 ED2K，但未检测到地址，可能需要动态加载':
     '响应未包含可核对的链接，可能需要动态加载';
-  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,
+  return {error:'LTXLib HTTP 200：'+reason+' · 未提交任务',query:records.query,metadata,
     listed:(records.listed&&records.pending)||detailCopy,pending:records.pending===true||detailCopy};
 }
 function directRequest(url,options,parse){
@@ -466,7 +584,7 @@ async function directLookup(code,probe=false){
     if(data?.gated)return {};
     return movieRecords(data,code);
   });
-  return details.rows?{...details,source:'LTXLib 影片接口'}:hit;
+  return details.rows?attachInfo({...details,source:'LTXLib 影片接口'},hit.metadata):attachInfo({...hit},details.metadata);
 }
 // A separate read-only path: no cache, web fallback, NAS API, clipboard or navigation.
 GM_registerMenuCommand('只读测试 LTXLib 直连',async()=>{
@@ -522,7 +640,7 @@ async function resolveLtx(code){
     if(pageCode()!==code||availability()!=='available')return {error:'当前页面已变化，未提交任务'};
     ltx.textContent='LTXLib 正在后台加载详情页，等待复制链接…';
     try{
-      return await pageLookup(code,true)||{error:'LTXLib 临时页没有返回链接 · 未提交任务'};
+      return attachInfo(await pageLookup(code,true)||{error:'LTXLib 临时页没有返回链接 · 未提交任务'},hit.metadata);
     }catch{return {error:'无法打开 LTXLib 临时页 · 未提交任务'}}
   }
   if(page?.error&&!hit.rows?.length)return {error:page.error+' · '+hit.error};
@@ -533,6 +651,16 @@ async function resolveLtx(code){
 let verified;
 async function lookup(code,web){
   if(!web&&verified?.expires>Date.now())return verified.hit;
+  if(onLtx){
+    if(readingMovie)return {error:'LTXLib 正在读取链接，请稍后再试'};
+    const key='lookup:'+crypto.randomUUID(),req={code,expires:Date.now()+18000};
+    readingMovie=true;
+    try{
+      GM_setValue(key,req);
+      const hit=await readMovie(key,req);
+      return attachInfo({...hit,source:'LTXLib 当前页'},pageInfo(document,code,'ltx'));
+    }finally{readingMovie=false;GM_deleteValue(key)}
+  }
   const cache=cacheKey(code);
   const prev=GM_getValue(cache);
   if(!web&&prev?.expires>Date.now()&&prev.hit?.source?.startsWith('LTXLib'))return prev.hit;
@@ -541,10 +669,17 @@ async function lookup(code,web){
   return hit||{error:'LTXLib 未返回结果'};
 }
 const path=location.pathname;
-const field=document.querySelector('.video-meta-panel .first-block .value');
+function ltxHeading(){
+  const pattern=codeMatch(path.slice(7));
+  return [...document.querySelectorAll('main h1,main h2,.movie-title,.detail-title,h1')].find(n=>pattern.test(n.textContent))||
+    (pattern.test(document.title)&&document.querySelector('.resource-acts'));
+}
+let field=onLtx?ltxHeading():document.querySelector('.video-meta-panel .first-block .value');
+if(onLtx)for(let i=0;i<35&&!field&&location.pathname===path;i++){await sleep(150);field=ltxHeading()}
 if(!field||document.getElementById('nasBridgeStatus'))return;
 function pageCode(){
   if(field.isConnected===false||location.pathname!==path)return '';
+  if(onLtx)return codeMatch(path.slice(7)).test((field.textContent||'')+' '+document.title)?path.slice(7):'';
   return field.innerText.normalize('NFKC').trim().toUpperCase().replace(/\s*[-_]\s*/g,'-');
 }
 function rowSize(row){
@@ -570,6 +705,7 @@ bar.append(library,ltx,actions,refresh,verify);
 (field.closest?.('.panel-block')||field).after(bar);
 const panel=field.closest?.('.video-meta-panel')||document.querySelector('.video-meta-panel');
 function availability(){
+  if(onLtx)return 'available';
   // The request button can remain after publication (PRED-785).
   // Some movies have an LTX ranking badge but no LTX category. Both markers
   // belong to this video's metadata, never navigation, comments or link names.
@@ -636,14 +772,14 @@ function listResources(){
   return rows;
 }
 let webFallback;
-function showThunder(rows,source){
+function showThunder(rows,source,metadata){
   const files=rows.map(row=>ed2k(row.uri,matchesCode));
   if(!files.length||files.some(uri=>!uri))throw Error('ED2K 文件名与番号不匹配');
   for(const b of [...actions.children]){b.remove();buttons.delete(b)}
   ltx.textContent=source+' · 多条 LTX ED2K，请选择文件';
   files.forEach((uri,i)=>{
     const [,,name,size]=uri.split('|');
-    const remote=action('LTX',{...rows[i],uri,source},
+    const remote=action('LTX',{...rows[i],uri,source,metadata},
       '发送文件 '+(i+1)+' · '+(Number(size)/2**30).toFixed(2)+' GiB');
     remote.title=decodeURIComponent(name);
     actions.append(remote);
@@ -754,19 +890,19 @@ async function send(event,button,src,item){
       lookupMs=Date.now()-lookupStart;
       if(!hit.rows?.length){
         ltx.textContent='LTX：有版本 · '+(hit.error||'LTX 未返回链接').replace(/ · 未提交任务$/,'')+' · 未提交任务';
-        if(!web&&!hit.missing&&!webFallback?.isConnected){
+        if(!onLtx&&!web&&!hit.missing&&!webFallback?.isConnected){
           webFallback=action('LTX',{web:true},'改用网页获取');
           webFallback.title='在后台重新加载 LTXLib 详情页并尝试取链';
           actions.append(webFallback);
         }
         return;
       }
-      if(hit.rows[0].uri&&hit.rows.length>1){showThunder(hit.rows,hit.source||'LTXLib');return}
+      if(hit.rows[0].uri&&hit.rows.length>1){showThunder(hit.rows,hit.source||'LTXLib',hit.metadata);return}
       button.textContent='发送中…';
       ltx.textContent='LTX：有版本 · '+(hit.source||'LTXLib')+(hit.rows[0].uri?' ED2K':' 磁力')+'（'+hit.rows.length+'）';
       const index=hit.rows.length===1?0:Number(prompt('选择资源序号\n'+hit.rows.map((x,i)=>(i+1)+' '+x.label).join('\n')))-1;
       if(!hit.rows[index])return;
-      item={...hit.rows[index],source:hit.source};
+      item={...hit.rows[index],source:hit.source,metadata:hit.metadata};
     }
     if(!current())return;
     const p=item.uri?{code,src,ed2k:ed2k(item.uri,matchesCode)}:
@@ -774,6 +910,7 @@ async function send(event,button,src,item){
     if(!p.ed2k&&!p.magnet)throw Error('链接未通过核对，请重新检查');
     if(p.ed2k)p.sizeBytes=Number(p.ed2k.split('|')[3]);
     else if(item.row)p.sizeBytes=rowSize(item.row);
+    withPageInfo(p,item.metadata,code);
     let submitted=Date.now();
     attempted=true;
     let r=await api('/add',p,server);
@@ -897,7 +1034,7 @@ async function inspect(force=false){
       b.title='只发送 LTX 提供的同番号链接到虚拟机迅雷。要发送 JavDB 上的资源，请点击对应行的发送按钮。';
       actions.append(b);
     }
-    manual();
+    if(!onLtx)manual();
   }
   render();
   if(panel){
@@ -937,7 +1074,7 @@ verify.onclick=async e=>{
   verified=undefined;
   ltx.textContent='LTXLib 核对中…';
   try{
-    const hit=await resolveLtx(code);
+    const hit=onLtx?await lookup(code,true):await resolveLtx(code);
     if(pageCode()!==code||availability()!=='available')return;
     if(hit.rows?.length)verified={hit,expires:Date.now()+60000};
     ltx.textContent=hit.rows?.length?code+' · '+hit.source+' · 已核对'+

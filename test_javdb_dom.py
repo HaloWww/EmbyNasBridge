@@ -12,8 +12,13 @@ if not Path(browser).is_file():
 
 source = Path(__file__).with_name('nas.user.js').read_text(encoding='utf8')
 page = """<!doctype html><meta charset="utf-8">
+<h2 class="title"><span class="current-title">JQJ-016 JavDB sample</span></h2>
+<img class="video-cover" data-src="https://c0.jdbstatic.com/covers/a/test.jpg?secret=drop">
 <div class="video-detail"><div class="video-meta-panel">
  <div class="panel-block first-block"><span class="value"><a>JQJ</a>-016</span></div>
+ <div class="panel-block"><strong>日期:</strong><span class="value">2025-03-12</span></div>
+ <div class="panel-block"><strong>時長:</strong><span class="value">120 分鐘</span></div>
+ <div class="panel-block"><strong>演員:</strong><span class="value"><a>Actor A</a> ♀ <a>Actor B</a></span></div>
  <div class="panel-block"><span class="value"><a href="/tags?c7=390">LTX破解</a></span></div>
 </div></div>
 <div id="magnets" hidden><div class="magnet-links" id="magnets-content"></div></div>
@@ -61,7 +66,7 @@ const setValue=tab=>(k,v)=>{
     setTimeout(()=>listener.fn(k,old,structuredClone(v),listener.tab!==tab),0);
 };
 const GM_registerMenuCommand=()=>{};
-let loadMovie,opened=0,closed=0;
+let loadMovie,clickLtx,opened=0,closed=0;
 function GM_openInTab(url,opts){
   const expectsTab=['gated','auto-read','auto-wrong','lib-copy','lib-attr','lib-wrong','model-gated','model-copy',
     'ed-loading','discover-votes'].includes(test)||test.startsWith('blob-');
@@ -155,9 +160,13 @@ function GM_xmlhttpRequest(r){
     }
     const href=magnet('a')+'&amp;dn=JQJ-016-LTX.mp4';
     let responseText='<h1>JQJ-016</h1>'+(test==='empty'?'':'<a href="'+href+'">JQJ-016</a>');
+    if(test==='visible')responseText+='<script type="application/ld+json">'+JSON.stringify([
+      {'@type':'Movie',name:'JQJ-0169 Wrong',actor:[{name:'Wrong'}]},
+      {'@type':'Movie',name:'JQJ-016 Structured',actor:[{name:'Actor X'}]}])+'</scr'+'ipt>';
     if(['catalog','pending','gated','auto-read','auto-wrong'].includes(test)||test.startsWith('blob-')){
       const code='JQJ-016',items=[{code:'JQJ-0169',link:magnet('d')},test==='catalog'?
-        {code,resources:[{type:'magnet',name:'JQJ-0169.mp4',link:magnet('f')},
+        {code,metadata:{title:'LTX sample',actors:[{name:'Actor L'}],cookie:'drop',coverUrl:'https://ltxlib.dpdns.org/img/a.jpg'},
+               resources:[{type:'magnet',name:'JQJ-0169.mp4',link:magnet('f')},
                          {type:'magnet',link:magnet('d')+'&dn=JQJ-017.mp4'},
                          {type:'magnet',link:magnet('c')}]}:{code,linkPending:true,link:''}];
       const data={mode:'movie',code,gated:test!=='pending',firstPage:{items}};
@@ -215,7 +224,7 @@ function install(location, document, unsafeWindow, tab) {
   loadMovie=async url=>{
     // Isolated DOM and clipboard, with the labels shown on the LTXLib detail page.
     const doc=document.implementation.createHTMLDocument('JQJ-016');
-    doc.body.innerHTML='<main><h1>JQJ-016</h1><div class="resource-acts">'+
+    doc.body.innerHTML='<main><h1>JQJ-016 LTX title</h1><div class="resource-acts">'+
       '<button class="copy-btn" title="复制番号 JQJ-016">复制番号</button>'+
       '<button class="copy-btn" title="添加到 aria2">添加到下载</button>'+
       '<button class="res-btn copy-btn" title="JQJ-016 [LTX模型破解]">复制 磁力</button></div></main>';
@@ -245,6 +254,7 @@ function install(location, document, unsafeWindow, tab) {
     };
     await install(url,doc,
       {navigator:{clipboard},Blob,ClipboardItem,Promise,document:doc},'ltx');
+    clickLtx=()=>doc.querySelector('#nasBridgeStatus button').onclick({isTrusted:true,preventDefault(){},stopPropagation(){}});
   };
   if(attached||test==='wrong-tab')
     await loadMovie(new URL('https://ltxlib.dpdns.org/movie/'+(test==='wrong-tab'?'JQJ-0169':'JQJ-016')));
@@ -268,6 +278,15 @@ function install(location, document, unsafeWindow, tab) {
     if(test==='rank-external')badge.href='https://example.org/rankings/top?t=ltx';
     if(test==='rank-navigation')document.body.append(badge.parentElement);
     if(test==='rank-change')badge.href='/rankings/top?t=ltx_request';
+  }
+  if(test==='standalone'){
+    await loadMovie(new URL('https://ltxlib.dpdns.org/movie/JQJ-016'));
+    if(posts.length||gets.length||copies)throw Error('LTX page sent without click');
+    await clickLtx();
+    const job=posts[0];
+    if(posts.length!==1||job?.src!=='LTX'||job.magnet!==magnet('b')||gets.length||queries.length||
+       job.page?.ltx?.title!=='LTX title'||job.page.javdb||copies!==1||errors.length)throw Error('LTX page payload '+JSON.stringify(job));
+    document.body.dataset.result='pass';return;
   }
   await install(location,document,window,'javdb');
   const bar=document.getElementById('nasBridgeStatus');
@@ -486,6 +505,13 @@ function install(location, document, unsafeWindow, tab) {
   if(opened!==Number(auto)||closed!==opened)throw Error('temporary tab lifecycle');
   if(!['empty','auto-read','auto-wrong','readonly'].includes(test)){
     const job=posts[0], ordinary=test==='ordinary', row=ordinary||test==='row';
+    const info=job?.page?.javdb;
+    if(info?.title!=='JavDB sample'||info.actors?.join()!=='Actor A,Actor B'||info.date!=='2025-03-12'||
+       info.runtime!==120||info.cover!=='https://c0.jdbstatic.com/covers/a/test.jpg'||JSON.stringify(job.page).includes('drop'))
+      throw Error('wrong metadata '+JSON.stringify(job?.page));
+    if(test==='catalog'&&(job.page.ltx?.title!=='LTX sample'||job.page.ltx.actors?.join()!=='Actor L'))throw Error('no init metadata');
+    if(test==='visible'&&(job.page.ltx?.title!=='Structured'||job.page.ltx.actors?.join()!=='Actor X'))throw Error('wrong linked data');
+    if(attached&&job.page.ltx?.title!=='LTX title')throw Error('lost tab metadata');
     const id=attached||auto?'b':({ordinary:'1',row:'3',catalog:'c',pending:'e'})[test]||'a';
     if(posts.length!==1||job?.src!==(ordinary?'JavDB':'LTX')||job.code!=='JQJ-016'||
        job.magnet!==magnet(id)||job.sizeBytes!==(row?Math.ceil(4.80*1024**3):undefined))
@@ -527,7 +553,7 @@ class Fixture(BaseHTTPRequestHandler):
             content=content.replace('JQJ','PRED').replace('-016','-785')
         self.wfile.write(content.encode())
 
-cases=('/discover-votes','/discover-listed','/discover-direct','/discover-wrong','/discover-pending','/discover-empty',
+cases=('/standalone','/catalog','/ordinary','/attached','/discover-votes','/discover-listed','/discover-direct','/discover-wrong','/discover-pending','/discover-empty',
        '/discover-404','/discover-zero','/discover-waiting','/discover-403','/discover-timeout','/discover-gate','/discover-unrelated','/discover-refresh',
        '/discover-late','/discover-busy','/discover-stale','/discover-active',
        '/rank-ltx','/rank-wish','/rank-external','/rank-navigation','/rank-change',
@@ -537,8 +563,8 @@ cases=('/discover-votes','/discover-listed','/discover-direct','/discover-wrong'
        '/restore','/restore-legacy','/restore-small','/restore-error','/restore-offline','/restore-timeout','/restore-other-tab','/restore-submit','/restore-lost',
        '/ed-top','/ed-row','/ed-hidden','/ed-late','/ed-pending','/ed-duplicate','/ed-many','/ed-stale','/ed-invalid',
        '/ed-loading','/ed-repaint','/ed-conflict','/lib-copy','/lib-attr','/lib-wrong','/lib-other','/lib-download',
-       '/visible','/collapsed','/late','/empty','/ordinary','/row','/catalog','/pending','/gated','/auto-read','/auto-wrong',
-       '/attached','/writeText','/readonly','/wrong-tab')
+       '/visible','/collapsed','/late','/empty','/row','/pending','/gated','/auto-read','/auto-wrong',
+       '/writeText','/readonly','/wrong-tab')
 with tempfile.TemporaryDirectory() as tmp,ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
     thread=threading.Thread(target=server.serve_forever,daemon=True)
     thread.start()
