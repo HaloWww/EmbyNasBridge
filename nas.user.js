@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.20
+// @version      0.7.21
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -354,8 +354,14 @@ function ltxSubtitle(root,code,item){
   const id=s=>s.toUpperCase().replace(/[-_. ]/g,'').replace(/^FC2PPV/,'FC2');
   for(const value of links){
     if(typeof value!=='string'||value.length>400)continue;
-    const m=value.match(/^https:\/\/(?:www\.)?subtitlecat\.com\/subs\/\d{1,10}\/([a-z0-9_.-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt$/i);
-    if(m&&id(m[1])===id(code))return value;
+    const m=value.match(/^https:\/\/(?:www\.)?subtitlecat\.com\/subs\/\d{1,10}\/([a-z0-9_.@~() %\[\]-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt$/i);
+    if(!m)continue;
+    let stem;
+    try{stem=decodeURIComponent(m[1])}catch{continue}
+    if(!/^[a-z0-9_.@~() \[\]-]+$/i.test(stem)||stem.includes('..'))continue;
+    stem=stem.replace(/^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)/i,'')
+      .replace(/(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$/i,'');
+    if(id(stem)===id(code))return value;
   }
 }
 function pageInfo(root,code,source,record=null,linkedData){

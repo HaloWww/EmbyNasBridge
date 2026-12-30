@@ -129,10 +129,14 @@ def code_of(s):
 
 def ltx_subtitle(url,code):
     if not isinstance(url,str) or len(url)>400:return None
-    m=re.fullmatch(r'https://(?:www\.)?subtitlecat\.com/subs/[0-9]{1,10}/([a-z0-9_.-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt',url,re.I|re.ASCII)
+    m=re.fullmatch(r'https://(?:www\.)?subtitlecat\.com/subs/[0-9]{1,10}/([a-z0-9_.@~() %\[\]-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt',url,re.I|re.ASCII)
     if not m:return None
     def key(v):return re.sub('^FC2PPV','FC2',re.sub('[-_. ]','',v.upper()))
-    if key(m[1])!=key(code):return None
+    stem=unquote(m[1]).lower()
+    if not re.fullmatch(r'[a-z0-9_.@~() \[\]-]+',stem) or '..' in stem:return None
+    stem=re.sub(r'^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)','',stem)
+    stem=re.sub(r'(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$','',stem)
+    if key(stem)!=key(code):return None
     return {'zh-cn':'zh-Hans','zh-tw':'zh-Hant','zh-hans':'zh-Hans','zh-hant':'zh-Hant'}.get(m[2].lower(),m[2].lower())
 
 def fetch_srt(url,code):
@@ -140,7 +144,7 @@ def fetch_srt(url,code):
     limit=2*1024*1024
     with requests.Session() as session:
         session.trust_env=False
-        with session.get(url,timeout=(4,15),allow_redirects=False,stream=True) as r:
+        with session.get(url,timeout=(9,15),allow_redirects=False,stream=True) as r:
             if r.status_code!=200 or int(r.headers.get('Content-Length',0))>limit:raise ValueError()
             data=bytearray()
             deadline=time.monotonic()+25
@@ -777,7 +781,11 @@ class Bridge:
         # A busy worker or transient failure falls back to fetching at publication.
         if not self.subtitle_slots.acquire(False):return
         def worker():
-            try:self.subtitle_file(h,code,url)
+            try:
+                try:self.subtitle_file(h,code,url)
+                except (requests.Timeout,requests.ConnectionError):
+                    time.sleep(1)
+                    self.subtitle_file(h,code,url)
             except (ValueError,OSError,requests.RequestException):pass
             finally:self.subtitle_slots.release()
         try:Thread(target=worker,daemon=True).start()
@@ -803,7 +811,9 @@ class Bridge:
             i+=1
             name=f'{stem}.SubtitleCat{i if i>1 else ""}.{lang}.srt'
         files[name]=source
-        self.note(t,'附加 LTX 字幕 '+name)
+        cues=source.read_bytes().count(b'-->')
+        self.note(t,f'附加 LTX 字幕 {name}，共 {cues} 条')
+        if cues<20:self.note(t,'字幕条数较少，可能只包含部分对白，请核对时间轴',level='warn')
 
     def enqueue(self,p):
         c=code_of(p['code'])

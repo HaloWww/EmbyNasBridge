@@ -111,6 +111,10 @@ class PageTest(unittest.TestCase):
         for bad in (url+'?x',url.replace('TEST-123','TEST-1234'),url.replace('www.','user@'),
                     url.replace('.com/','.com.evil/'),url.replace('https','http'),url.replace('402','..')):
             self.assertFalse(bridge.ltx_subtitle(bad,CODE))
+        for suffix in ('%20V2','-fixed','_CH','.zh','%20%5BZH%5D','-U.ja.whisperjav','%20%28extract%20from%20English%29'):
+            self.assertEqual(bridge.ltx_subtitle(url.replace('-zh-CN',suffix+'-zh-CN'),CODE),'zh-Hans')
+        for suffix in ('-TEST-234','%2f..','%252f','0','%00','%3F'):
+            self.assertFalse(bridge.ltx_subtitle(url.replace('-zh-CN',suffix+'-zh-CN'),CODE))
         for status,body in [(302,data),(200,b'<html>'+data),(200,b'no cues'),(200,data+b'a'*2097152)]:
             with patch('requests.Session.get',return_value=Response(status,body)) as get:
                 with self.assertRaises(ValueError):bridge.fetch_srt(url,CODE)
@@ -120,8 +124,9 @@ class PageTest(unittest.TestCase):
             task=self.submit()
             start.assert_called_once_with(task['h'],CODE,url)
         files={}
-        with patch('requests.Session.get',return_value=Response(200,data)) as get:
+        with patch('requests.Session.get',return_value=Response(200,data)) as get,patch.object(self.b,'note') as note:
             self.b.add_subtitle(task,CODE+'-LTX',files)
+            self.assertEqual(note.call_args.kwargs['level'],'warn')
             self.assertEqual(get.call_count,1)
         name=CODE+'-LTX.zh-Hans.srt'
         self.assertEqual(files[name].read_bytes(),data)

@@ -524,6 +524,12 @@ async function testNasBoundary(){
   assert.equal(sub.ltxSubtitle(root,'MVSD-5120'),undefined);
   assert.equal(sub.ltxSubtitle({},code,{subtitleUrl:url}),url);
   assert.equal(sub.ltxSubtitle({},code,{subtitleUrl:url+'?x'}),undefined);
+  for(const suffix of ['%20V2','-fixed','_CH','.zh','%20%5BZH%5D','-U.ja.whisperjav','%20%28extract%20from%20English%29']){
+    const subtitleUrl=url.replace('-zh-CN',suffix+'-zh-CN');
+    assert.equal(sub.ltxSubtitle({},code,{subtitleUrl}),subtitleUrl);
+  }
+  for(const suffix of ['-TEST-234','%2f..','%252f','0','%00','%3F'])
+    assert.equal(sub.ltxSubtitle({},code,{subtitleUrl:url.replace('-zh-CN',suffix+'-zh-CN')}),undefined);
   const meta=sub.pageInfo(root,code,'ltx');
   assert.equal(meta.subtitle,url);
   const p={};sub.withPageInfo(p,null,code);assert.equal(p.subtitle,url);
