@@ -511,3 +511,23 @@ async function testNasBoundary(){
   assert.equal(calls[0].timeout,10000);
   console.log('PASS no credential on invalid or site URLs and no invisible task retries');
 }
+
+{
+  const code='MVSD-512',url='https://www.subtitlecat.com/subs/402/MVSD-512-zh-CN.srt';
+  const root={title:code,querySelector:sel=>sel==='.detail-hero'?{
+    querySelectorAll:()=>[{getAttribute:()=>url}]}:null};
+  const ctx={URL,TextEncoder,onLtx:true,document:root,pageCode:()=>code,cacheKey:()=>'',GM_getValue:()=>null,
+    discovery:null,verified:null};
+  const sub=vm.runInNewContext(source.slice(source.indexOf('function codeMatch'),source.indexOf('function namedMagnet'))+
+    source.slice(source.indexOf('function ltxSubtitle'),source.indexOf('function movieRecords'))+
+    ';({ltxSubtitle,pageInfo,withPageInfo})',ctx);
+  assert.equal(sub.ltxSubtitle(root,'MVSD-5120'),undefined);
+  assert.equal(sub.ltxSubtitle({},code,{subtitleUrl:url}),url);
+  assert.equal(sub.ltxSubtitle({},code,{subtitleUrl:url+'?x'}),undefined);
+  const meta=sub.pageInfo(root,code,'ltx');
+  assert.equal(meta.subtitle,url);
+  const p={};sub.withPageInfo(p,null,code);assert.equal(p.subtitle,url);
+  ctx.onLtx=false;ctx.document={};const q={};sub.withPageInfo(q,meta,code);
+  assert.equal(q.subtitle,url);
+  console.log('PASS LTX movie subtitle and JavDB handoff');
+}

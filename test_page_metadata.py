@@ -105,6 +105,50 @@ class PageTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE mode='inbox' AND phase='local'").fetchone()[0],1)
             self.assertTrue(self.b.thunder.row(h))
 
+    def test_ltx_srt(self):
+        url='https://www.subtitlecat.com/subs/402/TEST-123-zh-CN.srt'
+        data=b'1\r\n00:00:36,176 --> 00:00:37,300\r\nHello\r\n'
+        for bad in (url+'?x',url.replace('TEST-123','TEST-1234'),url.replace('www.','user@'),
+                    url.replace('.com/','.com.evil/'),url.replace('https','http'),url.replace('402','..')):
+            self.assertFalse(bridge.ltx_subtitle(bad,CODE))
+        for status,body in [(302,data),(200,b'<html>'+data),(200,b'no cues'),(200,data+b'a'*2097152)]:
+            with patch('requests.Session.get',return_value=Response(status,body)) as get:
+                with self.assertRaises(ValueError):bridge.fetch_srt(url,CODE)
+                self.assertFalse(get.call_args.kwargs['allow_redirects'])
+        self.payload.update(subtitle=url)
+        with patch.object(self.b,'prefetch_subtitle') as start:
+            task=self.submit()
+            start.assert_called_once_with(task['h'],CODE,url)
+        files={}
+        with patch('requests.Session.get',return_value=Response(200,data)) as get:
+            self.b.add_subtitle(task,CODE+'-LTX',files)
+            self.assertEqual(get.call_count,1)
+        name=CODE+'-LTX.zh-Hans.srt'
+        self.assertEqual(files[name].read_bytes(),data)
+        self.b.db.close()
+        self.b.lock.close()
+        self.b=self.connect()
+        other=self.root/'other.srt'
+        other.write_bytes(b'original')
+        conflict={name:other}
+        self.b.add_subtitle(task,CODE+'-LTX',conflict)
+        self.assertEqual(len(conflict),2)
+        self.assertEqual(conflict[name].read_bytes(),b'original')
+        self.b.add_subtitle(task,CODE+'-LTX',files)
+        self.assertEqual(len(files),1)
+        self.b.db.execute("UPDATE tasks SET phase='done'")
+        self.assertFalse(self.b.db.execute('SELECT 1 FROM ltx_subtitles').fetchone())
+
+    def test_optional_srt_failure(self):
+        self.payload['subtitle']='https://www.subtitlecat.com/subs/402/TEST-123-zh-CN.srt'
+        with patch.object(self.b,'prefetch_subtitle'):
+            task=self.submit()
+        with patch('requests.Session.get',side_effect=bridge.requests.Timeout()),patch.object(self.b,'note') as note:
+            files={}
+            self.b.add_subtitle(task,CODE,files)
+            self.assertFalse(files)
+            self.assertEqual(note.call_args.kwargs['level'],'warn')
+
     def test_validation(self):
         plots=bridge.clean_page(dict(ltx=dict(code=CODE,plot='LTXLib 影片資料庫'),
                                      javdb=dict(code=CODE,plot='Original synopsis')),CODE)

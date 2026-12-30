@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.19
+// @version      0.7.20
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -341,6 +341,23 @@ function embeddedFiles(text,match,files){
 // Bind a hash-only magnet to a matching item, never to an adjacent search hit.
 // Copy a small, code-bound set of public fields. Never send HTML, scripts,
 // comments, download URLs, cookies or account information with the metadata.
+function ltxSubtitle(root,code,item){
+  // Only movie-level links, never links in comments or related cards.
+  const block=root.querySelector?.('.detail-hero');
+  const links=Array.from(block?.querySelectorAll?.('a[href*="subtitlecat.com/subs/"]')||[],a=>a.getAttribute('href'));
+  for(const data of [item,item?.metadata,item?.meta,item?.movie]){
+    if(data)for(const key of ['subtitleUrl','subtitle_url','subtitle','subtitleLink','subtitles']){
+      const v=data[key];
+      for(const x of Array.isArray(v)?v.slice(0,8):[v])links.push(typeof x==='string'?x:x?.url||x?.link);
+    }
+  }
+  const id=s=>s.toUpperCase().replace(/[-_. ]/g,'').replace(/^FC2PPV/,'FC2');
+  for(const value of links){
+    if(typeof value!=='string'||value.length>400)continue;
+    const m=value.match(/^https:\/\/(?:www\.)?subtitlecat\.com\/subs\/\d{1,10}\/([a-z0-9_.-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt$/i);
+    if(m&&id(m[1])===id(code))return value;
+  }
+}
 function pageInfo(root,code,source,record=null,linkedData){
   try{
     if(!root||!code)return;
@@ -396,6 +413,7 @@ function pageInfo(root,code,source,record=null,linkedData){
     const names=(v,f)=>list(v||(f.names?.length?f.names:f.text));
     const single=(v,f)=>list(v)[0]||clean(f.names?.[0]||f.text,100);
     const result={code};
+    if(ltx)result.subtitle=ltxSubtitle(root,code,item);
     for(const candidate of [value('title','movieTitle','originalTitle','titleJa'),heading,ld.name,
       match.test(pageTitle)?pageTitle:null,value('name')]){
       const title=clean(candidate,480).replace(/\s*[-|｜]\s*(?:JavDB|LTX(?:Lib)?)\b.*$/i,'')
@@ -441,9 +459,11 @@ function withPageInfo(p,ltxMeta,code){
     const javdb=!onLtx?pageInfo(document,code,'javdb'):undefined;
     const cached=GM_getValue(cacheKey(code));
     const sources=[cached?.expires>Date.now()?cached.hit:null,discovery?.expires>Date.now()?discovery.hit:null,
-      verified?.expires>Date.now()?verified.hit:null,{metadata:ltxMeta}];
+      verified?.expires>Date.now()?verified.hit:null,{metadata:ltxMeta},
+      onLtx&&pageCode()===code?{metadata:pageInfo(document,code,'ltx')}:null];
     let ltx;
     for(const hit of sources)if(hit?.metadata?.code===code)ltx={...ltx,...hit.metadata};
+    if(ltx?.subtitle){p.subtitle=ltx.subtitle;delete ltx.subtitle}
     if(!ltx&&!javdb)return;
     const info={ltx,javdb};
     const encoder=new TextEncoder();
@@ -936,6 +956,7 @@ async function send(event,button,src,item){
       ltx.textContent=(item.row?'JavDB 本页':item.source||'LTXLib')+' · LTX ED2K · '+decodeURIComponent(item.uri.split('|')[2]);
     button.title=(lookupMs?'LTXLib 取链 '+lookupMs+' ms · ':'')+'NAS 应答耗时 '+(Date.now()-submitted)+' ms';
     showTask({...r,src:r.src||src},server,button);
+    if(r.subtitle)button.title+=' · 已附带 LTX 字幕链接';
     if(r.h){
       try{GM_setValue('nas:last-submit',{code:taskCode(code),at:Date.now()})}catch{}
     }

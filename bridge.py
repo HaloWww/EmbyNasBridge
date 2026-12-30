@@ -127,6 +127,32 @@ def code_of(s):
         raise Stop('番号格式无效')
     return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
 
+def ltx_subtitle(url,code):
+    if not isinstance(url,str) or len(url)>400:return None
+    m=re.fullmatch(r'https://(?:www\.)?subtitlecat\.com/subs/[0-9]{1,10}/([a-z0-9_.-]+)-(zh-CN|zh-TW|zh-Hans|zh-Hant|zh|en|ja)\.srt',url,re.I|re.ASCII)
+    if not m:return None
+    def key(v):return re.sub('^FC2PPV','FC2',re.sub('[-_. ]','',v.upper()))
+    if key(m[1])!=key(code):return None
+    return {'zh-cn':'zh-Hans','zh-tw':'zh-Hant','zh-hans':'zh-Hans','zh-hant':'zh-Hant'}.get(m[2].lower(),m[2].lower())
+
+def fetch_srt(url,code):
+    if not ltx_subtitle(url,code):raise ValueError()
+    limit=2*1024*1024
+    with requests.Session() as session:
+        session.trust_env=False
+        with session.get(url,timeout=(4,15),allow_redirects=False,stream=True) as r:
+            if r.status_code!=200 or int(r.headers.get('Content-Length',0))>limit:raise ValueError()
+            data=bytearray()
+            deadline=time.monotonic()+25
+            for chunk in r.iter_content(16384):
+                if time.monotonic()>deadline or len(data)+len(chunk)>limit:raise ValueError()
+                data.extend(chunk)
+    text=data.decode('utf-8-sig')
+    if ('\0' in text or re.search(r'(?i)<(?:!doctype|html|script|iframe|body)\b',text)
+        or not re.search(r'(?m)^[0-9]{1,3}:[0-5]\d:[0-5]\d[,.]\d{3}[ \t]+-->[ \t]+[0-9]{1,3}:[0-5]\d:[0-5]\d[,.]\d{3}[ \t]*\r?\n[^\s]',text)):
+        raise ValueError()
+    return bytes(data)
+
 def page_cover(value):
     # Page data is untrusted. Only fetch static cover paths, never arbitrary
     # destinations, query parameters, redirect targets or embedded credentials.
@@ -311,6 +337,8 @@ class Bridge:
         self.config_lock=Lock()
         self.control_lock=Lock()
         self.disk_cache_lock=Lock()
+        self.subtitle_slots=BoundedSemaphore(2)
+        self.subtitle_locks=[Lock() for _ in range(16)]
         self.wake=Event()
         self.revision=secrets.token_hex(16)
         self.settings=panel.load(env)
@@ -320,6 +348,9 @@ class Bridge:
         self.db=sqlite3.connect(self.state/'tasks.db',check_same_thread=False,isolation_level=None)
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS ltx_subtitles(h TEXT PRIMARY KEY,url TEXT NOT NULL)')
+        self.db.execute("""CREATE TRIGGER IF NOT EXISTS forget_subtitle AFTER UPDATE OF phase ON tasks
+            WHEN NEW.phase IN ('done','cancelled') BEGIN DELETE FROM ltx_subtitles WHERE h=NEW.h; END""")
         self.db.execute('CREATE TABLE IF NOT EXISTS page_metadata(h TEXT PRIMARY KEY,code TEXT NOT NULL,payload TEXT NOT NULL)')
         self.db.execute("""CREATE TRIGGER IF NOT EXISTS forget_page AFTER UPDATE OF phase ON tasks
             WHEN NEW.phase IN ('done','cancelled') BEGIN DELETE FROM page_metadata WHERE h=NEW.h; END""")
@@ -722,6 +753,58 @@ class Bridge:
             except (ValueError,RecursionError):pass
         return {}
 
+    def subtitle_file(self,h,code,url):
+        # Key the cache to both the task and the exact link, including on retry.
+        if not re.fullmatch('[a-f0-9]{40}',h) or not ltx_subtitle(url,code):raise ValueError()
+        with self.subtitle_locks[int(h[0],16)]:
+            d=self.state/h
+            d.mkdir(exist_ok=True)
+            if d.is_symlink():raise ValueError()
+            out=d/('subtitle-'+hashlib.sha256(url.encode()).hexdigest()+'.srt')
+            if out.is_symlink():raise ValueError()
+            if out.is_file() and 0<out.stat().st_size<=2*1024*1024:return out
+            data=fetch_srt(url,code)
+            with tempfile.NamedTemporaryFile(dir=d,delete=False) as f:
+                tmp=Path(f.name)
+                try:
+                    f.write(data)
+                    f.flush()
+                    os.replace(tmp,out)
+                finally:tmp.unlink(missing_ok=True)
+            return out
+
+    def prefetch_subtitle(self,h,code,url):
+        # A busy worker or transient failure falls back to fetching at publication.
+        if not self.subtitle_slots.acquire(False):return
+        def worker():
+            try:self.subtitle_file(h,code,url)
+            except (ValueError,OSError,requests.RequestException):pass
+            finally:self.subtitle_slots.release()
+        try:Thread(target=worker,daemon=True).start()
+        except RuntimeError:self.subtitle_slots.release()
+
+    def add_subtitle(self,t,stem,files):
+        row=self.db.execute('SELECT url FROM ltx_subtitles WHERE h=?',(t['h'],)).fetchone()
+        if not row:return
+        lang=ltx_subtitle(row[0],t['code'])
+        if not lang:return
+        try:source=self.subtitle_file(t['h'],t['code'],row[0])
+        except (ValueError,OSError,requests.RequestException):
+            self.note(t,'LTX 字幕获取失败或格式异常，继续入库',level='warn')
+            return
+        name=f'{stem}.{lang}.srt'
+        for n,path in files.items():
+            if n.lower().endswith('.srt') and path.stat().st_size==source.stat().st_size and self.file_hash(path)==self.file_hash(source):
+                self.note(t,'已有相同字幕，不重复保存')
+                return
+        names={n.casefold() for n in files}
+        i=0
+        while name.casefold() in names:
+            i+=1
+            name=f'{stem}.SubtitleCat{i if i>1 else ""}.{lang}.srt'
+        files[name]=source
+        self.note(t,'附加 LTX 字幕 '+name)
+
     def enqueue(self,p):
         c=code_of(p['code'])
         ed=p.get('ed2k')
@@ -783,7 +866,11 @@ class Bridge:
                 self.thunder.assign(h,ed,estimate)
                 self.store_page(h,c,p.get('page'))
                 self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,'')",(h,c,p['src'],mode,phase))
-        return dict(h=h,phase=phase)
+            url=p.get('subtitle')
+            sub=bool(ltx_subtitle(url,c))
+            if sub:self.db.execute('INSERT OR REPLACE INTO ltx_subtitles VALUES(?,?)',(h,url))
+        if sub and phase=='queued':self.prefetch_subtitle(h,c,url)
+        return dict(h=h,phase=phase,subtitle=True) if sub else dict(h=h,phase=phase)
 
     def protect_owned(self,path,code):
         movies=[x for x in path.iterdir() if x.stem==code and x.suffix.lower() in
@@ -1554,6 +1641,7 @@ class Bridge:
                 if any(name.casefold()==n.casefold() for n in files):
                     raise Stop('下载字幕和原版冲突，保留两边待核对')
                 files[name]=video.parent/orig
+            self.add_subtitle(t,stem,files)
         self.check_stage(temp,files,t['h'])
         if (temp/main).exists() and not self.staged_video(t,temp/main,original):
             raise Stop('已有同名暂存视频但写入记录不匹配，保留文件待核对')
@@ -1871,6 +1959,10 @@ class Bridge:
         self.notify_library(t,dest)
         for name in ('movie.nfo','thumb.jpg','fanart.jpg','poster.jpg','ready','empty.toml'):
             (self.state/t['h']/name).unlink(missing_ok=True)
+        row=self.db.execute('SELECT url FROM ltx_subtitles WHERE h=?',(t['h'],)).fetchone()
+        if row:
+            path=self.state/t['h']/('subtitle-'+hashlib.sha256(row[0].encode()).hexdigest()+'.srt')
+            path.unlink(missing_ok=True)
         return 'indexing'
 
     @staticmethod

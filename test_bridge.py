@@ -215,7 +215,11 @@ with TemporaryDirectory() as d:
     env['LTX_REPLACE']='yes'
     assert b.recheck(z)
     (dest/'TEST-101.zh-Hans.srt').write_bytes(b'original subtitles')
-    with patch('bridge.duration',side_effect=[900,1000]):finish(z)
+    suburl='https://www.subtitlecat.com/subs/402/TEST-101-zh-CN.srt'
+    b.db.execute('INSERT INTO ltx_subtitles VALUES(?,?)',(z,suburl))
+    with patch('bridge.fetch_srt',return_value=b'other subtitles') as fetch,patch('bridge.duration',side_effect=[900,1000]):
+        finish(z)
+    fetch.assert_called_once_with(suburl,c)
     assert b.db.execute("select 1 from events where h=? and detail like '版本时长不同%'",(z,)).fetchone()
     b.cycle()
     assert post('tasks')[0]['phase']=='indexing',post('tasks')
@@ -249,6 +253,7 @@ with TemporaryDirectory() as d:
     b.cycle()
     assert not backup.exists()
     print('PASS no repeat scan for known path; prompt verification during notification backoff')
+    assert (dest/'TEST-101-LTX.SubtitleCat.zh-Hans.srt').read_bytes()==b'other subtitles'
     assert (dest/'TEST-101-LTX.zh-Hans.srt').read_bytes()==b'original subtitles'
     env['LTX_REPLACE']='no'
     # Losing the index after the first check must still preserve the download.
