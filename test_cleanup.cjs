@@ -133,7 +133,30 @@ sandbox.api=async p=>{
  await sandbox.job(pending);
  assert.deepEqual(receipts,[true]);
  assert.equal(deleted,before);
- console.log('PASS running downloads cannot be deleted by slow responses; legacy receipts reconcile only');
+ console.log('PASS legacy slow responses cannot delete active downloads');
+ const token='7'.repeat(32);
+ claim.set(slot,'712');
+ sandbox.xunlei.tasks.detail=async()=>running;
+ sandbox.api=async r=>{
+   if(r.op==='progress')return {checkSlow:'requeue-v2'};
+   if(r.op==='yieldPermit'){
+     assert.equal(r.protocol,'requeue-v2');
+     return {permit:token,limit:204800};
+   }
+   assert.equal(r.op,'yieldReceipt');receipts.push(r.deleted);return {accepted:true};
+ };
+ let calls=0;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,status:'done'}:running;
+ await sandbox.job({...active});
+ assert.equal(deleted,before);
+ assert.equal(receipts.at(-1),false);
+ sandbox.xunlei.tasks.detail=async()=>running;
+ sandbox.xunlei.tasks.delete=async opt=>{assert.equal(opt.id,'712');assert.equal(opt.deleteFiles,true);deleted++;return {deleted:true}};
+ await sandbox.job({...active});
+ assert.equal(deleted,before+1);
+ assert.equal(receipts.at(-1),true);
+ assert.equal(claim.has(slot),false);
+ console.log('PASS slow requeue checks ownership, completion and receipt');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
 const multi=[

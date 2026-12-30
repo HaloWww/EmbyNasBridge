@@ -371,11 +371,13 @@ class Bridge:
         self.db.row_factory=sqlite3.Row
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(h TEXT PRIMARY KEY,code TEXT,src TEXT,mode TEXT,phase TEXT,error TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS ltx_subtitles(h TEXT PRIMARY KEY,url TEXT NOT NULL)')
-        self.db.execute("""CREATE TRIGGER IF NOT EXISTS forget_subtitle AFTER UPDATE OF phase ON tasks
-            WHEN NEW.phase IN ('done','cancelled') BEGIN DELETE FROM ltx_subtitles WHERE h=NEW.h; END""")
+        self.db.execute('DROP TRIGGER IF EXISTS forget_subtitle')
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_subtitle AFTER DELETE ON tasks
+            BEGIN DELETE FROM ltx_subtitles WHERE h=OLD.h; END''')
         self.db.execute('CREATE TABLE IF NOT EXISTS page_metadata(h TEXT PRIMARY KEY,code TEXT NOT NULL,payload TEXT NOT NULL)')
-        self.db.execute("""CREATE TRIGGER IF NOT EXISTS forget_page AFTER UPDATE OF phase ON tasks
-            WHEN NEW.phase IN ('done','cancelled') BEGIN DELETE FROM page_metadata WHERE h=NEW.h; END""")
+        self.db.execute('DROP TRIGGER IF EXISTS forget_page')
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_page AFTER DELETE ON tasks
+            BEGIN DELETE FROM page_metadata WHERE h=OLD.h; END''')
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
@@ -762,11 +764,13 @@ class Bridge:
         return self.lib/(t['code']+(' - '+t['src']+'-'+t['h'][:10] if t['mode']=='version' else ''))
 
     def store_page(self,h,code,raw):
-        page=clean_page(raw,code)
+        page=self.load_page(h,code)
+        for site,fields in clean_page(raw,code).items():
+            page.setdefault(site,{}).update(fields)
+        page=clean_page(page,code) or self.load_page(h,code)
         if page:
             self.db.execute('INSERT OR REPLACE INTO page_metadata VALUES(?,?,?)',
                             (h,code,json.dumps(page,ensure_ascii=False,separators=(',',':'))))
-        else:self.db.execute('DELETE FROM page_metadata WHERE h=?',(h,))
 
     def load_page(self,h,code):
         row=self.db.execute('SELECT payload FROM page_metadata WHERE h=? AND code=?',(h,code)).fetchone()

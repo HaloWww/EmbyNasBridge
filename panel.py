@@ -8,10 +8,10 @@ hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
-slow_fields={'AUTO_PAUSE','SLOW_MINUTES','SLOW_KIB'}
+slow_fields={'SLOW_REQUEUE','AUTO_PAUSE','SLOW_MINUTES','SLOW_KIB'}
 fields.extend(sorted(slow_fields))
 limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
-defaults.update(AUTO_PAUSE='no',SLOW_MINUTES='10',SLOW_KIB='200')
+defaults.update(SLOW_REQUEUE='no',AUTO_PAUSE='no',SLOW_MINUTES='10',SLOW_KIB='200')
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -20,7 +20,7 @@ def load(env):
             raise RuntimeError("Unsafe settings permissions")
         values=json.loads(path.read_text())
         values.pop('STAGE',None)  # legacy path; old backups are never removed
-        for obsolete in 'QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD REMOVE_QB_AFTER_IMPORT SLOW_REQUEUE SLOW_NEW_SLOTS'.split():
+        for obsolete in 'QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD REMOVE_QB_AFTER_IMPORT SLOW_NEW_SLOTS'.split():
             values.pop(obsolete,None)
         if not set(values)<=set(fields): raise RuntimeError('Invalid settings keys')
         env.update(values)
@@ -53,7 +53,7 @@ def audit(app,detail):
     app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
 
 def audit_delta(app,before,delta):
-    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE'}
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE','AUTO_PAUSE'}
     parts=[]
     for key,value in sorted(delta.items()):
         if key in visible:parts.append(f'{key}: {before[key]} → {value}')
@@ -128,7 +128,7 @@ def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE','AUTO_PAUSE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')

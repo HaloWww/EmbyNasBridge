@@ -181,7 +181,8 @@ class Thunder:
 
     def slow_policy(self):
         return (int(self.env.get('SLOW_MINUTES','10'))*60,
-                int(self.env.get('SLOW_KIB','200'))*1024,int(self.env.get('MAX_DOWNLOADS','1')))
+                int(self.env.get('SLOW_KIB','200'))*1024,int(self.env.get('MAX_DOWNLOADS','1')),
+                self.env.get('SLOW_REQUEUE')=='yes')
 
     @staticmethod
     def hold_size(size):
@@ -240,7 +241,7 @@ class Thunder:
     def pause_choice(self,now,checking=None):
         db=self.app.db
         limit=int(self.env.get('MAX_DOWNLOADS','1'))
-        if self.env.get('AUTO_PAUSE')!='yes' or not self.online() or now<self.next_pause:return
+        if self.env.get('SLOW_REQUEUE')=='yes' or self.env.get('AUTO_PAUSE')!='yes' or not self.online() or now<self.next_pause:return
         if db.execute("SELECT 1 FROM thunder_yields WHERE state='issued' AND confirmed=0").fetchone():return
         # Never preempt for a recycled task. Keep all lanes busy if there
         # are only old items, and service new arrivals in submission order.
@@ -287,12 +288,12 @@ class Thunder:
             if parked and parked['state']=='paused':
                 if active<limit:
                     if (parked['phase']=='queued' and not parked['error'] and limit-active==1
-                            and self.env.get('AUTO_PAUSE')=='yes' and time.time()-parked['stamp']<90):
+                            and self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes' and time.time()-parked['stamp']<90):
                         return active,parked['replacement'],True
                     db.execute("UPDATE thunder_pauses SET state='resume',stamp=? WHERE h=? AND state='paused'",
                                (int(time.time()),parked['h']))
                     active+=1
-            if active<limit and self.env.get('AUTO_PAUSE')=='yes':
+            if active<limit and self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes':
                 # A manually paused job or a natural completion may already
                 # have freed the needed slot. A new task can use it directly.
                 first=db.execute("""SELECT t.h FROM tasks t JOIN thunder_jobs j USING(h)
@@ -384,6 +385,49 @@ class Thunder:
         else:return
         if changed:self.app.wake.set()
 
+    def can_yield(self,h,limit,received):
+        # Count only actual unfinished downloads. A queued replacement must be
+        # untouched; already rotated jobs cannot trigger a second round.
+        if self.env.get('SLOW_REQUEUE')!='yes' or self.slot_count()!=limit:return False
+        db=self.app.db
+        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR h=? LIMIT 1",(h,)).fetchone():return False
+        candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
+            WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
+            AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) ORDER BY t.rowid LIMIT 1""").fetchone()
+        if not candidate or not candidate[0]:return False
+        active=db.execute("""SELECT j.h,b.received,b.estimate
+            FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
+            WHERE t.phase='waiting' AND t.error='' AND j.tid!='' AND j.ready=0 AND j.files=''
+            AND NOT EXISTS(SELECT 1 FROM thunder_pauses p WHERE p.h=j.h)
+            AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)""").fetchall()
+        if len(active)!=limit or not any(x['h']==h and received>=x['received'] for x in active):return False
+        if self.share:
+            # Do not count bytes that might be released by the pending deletion.
+            try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+            except (ValueError,OSError,RuntimeError):return False
+            if self.hold_size(candidate[0])+sum(self.outstanding(x['h'],x['estimate'] or 8*2**30,x['received']) for x in active if x['h']!=h)>budget:return False
+        return not db.execute(
+            'SELECT 1 FROM thunder_parts WHERE h=? UNION ALL SELECT 1 FROM thunder_local WHERE h=?',(h,h)).fetchone()
+
+    def authorize_yield(self,p,now):
+        h=p['h']
+        old=self.samples.get(h)
+        policy=self.slow_policy()
+        n=p.get('received')
+        if (p.get('protocol')!='requeue-v2' or not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
+                or old['rate'] is None or not 0<=now-old['at']<=5 or now-old['start']<policy[0]
+                or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
+                or not self.can_yield(h,policy[2],n)):return {}
+        token=secrets.token_hex(16)
+        self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
+            VALUES(?,?,?,?,'issued',?)""",(h,p['nonce'],p['tid'],token,int(time.time())))
+        self.samples.pop(h,None)
+        return dict(permit=token,limit=policy[1])
+
     def slow_progress(self,p,now):
         h=p['h']
         policy=self.slow_policy()
@@ -406,6 +450,9 @@ class Thunder:
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
         if rate>=policy[1]:old['start']=now
+        if (p.get('protocol')=='requeue-v2' and now-old['start']>=policy[0]
+                and self.can_yield(h,policy[2],n)):
+            return dict(checkSlow='requeue-v2')
         return {}
 
     def cleared_folder(self,h):
@@ -1057,9 +1104,7 @@ class Thunder:
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
         require(not db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone())
-        # Old agents may retry this request across an upgrade. No new
-        # authorizations are issued, only receipts for earlier ones survive.
-        if p['op']=='yieldPermit':return {}
+        if p['op']=='yieldPermit':return self.authorize_yield(p,now)
         if p['op']!='progress':
             self.samples.pop(h,None)
             if p['op'] in ('finish','error'):

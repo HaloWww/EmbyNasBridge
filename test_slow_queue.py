@@ -49,6 +49,41 @@ class SlowQueue(unittest.TestCase):
 
     def phase(self,h):return self.db.execute('SELECT phase FROM tasks WHERE h=?',(h,)).fetchone()[0]
 
+    def test_slow_requeue_boundaries(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
+        h=self.keys[0]
+        j=self.t.row(h)
+        msg=dict(protocol='requeue-v2',h=h,nonce=j['nonce'],tid=j['tid'],received=0)
+        def progress():
+            return self.t.dispatch(dict(msg,op='progress',active=True,pct=0,total=9000000000),None)
+        def permit():
+            return self.t.dispatch(dict(msg,op='yieldPermit'),None)
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        self.assertFalse(progress())
+        for i in range(17):
+            self.clock+=10
+            self.assertFalse(progress())
+        self.clock+=10
+        self.assertTrue(progress()['checkSlow'])
+        self.cfg['SLOW_KIB']='100'
+        self.assertFalse(permit())
+        self.cfg['SLOW_KIB']='200'
+        self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(self.keys[5],))
+        self.assertFalse(permit())
+        self.db.execute("UPDATE tasks SET phase='queued' WHERE h=?",(self.keys[5],))
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=250000),None))
+        granted=permit()
+        self.assertIn('permit',granted)
+        receipt=dict(msg,op='yieldReceipt',deleted=True,permit=granted['permit'])
+        self.assertTrue(self.t.dispatch(receipt,None)['accepted'])
+        self.assertTrue(self.t.dispatch(receipt,None)['accepted'])
+        self.assertEqual(self.phase(h),'queued')
+        self.assertEqual(self.db.execute('SELECT uri FROM thunder_source WHERE h=?',(h,)).fetchone()[0],self.ed)
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[5]),'waiting')
+        self.assertEqual(self.phase(h),'queued')
+        self.assertFalse(self.t.can_yield(h,5,0))
+
     def test_fresh_tasks_can_use_all_slots(self):
         self.db.execute("UPDATE tasks SET phase='queued'")
         self.db.execute("UPDATE thunder_jobs SET tid='',detail='',pct=0")

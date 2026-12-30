@@ -75,11 +75,11 @@ class PageTest(unittest.TestCase):
         self.assertEqual(self.b.load_page(h,CODE)['ltx']['title'],'Title A')
         self.assertEqual(self.b.load_page(h,'TEST-124'),{})
         self.b.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(h,))
-        self.assertFalse(self.b.load_page(h,CODE))
+        self.assertEqual(self.b.load_page(h,CODE),bridge.clean_page(PAGE,CODE))
         self.assertEqual(self.submit()['phase'],'queued')
-        self.assertEqual(self.b.load_page(h,CODE),self.payload['page'])
+        self.assertEqual(self.b.load_page(h,CODE),bridge.clean_page(PAGE,CODE))
         self.b.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(h,))
-        self.assertFalse(self.b.load_page(h,CODE))
+        self.assertEqual(self.b.load_page(h,CODE),bridge.clean_page(PAGE,CODE))
 
     def test_local_ordinary_preempts_only_unclaimed_ordinary(self):
         self.payload['src']='JavDB'
@@ -142,6 +142,9 @@ class PageTest(unittest.TestCase):
         self.b.add_subtitle(task,CODE+'-LTX',files)
         self.assertEqual(len(files),1)
         self.b.db.execute("UPDATE tasks SET phase='done'")
+        self.assertTrue(self.b.db.execute('SELECT 1 FROM ltx_subtitles').fetchone())
+        self.b.db.execute("DELETE FROM tasks")
+        self.assertFalse(self.b.db.execute('SELECT 1 FROM page_metadata').fetchone())
         self.assertFalse(self.b.db.execute('SELECT 1 FROM ltx_subtitles').fetchone())
 
     def test_optional_srt_failure(self):
@@ -294,6 +297,8 @@ requests.sessions.Session.request=fixture
             self.assertEqual(meta.findtext('actor/name'),'Actor A')
             self.assertEqual(meta.findtext('studio'),'S')
             (d/'ready').unlink()
+            # Exercise a task with no historical page to merge.
+            self.b.db.execute('DELETE FROM page_metadata WHERE h=?',(task['h'],))
             self.b.store_page(task['h'],CODE,{'ltx':dict(code=CODE,title='Partial')})
             self.b.scrape(task)
             self.assertEqual(run.call_count,3)

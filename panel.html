@@ -48,7 +48,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','没有新任务时用满并发。新任务需要名额时，先检查 SSD 空间，确认暂停最慢的一路后再补位。原任务保留下载进度，有空位时优先恢复。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务到达时自动暂停最慢一路',SLOW_MINUTES:'低速提醒时长（分钟）',SLOW_KIB:'低速提醒阈值（KiB/s）',POLL:'后台调度间隔（秒）'}],
+['下载器','低速删除优先于暂停让位。仅在满额且有新任务排队时执行，每条任务最多删除让位一次。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务到达时自动暂停最慢一路',SLOW_REQUEUE:'低速时删除下载文件并排到队尾',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低速阈值（KiB/s）',POLL:'后台调度间隔（秒）'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -67,9 +67,10 @@ const tips={
  EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
  MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。迅雷先预留空间，先下完的先回传，媒体盘一次只写一部。',
+ SLOW_REQUEUE:'开启后会删除低速迅雷任务和下载文件，保留链接、字幕地址及刮削资料。轮到它时从头下载。剩余任务不超过并发上限时不删除。',
  AUTO_PAUSE:'需要虚拟机上的暂停控制器。一次只暂停一条，保留文件和迅雷任务。控制器离线时等下载自然完成，手动暂停的任务由你恢复。',
- SLOW_MINUTES:'低于提醒阈值持续多久才显示低速提示，填 1–1440 分钟。这项设置不会删除或暂停任务。',
- SLOW_KIB:'每约 10 秒按新增字节计算平均速度。低于此值时开始计时，只影响低速提醒。',
+ SLOW_MINUTES:'连续低于阈值达到这个时长才让位。修改后重新计时，填 1–1440 分钟。',
+ SLOW_KIB:'每约 10 秒按新增字节计算平均速度。达到阈值就重新计时。关闭低速删除后只提醒。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
@@ -113,7 +114,7 @@ function addHelp(box,input,k,label){
  btn.onclick=()=>opened?.btn===btn&&opened.pinned?close():open(true);
  line.append(name,btn);box.append(line,tip);
 }
-const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE'];
+const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE','SLOW_REQUEUE'];
 let key='',state,tab=0,changes={};
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
@@ -413,7 +414,7 @@ function show(){
   }).catch(e=>history.textContent=e.message);
  }
  if(name==='下载器')el('log').append(make('p','Windows 迅雷助手'+(state.thunderOnline?'在线':'离线')+'（重新读取可刷新）'));
- if(name==='下载器'&&state.values.AUTO_PAUSE==='yes'){
+ if(name==='下载器'&&state.values.AUTO_PAUSE==='yes'&&state.values.SLOW_REQUEUE!=='yes'){
    el('log').append(make('p',state.pauseController?'暂停控制器在线，按需让位，不留空位。':'暂停控制器未连接，下载继续，新任务等名额空出。'));
    if(!state.slowAgent)el('log').append(make('p','当前 Agent 未上报手动暂停状态。'));
  }

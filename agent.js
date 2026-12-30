@@ -205,13 +205,34 @@ async function yieldReceipt(p){
   localStorage.removeItem(mark);
   progressAck.delete(nonce);
 }
+async function yieldSlow(p){
+  const {h,nonce,tid}=p,path='T:\\Downloads\\'+h;
+  const ownedDownload=(p,t,path)=>ownedTask(p,t,path)&&runningDownload(t)&&validSize(t.size);
+  const check=await xunlei.tasks.detail({id:tid});
+  if(!ownedDownload(p,check,path))return;
+  const start=Date.now();
+  const {permit,limit}=await api({op:'yieldPermit',protocol:'requeue-v2',h,nonce,tid,received:check.progress.downloaded});
+  if(!/^[0-9a-f]{32}$/.test(permit))return;
+  const latest=await xunlei.tasks.detail({id:tid});
+  const elapsed=Date.now()-start;
+  const delta=latest?.progress?.downloaded-check.progress.downloaded;
+  if(ownedDownload(p,latest,path)&&latest.size===check.size&&elapsed>=0&&elapsed<5000&&
+     delta>=0&&delta<limit*Math.max(0.1,elapsed/1000)){
+    const mark='yield-'+permit;
+    localStorage.setItem(mark,'pending:'+tid);
+    const result=await xunlei.tasks.delete({id:tid,deleteFiles:true});
+    localStorage.setItem(mark,(result?.deleted===true?'deleted:':'kept:')+tid);
+  }
+  return yieldReceipt({h,nonce,tid,permit});
+}
 async function reportProgress(p,bytes,pct){
   const old=progressAck.get(p.nonce),now=Date.now();
   if(p.scheduler&&old&&old.tid===p.tid&&old.pct===pct&&old.total===bytes.total&&
       old.received===bytes.received&&old.active===bytes.active&&old.paused===bytes.paused&&
       now>=old.at&&now-old.at<10000)return;
-  await api({op:'progress',h:p.h,nonce:p.nonce,tid:p.tid,pct,...bytes});
+  const answer=await api({op:'progress',protocol:'requeue-v2',h:p.h,nonce:p.nonce,tid:p.tid,pct,...bytes});
   if(p.scheduler)progressAck.set(p.nonce,{at:now,tid:p.tid,pct,...bytes});
+  if(answer?.checkSlow==='requeue-v2'&&bytes.active&&p.scheduler)return yieldSlow(p);
 }
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
