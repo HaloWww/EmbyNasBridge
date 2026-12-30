@@ -23,13 +23,13 @@ def exchange(a,b,flag=2,dir_fd=-100):
 
 
 def series(files):
-    # Only accept a complete, ordered sequence of identically named MP4s.
+    # Only accept a complete, ordered sequence of identically named MP4 or WMV parts.
     if not 2<=len(files)<=12:return None
     key=None
     for index,f in enumerate(files,1):
-        m=re.fullmatch(r'([a-z0-9@_. -]*\d{2,9})([._ -])(?:0?([1-9])|(1[0-2]))([-_. ]C)?\.mp4',f['name'],re.I)
+        m=re.fullmatch(r'([a-z0-9@_. -]*\d{2,9})([._ -])(?:0?([1-9])|(1[0-2]))([-_. ]C)?\.(mp4|wmv)',f['name'],re.I)
         if not m or int(m[3] or m[4])!=index:return None
-        current=(m[1],m[2],m[5])
+        current=(m[1],m[2],m[5],m[6].lower())
         if key and key!=current:return None
         key=current
     return key[0]
@@ -45,6 +45,35 @@ def streams(path):
         require(s.get('extradata_hash') and 0<float(s['duration'])<86400 and int(s['nb_frames'])>0)
     require(abs(float(tracks[0]['duration'])-float(tracks[1]['duration']))<1)
     return tracks
+
+def join_wmv(paths,out):
+    """Remux ordered ASF parts without transcoding or dropping audio."""
+    import subprocess,tempfile
+    def probe(path):
+        data=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_data_hash','sha256',
+            '-show_entries','stream=codec_name,width,height,sample_rate,channels,extradata_hash:format=duration',
+            '-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL))
+        tracks=data['streams']
+        require([s['codec_name'] for s in tracks]==['wmv2','wmav2'])
+        duration=float(data['format']['duration'])
+        require(0<duration<86400)
+        return tracks,duration
+    tracks,seconds=zip(*(probe(path) for path in paths))
+    require(all(t==tracks[0] for t in tracks))
+    with tempfile.TemporaryDirectory() as work:
+        script=Path(work)/'concat.txt'
+        with script.open('x',encoding='utf8') as f:
+            for path in paths:
+                require(path.is_absolute() and not any(c in str(path) for c in "'\r\n"))
+                f.write("file '"+str(path)+"'\n")
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-xerror','-n','-f','concat','-safe','0',
+            '-protocol_whitelist','file','-i',str(script),'-map','0:v:0','-map','0:a:0','-c','copy',
+            '-f','matroska',str(out)],timeout=7200,check=True,stderr=subprocess.DEVNULL)
+    result,duration=probe(out)
+    for a,b in zip(tracks[0],result):
+        require(all(a.get(k)==b.get(k) for k in ('codec_name','width','height','sample_rate','channels')))
+    require(abs(sum(seconds)-duration)<1 and out.stat().st_size>sum(p.stat().st_size for p in paths)*.90)
+    return duration
 
 def join_mp4(paths,out,scratch=None,reserve=0):
     import subprocess,tempfile
@@ -204,7 +233,11 @@ class Thunder:
     def local_free(self):
         root=self.local_root()
         floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
-        return min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
+        # Leave room on the SMB quota for torrent metadata, allocation rounding
+        # and concurrent writes even when the host SSD has ample free space.
+        usage=shutil.disk_usage(root)
+        margin=min(2*2**30,usage.total//40)
+        return min(max(0,usage.free-margin)+floor,shutil.disk_usage(root.parent.parent).free)
 
     def outstanding(self,h,size,received):
         """Only charge bytes that are not already backed by the local SSD."""
@@ -717,7 +750,8 @@ class Thunder:
         # Run the regular conflict check against the common stem before doing any I/O.
         if not self.app.check_title(t,Path(base+'.mp4')):raise stop('分卷番号不明确，保留原件')
         paths=[folder/f['name'] for f in files]
-        dest=folder/(t['code']+'.mp4')
+        wmv=paths[0].suffix.lower()=='.wmv'
+        dest=folder/(t['code']+('.mkv' if wmv else '.mp4'))
         def inputs():
             result={}
             for i,path in enumerate(paths):
@@ -744,9 +778,9 @@ class Thunder:
                     raise stop('目标盘可用空间不足以合并分卷，保留原件')
                 temp=folder/('.joining-'+secrets.token_hex(12))
                 with self.library_write():
-                    self.app.note(t,'正在无损合并分卷并核对音视频帧数和时长')
+                    self.app.note(t,'正在无损合并 WMV 并核对音视频轨道和时长' if wmv else '正在无损合并分卷并核对音视频帧数和时长')
                     try:
-                        duration=join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
+                        duration=join_wmv(paths,temp) if wmv else join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
                         require(entries==inputs())
                         with temp.open('rb') as f:os.fsync(f.fileno())
                         pending=(temp.name,json.dumps(entries),self.signature(temp),duration)
@@ -859,6 +893,52 @@ class Thunder:
             folder.rmdir()
         return 'done'
 
+    def requeue_empty_magnet(self,h):
+        # An ordinary retry just polls the same failed Thunder ID. Reissue
+        # only when both the receipt and the dedicated SMB folder are empty
+        # of media. Never unlink anything or detach a partially written file.
+        if not self.share or not re.fullmatch('[0-9a-f]{40}',h):return False
+        db=self.app.db
+        failed=db.execute("""SELECT j.nonce,j.tid FROM thunder_jobs j JOIN tasks t USING(h)
+            JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
+            WHERE j.h=? AND t.phase='waiting' AND t.error=j.detail AND j.detail IN (?,?)
+            AND j.tid!='' AND j.files='' AND j.ready=0 AND j.pct=0
+            AND b.received=0 AND b.finished=0 AND coalesce(s.uri,'')='' AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_parts WHERE h=j.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=j.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields WHERE h=j.h AND state='issued')""",
+            (h,'错误：迅雷报告磁力下载失败，请检查迅雷中的任务详情',
+             '错误：未找到唯一可回传的完整主视频，请检查文件列表')).fetchone()
+        if not failed:return False
+        def fail(exc):raise exc
+        try:
+            folder=self.local_root()/h
+            if not folder.is_dir() or folder.resolve()!=folder:return False
+            torrent=False
+            for parent,dirs,files in os.walk(folder,onerror=fail):
+                if any((Path(parent)/d).is_symlink() for d in dirs):return False
+                for name in files:
+                    path=Path(parent)/name
+                    st=path.lstat()
+                    if not stat.S_ISREG(st.st_mode):return False
+                    if name.lower()==h+'.torrent':torrent=True
+                    elif path.suffix.lower()!='.txt' or st.st_size>4096:return False
+            if not torrent:return False
+        except (OSError,ValueError,RuntimeError):return False
+        db.execute('SAVEPOINT empty_magnet')
+        try:
+            require(db.execute("""UPDATE thunder_jobs SET nonce=?,tid='',detail=''
+                WHERE h=? AND nonce=? AND tid=?""",(secrets.token_hex(16),h,*failed)).rowcount==1)
+            require(db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND error!=''",(h,)).rowcount==1)
+        except BaseException:
+            db.execute('ROLLBACK TO empty_magnet')
+            raise
+        finally:db.execute('RELEASE empty_magnet')
+        self.holds.discard(h)
+        self.local_dirty=True
+        self.app.wake.set()
+        return True
+
     def retry(self,h):
         db=self.app.db
         with self.lock:
@@ -880,6 +960,7 @@ class Thunder:
         floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
         budget=free+sum(held.values())-floor
         rows=db.execute('''SELECT j.h,j.tid,j.detail,coalesce(s.estimate,8589934592) size,
+            EXISTS(SELECT 1 FROM thunder_offers o WHERE o.h=j.h AND o.nonce=j.nonce) offered,
             coalesce(s.received,0) received FROM thunder_jobs j JOIN tasks t USING(h)
             LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
             AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
@@ -895,11 +976,18 @@ class Thunder:
             # Allocation may have grown since the initial free-space sample.
             budget=min(budget,self.local_free()+sum(held.values())-floor)
         budget-=pending
+        # An offer can be in flight or its acknowledgement lost. Charge it
+        # before new jobs, but don't allocate its bytes again on the SMB disk.
+        if self.share:
+            for r in rows:
+                if not r['tid'] and r['offered'] and not r['detail'].startswith('错误'):
+                    budget-=self.hold_size(r['size'])
+                    self.holds.add(r['h'])
         blocked=set()
         for r in rows:
             if r['detail'].startswith('错误'):continue
             h=r['h']
-            if r['tid']:continue
+            if r['tid'] or (self.share and r['offered']):continue
             amount=self.hold_size(r['size'])
             if amount<=budget:
                 budget-=amount
@@ -1156,7 +1244,17 @@ class Thunder:
                         continue
                     if row['h'] not in self.holds:continue
                 if self.share and not row['tid']:
-                    db.execute('INSERT OR IGNORE INTO thunder_offers VALUES(?,?)',(row['h'],row['nonce']))
+                    # Hand the physical reservation to Thunder BEFORE create().
+                    # Keeping .hold until its next poll would require twice the
+                    # quota when Thunder preallocates the .xltd immediately.
+                    root=self.local_root()
+                    folder=root/row['h']
+                    if not folder.is_dir() or folder.resolve()!=folder:continue
+                    hold=root/'.bridge-space'/(row['h']+'.hold')
+                    if not db.execute('SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(row['h'],row['nonce'])).fetchone():
+                        if not hold.is_file() or hold.is_symlink():continue
+                        hold.unlink()
+                        db.execute('INSERT INTO thunder_offers VALUES(?,?)',(row['h'],row['nonce']))
                 jobs.append(dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri']))
             if many:return dict(jobs=jobs)
             return jobs[0] if jobs else {}
@@ -1297,7 +1395,7 @@ class Thunder:
                 names.add(name.casefold())
                 videos+=ext in VIDEO
                 orig=f.get('original',name)
-                require(orig in (name,'index.html'))
+                require(orig in (name,'index.html') or (orig=='.'+name and re.fullmatch(r'[a-z]{2,12}-\d{2,6}[_-]4k\.(?:mp4|ass|ssa|srt|vtt|idx|sub)',name,re.I)))
                 clean.append(dict(name=name,size=size,progress=1,original=orig))
             require(videos==1 or (direct and videos==len(clean) and series(clean)))
             src=db.execute('SELECT uri FROM thunder_source WHERE h=?',(h,)).fetchone()
@@ -1305,7 +1403,7 @@ class Thunder:
                 from urllib.parse import unquote
                 require(len(clean)==1 and clean[0]['size']==int(src[0].split('|')[3]))
                 require(clean[0]['name']==unquote(src[0].split('|')[2]))
-            else:require(all(f['name']==f['original'] for f in clean))
+            else:require(all(f['original'] in (f['name'],'.'+f['name']) for f in clean))
             if p.get('mainOnly') is True:
                 require(len(clean)==1 and not (src and src[0]))
                 clean[0]['mainOnly']=True

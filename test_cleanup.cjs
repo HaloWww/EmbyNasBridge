@@ -134,6 +134,13 @@ sandbox.api=async p=>{
  assert.deepEqual(receipts,[true]);
  assert.equal(deleted,before);
  console.log('PASS legacy slow responses cannot delete active downloads');
+ const dotted=[{name:'.ABC-123_4K.mp4',size:7854321,status:'done'},{name:'.ABC-123_4K.ass',size:1234,status:'done'}];
+ let hidden;
+ sandbox.xunlei.tasks.detail=async()=>({...running,status:'done',meta:{opts:{path:original},res:{files:dotted}}});
+ sandbox.api=async p=>{if(p.op==='plan')hidden=p.files;return {native:true,turn:true}};
+ await sandbox.job({...active,ed2k:null});
+ assert.deepEqual(Array.from(hidden,f=>f.name),['ABC-123_4K.mp4','ABC-123_4K.ass']);
+ assert.equal(hidden[1].original,dotted[1].name);
  const token='7'.repeat(32);
  claim.set(slot,'712');
  sandbox.xunlei.tasks.detail=async()=>running;
@@ -165,6 +172,15 @@ sandbox.api=async p=>{
  console.log('PASS slow requeue checks ownership, completion and receipt');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
+const pair=[1,2].map(i=>({name:'heydouga4030-1635-'+i+'.wmv',size:2400000000}));
+assert.equal(sandbox.numberedParts(pair).length,2);
+assert.equal(sandbox.numberedParts([pair[0],{...pair[1],name:'heydouga4030-1635-2.mp4'}]),null);
+assert(!sandbox.completeSeries(pair,[pair[1]]));
+assert(!sandbox.splitVideo([{name:'Kirari Vol 3 – Example (MKD-03).avi'}]));
+assert(sandbox.splitVideo([{name:'Kirari Vol 3 – Example (MKD-04).avi'}]));
+const feature={name:'ABC-123.mp4',size:2900000000};
+assert.equal(sandbox.chooseFiles([feature,{name:'UUE29.mp4',size:65753642}],null).length,1);
+assert.equal(sandbox.chooseFiles([feature,{name:'ABC-123-2.mp4',size:65753642}],null).length,0);
 const multi=[
  {name:'a.mp4',size:13890047,status:'done',i:0},
  {name:'other.mkv',size:15089082,status:'done',i:1},

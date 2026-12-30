@@ -83,6 +83,8 @@ function ambiguousVideo(f){
 function splitVideo(files){
   if(files.some(ambiguousVideo))return true;
   const names=files.filter(f=>video.test(f.name)).map(f=>f.name.normalize('NFKC').toUpperCase().replace(video,''));
+  if(names.length===1&&/^KIRARI VOL (\d{1,2}) [–-] [^()]+ \(MKD-(\d{2})\)$/.test(names[0])&&
+     Number(names[0].match(/VOL (\d+)/)[1])===Number(names[0].slice(-3,-1)))return false;
   const roots=new Set(names);
   return names.some(name=>{
     // A Japanese series volume inside a descriptive title is not a disc suffix.
@@ -102,12 +104,12 @@ function numberedParts(list){
   for(const f of list){
     if(subtitle.test(f.name)&&f.download!==false)return null;
     if(!video.test(f.name)){if(ambiguousVideo(f))return null;continue;}
-    const m=f.name.match(/^([a-z0-9@_. -]*\d{2,9})([._ -])(0?[1-9]|1[0-2])([-_. ]C)?\.mp4$/i);
+    const m=f.name.match(/^([a-z0-9@_. -]*\d{2,9})([._ -])(0?[1-9]|1[0-2])([-_. ]C)?\.(mp4|wmv)$/i);
     if(!m){
       if(!discardableClip(f))return null;
       continue;
     }
-    const id=JSON.stringify([m[1],m[2],m[4]]);
+    const id=JSON.stringify([m[1],m[2],m[4],m[5].toLowerCase()]);
     if(key&&key!==id)return null;
     key=id;
     parts.push({f,n:Number(m[3])});
@@ -125,6 +127,10 @@ function completeSeries(list,files){
   return !!parts&&parts.length===files.length&&parts.every((f,i)=>f.name===files[i].name&&f.size===files[i].size);
 }
 function discardableClip(f){
+  if(validSize(f.size)&&f.size<=64*1024**2&&/^(?:UUE?\d{2}\.mp4|594\.wmv)$/i.test(f.name))return true;
+  if(validSize(f.size)&&f.size<=32*1024**2&&/\.(mp4|wmv)$/i.test(f.name)&&
+     /(?:gm\.gm85\.cc|uuf39\.com|直播|赌场|荷官|裸聊|视频聊天|聊天网|遊戲|游戏|试玩|試玩)/i.test(f.name)&&
+     !splitVideo([f])&&!/[a-z]{2,12}[-_ ]+\d{2,9}/i.test(f.name))return true;
   return !/\.(iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf)$/i.test(f.name)&&validSize(f.size)&&f.size<=32*1024**2&&!splitVideo([f])&&
     !/(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|[a-z]{2,12}[-_ ]*\d{2,9})(?![a-z0-9])/i.test(f.name);
 }
@@ -262,7 +268,7 @@ async function job(p){
     if(!inTaskFolder(t.meta?.opts?.path,path,true))return refuse('folder');
     if(!Array.isArray(list)||!list.length||!list.every(safeFile))return refuse('unsafe');
     if(!Array.isArray(p.files)||!p.files.length||!completeSeries(list,p.files))return refuse('series');
-    if(list.some(f=>subtitle.test(f.name)&&f.download!==false&&!p.files.some(r=>r.name===f.name&&r.size===f.size)))
+    if(list.some(f=>subtitle.test(f.name)&&f.download!==false&&!p.files.some(r=>(r.original||r.name)===f.name&&r.size===f.size)))
       return refuse('subtitle');
     if(!p.files.every(f=>list.filter(item=>item.status==='done'&&
         item.name===(f.original||f.name)&&item.size===f.size).length===1))return refuse('manifest');
@@ -323,7 +329,7 @@ async function job(p){
     return api({...p,op:'error',reason:'files'});
   if(list.some(f=>!video.test(f.name)&&ambiguousVideo(f)))return api({...p,op:'error',reason:'multipart'});
   const candidates=list.map((f,i)=>({
-    name:expected?expected.name:f.name,original:f.name,size:f.size,i,status:f.status,download:f.download
+    name:expected?expected.name:f.name.replace(/^\.(?=[a-z]{2,12}-\d{2,6}[_-]4k\.(?:mp4|ass|ssa|srt|vtt|idx|sub)$)/i,''),original:f.name,size:f.size,i,status:f.status,download:f.download
   })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
   const parts=!expected&&splitVideo(candidates)?numberedParts(candidates):null;
   if(!parts&&splitVideo(candidates))return api({...p,op:'error',reason:'multipart'});

@@ -292,7 +292,14 @@ with tempfile.TemporaryDirectory() as d:
 from thunder import series,join_mp4
 from unittest.mock import patch
 import shutil,subprocess
-for base in ['489155.com@FC2PPV-4949097-{}-C.mp4','FC2-PPV-4856696_{}.mp4']:
+import bridge
+for code,name in [('021014-540','3xplanet_021014-540-carib-high_1.mp4'),('032715-004','002_3xplanet_1pondo  032715_004.mp4'),('092415-159','1pon-092415_159-1080p.mp4'),
+                  ('MKD-S03','Kirari Vol 3 – Example (MKD-03).avi'),('HEYDOUGA-4030-1635','heydouga4030-1635.mp4')]:
+    bridge.Bridge.check_title({'code':code},Path(name))
+try:bridge.Bridge.check_title({'code':'032715-001'},Path('1pondo-032715_004.mp4'))
+except bridge.Stop:pass
+else:raise AssertionError('mismatched date')
+for base in ['heydouga4030-1635-{}.wmv','489155.com@FC2PPV-4949097-{}-C.mp4','FC2-PPV-4856696_{}.mp4']:
     seq=[dict(name=base.format(i)) for i in range(1,4)]
     assert series(seq) and series(seq[:2])
     for bad in [seq[:1],seq[::2],seq[::-1],seq+seq,seq+[dict(name='other_4.mp4')]]:

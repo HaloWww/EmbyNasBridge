@@ -935,10 +935,23 @@ class Bridge:
     @staticmethod
     def check_title(t,video):
         code=code_of(t['code'])
-        actual=filename_code(video.stem)
+        stem=video.stem
+        # Site prefixes are not part of the six-digit calendar identifier.
+        if re.fullmatch(r'\d{6}-\d{3}',code):
+            ids=re.findall(r'(?<!\d)(\d{6})[-_ ](\d{3})(?!\d)',stem)
+            if any('-'.join(pair)!=code for pair in ids):raise Stop('下载影片番号与任务不符，未入库，请核对')
+            if ids:
+                stem=re.sub(r'(?i)^(?:\d{3}_)?3xplanet_(?=1pon(?:do)?[-_ ]|\d{6}[-_ ]\d{3})','',stem)
+                stem=re.sub(r'(?i)(?<![a-z0-9])1pon(?:do)?[-_ ]+(?=\d{6}[-_ ]\d{3})','',stem)
+        volume=re.fullmatch(r'Kirari Vol (\d{1,2}) [–-] [^()]+ \(MKD-(\d{2})\)',stem,re.I)
+        if volume and int(volume[1])==int(volume[2]) and code=='MKD-S'+volume[2]:
+            stem=code
+        if re.fullmatch(r'HEYDOUGA-\d{4}-\d{3,4}',code) and re.fullmatch(resource_pattern(code),stem,re.I):
+            return code
+        actual=filename_code(stem)
         # No name hint is common; contradictory identifiers must not be treated as no hint.
-        tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',video.stem)
-        if split_hint(video.stem):
+        tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',stem)
+        if split_hint(stem):
             raise Stop('疑似分卷正片，禁止只入库最大文件，已保留全部下载')
         # JavDB lists 300MIUM titles as MIUM. Preserve other numeric studios.
         allowed={code}
@@ -2480,8 +2493,13 @@ class API(BaseHTTPRequestHandler):
             elif self.path in ('/retry','/settings/retry'):
                 app.db.execute("DELETE FROM index_wait WHERE h=? AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))
                 app.db.execute("UPDATE deferred SET due=0 WHERE h=?",(p['h'],))
-                app.thunder.retry(p['h'])
-                if self.path=='/settings/retry' and app.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='skipped'",(p['h'],)).fetchone():
+                with app.thunder.lock:
+                    requeued=self.path=='/settings/retry' and app.thunder.requeue_empty_magnet(p['h'])
+                if not requeued:app.thunder.retry(p['h'])
+                if requeued:
+                    result={'retried':1}
+                    app.progress.pop(p['h'],None)
+                elif self.path=='/settings/retry' and app.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='skipped'",(p['h'],)).fetchone():
                     if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
                     try:
                         if not app.recheck(p['h']):raise Stop('同番号任务正在进行')

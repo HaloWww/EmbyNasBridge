@@ -32,6 +32,28 @@ class SharedDiskTests(unittest.TestCase):
         self.t.assign(h,estimate=4096)
         self.t.prepare(h,self.dest)
 
+    def test_empty_retry_requires_unstarted_task_and_no_media(self):
+        folder=self.share/self.h
+        folder.mkdir()
+        (folder/(self.h+'.torrent')).write_bytes(b'fixture')
+        msg='错误：迅雷报告磁力下载失败，请检查迅雷中的任务详情'
+        db=self.app.db
+        db.execute("UPDATE tasks SET error=?",(msg,))
+        db.execute("UPDATE thunder_jobs SET tid='44',detail=?",(msg,))
+        old=self.t.row(self.h)['nonce']
+        media=folder/'movie.mp4.xltd'
+        media.write_bytes(b'x')
+        self.assertFalse(self.t.requeue_empty_magnet(self.h))
+        self.assertEqual(media.read_bytes(),b'x')
+        media.unlink()
+        db.execute("UPDATE thunder_space SET received=1")
+        self.assertFalse(self.t.requeue_empty_magnet(self.h))
+        db.execute("UPDATE thunder_space SET received=0")
+        self.assertTrue(self.t.requeue_empty_magnet(self.h))
+        self.assertNotEqual(old,self.t.row(self.h)['nonce'])
+        self.assertFalse(self.t.requeue_empty_magnet(self.h))
+        self.assertTrue((folder/(self.h+'.torrent')).exists())
+
     def poll(self):
         return self.t.dispatch(dict(op='poll',many=True),None)['jobs']
 
@@ -72,7 +94,9 @@ class SharedDiskTests(unittest.TestCase):
         db.execute('UPDATE thunder_space SET estimate=?',(9*2**30,))
         db.execute('UPDATE thunder_space SET estimate=? WHERE h=?',(2**29,'1'*40))
         budget=self.t.hold_size(2**29)
-        self.t.local_free=lambda:budget
+        # One unacknowledged 9 GiB offer must still count against free space.
+        offered=self.t.hold_size(9*2**30)
+        self.t.local_free=lambda:budget+offered
         now=thunder.time.monotonic()
         self.t.last=now
         # Ambiguous old recipients, durable offers, pauses and in-flight leases
@@ -87,11 +111,11 @@ class SharedDiskTests(unittest.TestCase):
         self.assertEqual(self.t.slot_count(),4)
         db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",('1'*40,))
         # Don't actually allocate a large file in this regression test.
-        self.assertEqual(self.t.reservations(dict(free=budget),now)['wanted'],{'1'*40:budget})
+        self.assertEqual(self.t.reservations(dict(free=budget+offered),now)['wanted'],{'1'*40:budget})
         self.assertEqual(self.t.admissions(5),(5,None,False))
         db.execute("UPDATE tasks SET phase='queued' WHERE h=?",('1'*40,))
         db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",('a'*40,))
-        self.t.local_free=lambda:budget-1
+        self.t.local_free=lambda:budget+offered-1
         self.t.local_reservations(now)
         self.assertEqual(self.t.admissions(5),(5,None,False))
 
@@ -113,11 +137,27 @@ class SharedDiskTests(unittest.TestCase):
         db.execute('INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs WHERE h=?',(self.h,))
         self.assertEqual(self.t.admissions(1),(1,None,False))
 
+    def test_handoff_cannot_charge_twice_or_offer_space_to_another_job(self):
+        budget=self.t.hold_size(4096)
+        self.t.local_free=lambda:budget
+        self.t.local_reservations(thunder.time.monotonic())
+        hold=self.share/'.bridge-space'/(self.h+'.hold')
+        self.assertEqual(hold.stat().st_size,budget)
+        self.t.local_free=lambda:0
+        first,=self.poll()
+        self.assertFalse(hold.exists())
+        self.add('b'*40)
+        self.t.local_free=lambda:budget
+        again,=self.poll()
+        self.assertEqual(again['nonce'],first['nonce'])
+        self.assertFalse(hold.exists())
+
     def test_five_jobs_completion_order_and_no_http(self):
         for c in 'bcde':self.add(c*40)
         jobs=self.poll()
         self.assertEqual(len(jobs),5)
-        self.assertEqual(len(list((self.share/'.bridge-space').glob('*.hold'))),5)
+        self.assertEqual(len(list((self.share/'.bridge-space').glob('*.hold'))),0)
+        self.assertEqual(self.app.db.execute('SELECT count(*) FROM thunder_offers').fetchone()[0],5)
         plans=[self.finish(job) for job in jobs[::-1]]
         self.assertTrue(self.t.dispatch(plans[-1],None)['wait'])
         for p in plans:
@@ -173,7 +213,7 @@ class SharedDiskTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.t.local_sources(self.h,f['files'])
         duplicate.unlink()
         self.assertTrue(self.t.dispatch(f,None)['native'])
-        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0)):
+        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0,total=90*2**30)):
             self.t.copy_local()
         self.assertFalse(self.t.row(self.h)['ready'])
 
@@ -202,7 +242,7 @@ class SharedDiskTests(unittest.TestCase):
         self.assertTrue(src.exists())
 
     def test_space_and_mount(self):
-        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0)):
+        with patch('thunder.shutil.disk_usage',return_value=SimpleNamespace(free=0,total=90*2**30)):
             self.assertEqual(self.poll(),[])
         self.share.rename(self.share.with_name('offline'))
         self.assertEqual(self.poll(),[])
