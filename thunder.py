@@ -8,7 +8,7 @@ class MergeError(ValueError):pass
 
 MAX=4*1024**2
 BATCH=8*MAX
-VIDEO={'.mp4','.mkv','.avi','.mov','.wmv','.ts','.m4v','.webm'}
+VIDEO={'.mp4','.mkv','.avi','.mov','.wmv','.ts','.m4v','.webm','.iso','.m2ts','.mts','.vob','.flv','.rmvb','.mpg','.mpeg','.3gp','.asf','.m2v','.divx','.ogv','.mxf'}
 SUB={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
 EMPTY_ED2K='错误：迅雷报告 ED2K 下载失败，已确认下载量为 0 字节'
 def require(ok):

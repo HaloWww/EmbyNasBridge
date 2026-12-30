@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.21
+// @version      0.7.22
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -36,7 +36,7 @@ function ed2k(raw,match){
     let name=decodeURIComponent(m[1]);
     if(/[\u0000-\u001f\u007f"<>|:*/?\\]|%[a-f0-9]{2}/i.test(name)||!match.test(name))return;
     // Move only a standalone trailing label; never truncate arbitrary suffixes.
-    const video=name.match(/^(.+?)(\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm))([ \u00a0\u3000]+LTX)?$/i);
+    const video=name.match(/^(.+?)(\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm|iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf))([ \u00a0\u3000]+LTX)?$/i);
     if(!video)return;
     if(video[3])name=video[1]+(/(?:^|[-_. ])LTX$/i.test(video[1])?'':'-LTX')+video[2];
     if(name.startsWith('.')||new TextEncoder().encode(name).length>240)return;
@@ -45,7 +45,9 @@ function ed2k(raw,match){
 }
 function codeMatch(code){
   const fc2=/^FC2-(?:PPV-)?(\d{5,9})$/.exec(code);
-  const pattern=fc2?'FC2[-_. ]*(?:PPV[-_. ]*)?'+fc2[1]:code.replace(/-/g,'[-_. ]*');
+  const serial=/^([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})$/.exec(code);
+  const pattern=fc2?'FC2[-_. ]*(?:PPV[-_. ]*)?'+fc2[1]:
+    serial?serial[1]+'[-_. ]*0*'+serial[2].replace(/^0+(?=\d)/,''):code.replace(/-/g,'[-_. ]*');
   return new RegExp('(^|[^A-Z0-9])'+pattern+'(?![A-Z0-9])','i');
 }
 function magnetId(raw,match,label){
@@ -241,7 +243,7 @@ async function readMovie(key,req){
         if(b.disabled||!caption)return false;
         const named=codePattern.test(caption);
         const link=/磁力|magnet|ed2k|电驴|電驢/i.test(caption);
-        return (named&&(link||/\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm)\b/i.test(caption)))||
+        return (named&&(link||/\.(?:mp4|mkv|mov|avi|m4v|ts|wmv|webm|iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf)\b/i.test(caption)))||
           (link&&codePattern.test(title)&&!/[a-z]{2,18}[-_ ]?\d{2,}/i.test(caption));
       });
     if(!copies.length&&!files.size&&!codePattern.test(title))continue;

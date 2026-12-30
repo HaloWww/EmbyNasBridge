@@ -61,7 +61,7 @@ function inTaskFolder(actual,root,bt){
   const child=dir.slice(root.length+1);
   return bt&&dir.startsWith(root+'\\')&&safePart(child);
 }
-const video=/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm)$/i;
+const video=/\.(mp4|mkv|avi|mov|wmv|ts|m4v|webm|iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf)$/i;
 const subtitle=/\.(srt|ass|ssa|vtt|sub|idx)$/i;
 const validSize=n=>Number.isSafeInteger(n)&&n>0&&n<120*2**30;
 function ed2kFile(uri){
@@ -75,7 +75,7 @@ function ed2kFile(uri){
 // A short second chapter must never be discarded as an advertising clip.
 function ambiguousVideo(f){
   // Even unsupported formats must prevent whole-task deletion.
-  if(/\.(mts|m2ts|vob|flv|rmvb|mpg|mpeg|3gp|asf|iso)$/i.test(f.name))return true;
+
   if(!video.test(f.name))return false;
   const stem=f.name.normalize('NFKC').replace(video,'');
   return /\d{2,}(?:[AB上下]|(?:part|cd|disc|disk|vol)\d+)(?:[._ -]|$)|\d{2,}[._ -]+(?:0|00|[1-9]\d)(?:[._ -]|$)/i.test(stem);
@@ -85,6 +85,8 @@ function splitVideo(files){
   const names=files.filter(f=>video.test(f.name)).map(f=>f.name.normalize('NFKC').toUpperCase().replace(video,''));
   const roots=new Set(names);
   return names.some(name=>{
+    // A Japanese series volume inside a descriptive title is not a disc suffix.
+    name=name.replace(/([\u3040-\u9fff])\s+VOL\.\d{2,3}\s+(?=[\u3040-\u9fff])/g,'$1 ');
     if(/(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)/.test(name))return true;
     const m=name.match(/^(.+?)[ ._-]+(?:\d{1,2}|[AB]|上|下)(?:[ ._-]+(?:LTX|C))?$/);
     if(!m||!/\d{2,}/.test(m[1]))return false;
@@ -123,7 +125,7 @@ function completeSeries(list,files){
   return !!parts&&parts.length===files.length&&parts.every((f,i)=>f.name===files[i].name&&f.size===files[i].size);
 }
 function discardableClip(f){
-  return validSize(f.size)&&f.size<=32*1024**2&&!splitVideo([f])&&
+  return !/\.(iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf)$/i.test(f.name)&&validSize(f.size)&&f.size<=32*1024**2&&!splitVideo([f])&&
     !/(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|[a-z]{2,12}[-_ ]*\d{2,9})(?![a-z0-9])/i.test(f.name);
 }
 function chooseFiles(list,expected){

@@ -154,6 +154,22 @@ class PageTest(unittest.TestCase):
             self.assertFalse(files)
             self.assertEqual(note.call_args.kwargs['level'],'warn')
 
+    def test_javdb_editions(self):
+        for i,(code,name) in enumerate([('CWPBD-99','CWPBD-099-C-4K.60帧.mp4'),
+                ('MKBD-S77','av4ch.com@MKBD-S77.iso'),('SKY-247','SKY-247 黄金天使 Vol.22 中文标题.mp4'),
+                ('HEYDOUGA-4030-865','HEYDOUGA-4030-865.mp4')]):
+            uri=f'ed2k://|file|{name}|22222222222|'+str(i)*32+'|/'
+            out=self.b.enqueue(dict(code=code,ed2k=uri,src='JavDB'))
+            self.assertEqual(out['phase'],'queued')
+            self.b.check_title(dict(code=code),Path(name))
+        for bad in ('CWPBD-990.mp4','CWPBD-099 XXX-123.mp4','CWPBD-099-CD2.mp4'):
+            with self.assertRaises(bridge.Stop):self.b.check_title(dict(code='CWPBD-99'),Path(bad))
+        f=self.root/'disc.iso'
+        f.write_bytes(bytes(32768)+b'XCD001'+bytes(3000))
+        self.assertFalse(bridge.disc_header(f))
+        with f.open('ab') as stream:stream.write(b'BDMV')
+        self.assertTrue(bridge.disc_header(f))
+
     def test_validation(self):
         plots=bridge.clean_page(dict(ltx=dict(code=CODE,plot='LTXLib 影片資料庫'),
                                      javdb=dict(code=CODE,plot='Original synopsis')),CODE)

@@ -63,6 +63,11 @@ sandbox.api=async p=>{
  assert.equal(sandbox.chooseFiles(pair,null).length,0);
  assert.equal(sandbox.completeSeries(pair,[pair[0]]),false);
  assert.equal(sandbox.splitVideo([{name:'080826-101.mp4'}]),false);
+ assert.equal(sandbox.splitVideo([{name:'SKY-247 黄金天使 Vol.22 中文标题.mp4'}]),false);
+ assert.equal(sandbox.splitVideo([{name:'SKY-247 Vol.22.mp4'}]),true);
+ assert.equal(sandbox.splitVideo([{name:'MKBD-S77.iso'}]),false);
+ assert.equal(sandbox.ed2kFile(ed2k.replace('ABC-103-LTX.mp4','MKBD-S77.iso')).name,'MKBD-S77.iso');
+ assert.equal(sandbox.discardableClip({name:'extra.iso',size:500}),false);
  const realApi=sandbox.api;
  sandbox.api=async p=>{assert.equal(p.deleted,true);throw Error('lost acknowledgement')};
  await assert.rejects(sandbox.job(job),/lost acknowledgement/);

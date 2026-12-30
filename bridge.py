@@ -19,17 +19,26 @@ gate = Lock()
 CHECKPOINT_BYTES=512*1024**2
 class Stop(Exception): pass
 class Deferred(Stop): pass
-VIDEO=('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
+VIDEO=('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm','.iso','.m2ts','.mts','.vob','.flv','.rmvb','.mpg','.mpeg','.3gp','.asf','.m2v','.divx','.ogv','.mxf')
 SUBS=('.srt','.ass','.ssa','.vtt','.sub','.idx')
 ART=('movie.nfo','thumb.jpg','poster.jpg','fanart.jpg')
 
 def uhd(w,h):
     return max(w,h)>=3840 or min(w,h)>=2160
 
+def disc_header(path):
+    # Inspect only the initial volume descriptors and directory metadata.
+    with path.open('rb') as source:
+        source.seek(32768)
+        data=source.read(2*1024*1024)
+    return (any(data[i+1:i+6] in (b'CD001',b'NSR02',b'NSR03') for i in range(0,65536,2048))
+            and any(token in data for token in (b'VIDEO_TS',b'BDMV',b'B\0D\0M\0V',b'V\0I\0D\0E\0O\0_\0T\0S')))
+
 def resolution(path):
     try:
-        res=subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file','-select_streams','V',
-            '-show_entries','stream=width,height','-of','json',str(path)],capture_output=True,timeout=25,check=True)
+        disc=Path(path).suffix.lower()=='.iso'
+        res=subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file,bluray' if disc else 'file','-select_streams','V',
+            '-show_entries','stream=width,height','-of','json',('bluray:' if disc else '')+str(path)],capture_output=True,timeout=25,check=True)
         sizes=[(int(s['width']),int(s['height'])) for s in json.loads(res.stdout)['streams']
                if s.get('width') and s.get('height')]
         return max(sizes,key=lambda p:p[0]*p[1]) if sizes else None
@@ -91,6 +100,7 @@ def write_nfo(tree,nfo):
 def split_hint(stem):
     import unicodedata
     s=unicodedata.normalize('NFKC',stem).upper()
+    s=re.sub(r'([\u3040-\u9fff])\s+VOL\.\d{2,3}\s+(?=[\u3040-\u9fff])',r'\1 ',s)
     if re.search(r'\d{2,}(?:[AB上下]|(?:PART|CD|DISC|DISK|VOL)\d+)(?:[._ -]|$)|\d{2,}[._ -]+(?:0|00|[1-9]\d)(?:[._ -]|$)',s):return True
     return bool(re.search(r'(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|'
                           r'\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)',s))
@@ -126,6 +136,14 @@ def code_of(s):
     if not isinstance(s,str) or not re.fullmatch(r'[A-Z0-9]{2,18}(?:-[A-Z0-9]{1,12}){1,3}',s):
         raise Stop('番号格式无效')
     return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
+
+def resource_pattern(code):
+    # Numeric serials may be padded differently on JavDB and on disk.
+    # Keep calendar IDs, FC2 and compound identifiers exact.
+    if re.fullmatch(r'FC2-\d{5,9}',code):return r'FC2[-_. ]*(?:PPV[-_. ]*)?'+code[4:]
+    m=re.fullmatch(r'([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})',code)
+    if m:return m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
+    return r'[-_. ]*'.join(code.split('-'))
 
 def ltx_subtitle(url,code):
     if not isinstance(url,str) or len(url)>400:return None
@@ -543,7 +561,7 @@ class Bridge:
                 if copy and file!=copy:continue
                 stem=task['code']+('-LTX' if task['src']=='LTX' else '')
                 if (path.is_absolute() and (path.parent==expected or path.parent.resolve()==dest.resolve())
-                    and path.stem==stem and file.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
+                    and path.stem==stem and file.suffix.lower() in VIDEO
                     and not file.is_symlink() and file.is_file() and file.stat().st_size>0):
                     present=True
                     if src.get('Size')==file.stat().st_size:
@@ -722,7 +740,7 @@ class Bridge:
         pattern=re.escape(code)+r'(?: *\[[^\[\]]{1,32}\])?'
         if (dest.parent not in roots or raw.is_symlink() or raw.parent.is_symlink()
             or not re.fullmatch(pattern,dest.name,re.I) or not (re.fullmatch(pattern,raw.stem,re.I) or self.titled_original(raw,code))
-            or raw.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')
+            or raw.suffix.lower() not in VIDEO
             or not raw.is_file() or not os.access(dest.parent,7)
             or (dest!=self.lib/code and (self.lib/code).exists())):
             raise Stop('普通版不是当前媒体库中可安全替换的独立目录')
@@ -823,10 +841,9 @@ class Bridge:
             m=re.fullmatch(r'ed2k://\|file\|([^|]{1,2048})\|([1-9]\d{0,11})\|([0-9a-fA-F]{32})\|/',ed if isinstance(ed,str) else '')
             if not m or p.get('magnet') or int(m[2])>=120*2**30:raise Stop('ED2K 链接格式或大小错误')
             name=unquote(m[1],errors='strict')
-            pattern=r'[-_. ]*'.join(c.split('-'))
-            if re.fullmatch(r'FC2-\d{5,9}',c):pattern=r'FC2[-_. ]*(?:PPV[-_. ]*)?'+c[4:]
+            pattern=resource_pattern(c)
             if (name.startswith('.') or re.search(r'[\x00-\x1f\x7f"<>|:*/?\\]|%[a-fA-F0-9]{2}',name)
-                or len(name.encode())>240 or Path(name).suffix.lower() not in ('.mp4','.mov','.mkv','.avi','.ts','.wmv','.m4v','.webm')
+                or len(name.encode())>240 or Path(name).suffix.lower() not in VIDEO
                 or not re.search(r'(?i)(?<![A-Z0-9])'+pattern+r'(?![A-Z0-9])',name)):
                 raise Stop('ED2K 文件名或番号不匹配')
             ed='ed2k://|file|'+quote(name,safe='')+'|'+m[2]+'|'+m[3].lower()+'|/'
@@ -884,7 +901,7 @@ class Bridge:
 
     def protect_owned(self,path,code):
         movies=[x for x in path.iterdir() if x.stem==code and x.suffix.lower() in
-                ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')]
+                VIDEO]
         return len(movies)!=1 or movies[0].is_symlink() or self.protected(movies[0],{})
 
     def upgradable(self,path,code):
@@ -922,8 +939,13 @@ class Bridge:
         # JavDB lists 300MIUM titles as MIUM. Preserve other numeric studios.
         allowed={code}
         if re.fullmatch(r'MIUM-\d{2,9}',code):allowed.add('300'+code)
-        if (actual and actual not in allowed) or any(
-                filename_code(token) not in allowed|{None} for token in tokens):
+        pattern=resource_pattern(code)
+        def mismatch(value):
+            return value and value not in allowed and not re.fullmatch(pattern,value,re.I)
+        # A compound identifier can be truncated by filename_code (e.g. HEYDOUGA-4030-865).
+        if code.count('-')>1 and re.search(r'(?i)(?<![a-z0-9])'+pattern+r'(?![a-z0-9])',video.stem):
+            allowed.add('-'.join(code.split('-')[:2]))
+        if mismatch(actual) or any(mismatch(filename_code(token)) for token in tokens):
             raise Stop('下载影片番号与任务不符，未入库，请核对')
         return actual
 
@@ -1246,7 +1268,7 @@ class Bridge:
 
     @staticmethod
     def subtitle_map(entries,stem):
-        videos=[Path(n) for n in entries if Path(n).suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')]
+        videos=[Path(n) for n in entries if Path(n).suffix.lower() in VIDEO]
         if len(videos)!=1:raise Stop('原版主文件不唯一')
         old=videos[0].stem
         names={}
@@ -1300,10 +1322,10 @@ class Bridge:
         entries={}
         for x in dest.iterdir():
             if x.is_symlink() or not x.is_file() or (x.name!='.bridge' and x.suffix.lower() not in
-                ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm','.jpg','.jpeg','.png','.webp','.nfo','.srt','.ass','.ssa','.vtt','.sub','.idx')):
+                VIDEO+('.jpg','.jpeg','.png','.webp','.nfo','.srt','.ass','.ssa','.vtt','.sub','.idx')):
                 raise Stop('旧目录有未知文件，停止覆盖')
             entries[x.name]=self.identity(x)
-        movies=[x for x in dest.iterdir() if x.suffix.lower() in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm')]
+        movies=[x for x in dest.iterdir() if x.suffix.lower() in VIDEO]
         if len(movies)!=1 or (t['mode']=='upgrade' and movies[0].stem!=t['code']):raise Stop('原视频不唯一或已变化')
         plan=self.replacement(t['h'])
         if not plan:raise Stop('缺少覆盖授权')
@@ -1612,10 +1634,14 @@ class Bridge:
         files={main:video}
         original=self.identity(video)
         size_px=self.dimensions(video)
-        if not size_px or min(size_px)<=0:raise Stop('无法确认视频分辨率，请检查 ffprobe 和源视频')
-        if self.separate(t['h']) and t['src']!='LTX' and not uhd(*size_px):
+        if not size_px or min(size_px)<=0:
+            if video.suffix.lower()!='.iso' or plan or not disc_header(video):
+                raise Stop('无法确认视频分辨率或光盘结构，保留源文件')
+            self.note(t,'已识别光盘镜像，分辨率未知，保留 ISO 并禁止覆盖',level='warn')
+            size_px=None
+        if self.separate(t['h']) and t['src']!='LTX' and (not size_px or not uhd(*size_px)):
             raise Stop('普通版未达到 4K，停止自动并存')
-        self.note(t,'视频分辨率 %d × %d'%size_px+(' · 4K' if uhd(*size_px) else ''))
+        if size_px:self.note(t,'视频分辨率 %d × %d'%size_px+(' · 4K' if uhd(*size_px) else ''))
         if t['mode']=='inbox' and t['src']=='LTX' and self.normal_inbox(t['h']):
             raise Stop('普通版目录禁止 LTX 覆盖')
         if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
@@ -1632,7 +1658,7 @@ class Bridge:
                 files[name]=sub
             if subs:
                 old_video=next(dest/n for n in entries if Path(n).suffix.lower() in
-                    ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm'))
+                    VIDEO)
                 before,after=duration(old_video),duration(video)
                 self.note(t,f'迁移外挂字幕：{len(subs)} 个文件')
                 if not before or not after or abs(before-after)>5:
@@ -1761,7 +1787,7 @@ class Bridge:
         if (temp/'.part').exists():raise Stop('暂存目录有未处理断点')
         self.clear_checkpoint(t['h'])
         with self.guard_publish(t,[temp/main] if moved else [temp/main,video]):
-            mark_quality(temp/'movie.nfo',size_px)
+            if size_px:mark_quality(temp/'movie.nfo',size_px)
             if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
             if not moved and self.identity(video)!=original:
                 raise Stop('源视频在写入期间变化，保留暂存文件，未入库')
@@ -2112,7 +2138,7 @@ class Bridge:
                     ignored+=1
                     continue
                 path=Path(folder)/name
-                if name.startswith('.') or path.suffix.lower() not in ('.mp4','.mkv','.avi','.mov','.m4v','.ts','.wmv','.webm'):continue
+                if name.startswith('.') or path.suffix.lower() not in VIDEO:continue
                 if re.search(r'(?i)(?:^|[_. -])(sample|trailer|partial|part|tmp)(?:[_. -]|$)',name):continue
                 try:
                     if path.is_symlink() or not path.is_file() or path.resolve()!=path or not path.stat().st_size:continue

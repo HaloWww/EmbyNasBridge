@@ -4,8 +4,10 @@ const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
 async function run(type){
   const fc=type.startsWith('fcrow'),jq=type.startsWith('jqrow');
-  const negative=fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
-  const code=fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const sample=type==='padded'?['CWPBD-99','CWPBD-099-C-4K.60帧.mp4']:
+    type==='iso'?['MKBD-S77','av4ch.com@MKBD-S77.iso']:null;
+  const negative=!!sample||fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
+  const code=sample?sample[0]:fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative,watch;
@@ -17,6 +19,7 @@ async function run(type){
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
   const calls=[],prompts=[],alerts=[],items=[row(code+'-HD','a'),row('B','b')];
+  if(sample)items[0]={...row(sample[1],'a'),href:'ed2k://|file|'+encodeURIComponent(sample[1])+'|22222222222|'+'a'.repeat(32)+'|/'};
   if(jq){
     items.push(row('[javdb.com]JQJ-016-LTX-无水印','d'));
     items[2].innerText='JQJ-016-LTX-无水印 高清 4.80GB';
@@ -121,6 +124,17 @@ async function run(type){
   const refresh=bar.children[3];
   assert.equal(direct,Number(negative));assert.equal(opened,0,'never open an LTX tab on page load');
   assert.equal(launched,'');
+  if(sample){
+    assert(items[1].button);
+    const b=items[0].button;
+    assert.match(b.title,/普通版/);
+    await b.onclick(event);
+    assert.equal(calls[1].body.src,'JavDB');
+    assert.equal(calls[1].body.code,code);
+    assert.equal(calls[1].body.ed2k,items[0].href);
+    console.log('PASS first ED2K row',code);
+    return;
+  }
   if(fc){
     for(const item of items.slice(2,6))assert.match(item.button.textContent,/虚拟机迅雷/);
     assert(!items[6].button);
@@ -437,7 +451,7 @@ async function testLinkHelpers(){
   await testLinkHelpers();
   await testNasBoundary();
   await testSubmissionStatus();
-  for(const k of ['fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
+  for(const k of ['padded','iso','fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
     'jqrowcancel','jqrowduplicate','jqrowhidden','jqrowlate','jqrowpending','jqrowafter'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
