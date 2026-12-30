@@ -22,6 +22,13 @@ def exchange(a,b,flag=2,dir_fd=-100):
         raise OSError(ctypes.get_errno(),'renameat2')
 
 
+def ed2k_name(name,original,h):
+    if original in (name,'index.html'):return True
+    path=Path(name)
+    bases=[path.stem]
+    if not name.isascii():bases.append(h)
+    return any(re.fullmatch(re.escape(base)+r'(?:\([1-9]\d{0,2}\))?'+re.escape(path.suffix),original) for base in bases)
+
 def series(files):
     # Only accept a complete, ordered sequence of identically named MP4 or WMV parts.
     if not 2<=len(files)<=12:return None
@@ -1395,7 +1402,7 @@ class Thunder:
                 names.add(name.casefold())
                 videos+=ext in VIDEO
                 orig=f.get('original',name)
-                require(orig in (name,'index.html') or (orig=='.'+name and re.fullmatch(r'[a-z]{2,12}-\d{2,6}[_-]4k\.(?:mp4|ass|ssa|srt|vtt|idx|sub)',name,re.I)))
+                require(ed2k_name(name,orig,h) or (orig=='.'+name and re.fullmatch(r'[a-z]{2,12}-\d{2,6}[_-]4k\.(?:mp4|ass|ssa|srt|vtt|idx|sub)',name,re.I)))
                 clean.append(dict(name=name,size=size,progress=1,original=orig))
             require(videos==1 or (direct and videos==len(clean) and series(clean)))
             src=db.execute('SELECT uri FROM thunder_source WHERE h=?',(h,)).fetchone()
@@ -1403,6 +1410,7 @@ class Thunder:
                 from urllib.parse import unquote
                 require(len(clean)==1 and clean[0]['size']==int(src[0].split('|')[3]))
                 require(clean[0]['name']==unquote(src[0].split('|')[2]))
+                require(ed2k_name(clean[0]['name'],clean[0]['original'],h))
             else:require(all(f['original'] in (f['name'],'.'+f['name']) for f in clean))
             if p.get('mainOnly') is True:
                 require(len(clean)==1 and not (src and src[0]))

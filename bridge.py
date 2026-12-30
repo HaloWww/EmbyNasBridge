@@ -97,6 +97,10 @@ def write_nfo(tree,nfo):
         tmp.replace(nfo)
     finally:tmp.unlink(missing_ok=True)
 
+def kirari_code(stem):
+    m=re.fullmatch(r'Kirari Vol (\d{1,2}) [–-] [^()]+ \(MKD-(\d{2})\)',stem,re.I)
+    return 'MKD-S'+m[2] if m and int(m[1])==int(m[2]) else None
+
 def split_hint(stem):
     import unicodedata
     s=unicodedata.normalize('NFKC',stem).upper()
@@ -943,8 +947,7 @@ class Bridge:
             if ids:
                 stem=re.sub(r'(?i)^(?:\d{3}_)?3xplanet_(?=1pon(?:do)?[-_ ]|\d{6}[-_ ]\d{3})','',stem)
                 stem=re.sub(r'(?i)(?<![a-z0-9])1pon(?:do)?[-_ ]+(?=\d{6}[-_ ]\d{3})','',stem)
-        volume=re.fullmatch(r'Kirari Vol (\d{1,2}) [–-] [^()]+ \(MKD-(\d{2})\)',stem,re.I)
-        if volume and int(volume[1])==int(volume[2]) and code=='MKD-S'+volume[2]:
+        if kirari_code(stem)==code:
             stem=code
         if re.fullmatch(r'HEYDOUGA-\d{4}-\d{3,4}',code) and re.fullmatch(resource_pattern(code),stem,re.I):
             return code
@@ -1663,7 +1666,8 @@ class Bridge:
             raise Stop('普通版目录禁止 LTX 覆盖')
         if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
         siblings=os.listdir(video.parent) if t['mode']=='inbox' else []
-        if split_hint(video.stem) or video.name in grouped_parts(siblings):
+        series_title=t['mode']!='inbox' and kirari_code(video.stem)==t['code']
+        if (split_hint(video.stem) and not series_title) or video.name in grouped_parts(siblings):
             raise Stop('疑似分卷影片，需人工确认完整性')
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if plan:

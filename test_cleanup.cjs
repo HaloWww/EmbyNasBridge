@@ -172,6 +172,10 @@ sandbox.api=async p=>{
  console.log('PASS slow requeue checks ownership, completion and receipt');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
+assert(sandbox.matchesEd2kName({name:'ABC-123.mp4'},h,'ABC-123(1).mp4'));
+assert(!sandbox.matchesEd2kName({name:'ABC-123.mp4'},h,'ABC-124(1).mp4'));
+assert(!sandbox.matchesEd2kName({name:'ABC-123.mp4'},h,'ABC-123(1).avi'));
+assert(sandbox.matchesEd2kName({name:'中文.mp4'},h,h+'.mp4'));
 const pair=[1,2].map(i=>({name:'heydouga4030-1635-'+i+'.wmv',size:2400000000}));
 assert.equal(sandbox.numberedParts(pair).length,2);
 assert.equal(sandbox.numberedParts([pair[0],{...pair[1],name:'heydouga4030-1635-2.mp4'}]),null);

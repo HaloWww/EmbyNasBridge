@@ -73,6 +73,19 @@ function ed2kFile(uri){
   }catch{return null}
 }
 // A short second chapter must never be discarded as an advertising clip.
+function ed2kNames(expected,h){
+  const names=[expected.name,'index.html'];
+  if(/[^\x00-\x7f]/.test(expected.name))names.push(h+expected.name.slice(expected.name.lastIndexOf('.')));
+  return names;
+}
+function matchesEd2kName(expected,h,name){
+  return ed2kNames(expected,h).some(base=>{
+    if(base===name)return true;
+    const i=base.lastIndexOf('.');
+    return base!=='index.html'&&name.startsWith(base.slice(0,i))&&name.endsWith(base.slice(i))&&
+      /^\([1-9]\d{0,2}\)$/.test(name.slice(i,name.length-base.length+i));
+  });
+}
 function ambiguousVideo(f){
   // Even unsupported formats must prevent whole-task deletion.
 
@@ -286,7 +299,9 @@ async function job(p){
       localStorage.setItem(slot,'pending');
       let t;
       try{
-        t=await xunlei.tasks.create({req:{url:p.ed2k||'magnet:?xt=urn:btih:'+p.h},opts:expected?{path,name:expected.name}:{path}});
+        const name=expected&&(ed2kNames(expected,p.h)[2]||expected.name);
+        const url=expected&&name!==expected.name?p.ed2k.replace(/^(ed2k:\/\/\|file\|)[^|]+/i,(_,prefix)=>prefix+name):p.ed2k;
+        t=await xunlei.tasks.create({req:{url:url||'magnet:?xt=urn:btih:'+p.h},opts:expected?{path,name}:{path}});
       }catch(e){
         if(errorIs(e,/\bstorage_failed\b/i)){
           if(localStorage.getItem(slot)==='pending')localStorage.removeItem(slot);
@@ -325,7 +340,7 @@ async function job(p){
   const list=d.meta?.res?.files;
   if(!Array.isArray(list)||!list.every(safeFile)||
      (p.ed2k&&(!expected||list.length!==1||list[0].size!==expected.size||
-        ![expected.name,'index.html'].includes(list[0].name))))
+        !matchesEd2kName(expected,p.h,list[0].name))))
     return api({...p,op:'error',reason:'files'});
   if(list.some(f=>!video.test(f.name)&&ambiguousVideo(f)))return api({...p,op:'error',reason:'multipart'});
   const candidates=list.map((f,i)=>({

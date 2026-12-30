@@ -293,6 +293,11 @@ from thunder import series,join_mp4
 from unittest.mock import patch
 import shutil,subprocess
 import bridge
+from thunder import ed2k_name
+assert ed2k_name('ABC-123.mp4','ABC-123(1).mp4','a'*40)
+assert not ed2k_name('ABC-123.mp4','ABC-124(1).mp4','a'*40)
+assert bridge.kirari_code('Kirari Vol 3 – Example (MKD-03)')=='MKD-S03'
+assert not bridge.kirari_code('Kirari Vol 3 – Example (MKD-04)')
 for code,name in [('021014-540','3xplanet_021014-540-carib-high_1.mp4'),('032715-004','002_3xplanet_1pondo  032715_004.mp4'),('092415-159','1pon-092415_159-1080p.mp4'),
                   ('MKD-S03','Kirari Vol 3 – Example (MKD-03).avi'),('HEYDOUGA-4030-1635','heydouga4030-1635.mp4')]:
     bridge.Bridge.check_title({'code':code},Path(name))
