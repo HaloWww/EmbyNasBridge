@@ -83,9 +83,11 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert 'SECRET-EMBY' not in str(x)
         rev=x['revision']
         assert x['values']['AUTO_PAUSE']=='no' and not x['pauseController']
-        for invalid in [{'SLOW_KIB':'-1'},{'SLOW_MINUTES':'0'},{'SLOW_MINUTES':'1.5'},{'SLOW_MINUTES':'1441'},{'SLOW_REQUEUE':'1'},{'AUTO_PAUSE':'1'}]:
+        assert x['values']['HIGH_PROGRESS_PCT']=='90' and x['values']['HIGH_PROGRESS_MINUTES']=='30'
+        for invalid in [{'HIGH_PROGRESS_PCT':'100'},{'HIGH_PROGRESS_PCT':'0'},{'HIGH_PROGRESS_MINUTES':'10081'},{'HIGH_PROGRESS_MINUTES':'0'},{'SLOW_KIB':'-1'},{'SLOW_MINUTES':'0'},{'SLOW_MINUTES':'1.5'},{'SLOW_MINUTES':'1441'},{'SLOW_REQUEUE':'1'},{'AUTO_PAUSE':'1'}]:
             call('save',400,revision=rev,changes=invalid)
-        enabled=call('save',revision=rev,changes={'AUTO_PAUSE':'yes','SLOW_MINUTES':'12','SLOW_KIB':'235'})
+        enabled=call('save',revision=rev,changes={'AUTO_PAUSE':'yes','SLOW_MINUTES':'12','SLOW_KIB':'235','HIGH_PROGRESS_PCT':'92','HIGH_PROGRESS_MINUTES':'45'})
+        assert call()['values']['HIGH_PROGRESS_PCT']=='92' and enabled['values']['HIGH_PROGRESS_MINUTES']=='45'
         assert enabled['values']['AUTO_PAUSE']=='yes' and enabled['values']['SLOW_KIB']=='235'
         rev=call('save',revision=enabled['revision'],changes={'AUTO_PAUSE':'no','SLOW_REQUEUE':'yes'})['revision']
         print('PASS pause settings, legacy deletion rejected and live updates')

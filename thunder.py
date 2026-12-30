@@ -182,7 +182,16 @@ class Thunder:
     def slow_policy(self):
         return (int(self.env.get('SLOW_MINUTES','10'))*60,
                 int(self.env.get('SLOW_KIB','200'))*1024,int(self.env.get('MAX_DOWNLOADS','1')),
-                self.env.get('SLOW_REQUEUE')=='yes')
+                self.env.get('SLOW_REQUEUE')=='yes',
+                int(self.env.get('HIGH_PROGRESS_PCT','90')),
+                int(self.env.get('HIGH_PROGRESS_MINUTES','30'))*60)
+
+    @staticmethod
+    def slow_wait(policy,received,total):
+        # Compare actual bytes, not the rounded percentage shown by Thunder.
+        if total and received*100>total*policy[4]:
+            return max(policy[0],policy[5])
+        return policy[0]
 
     @staticmethod
     def hold_size(size):
@@ -390,7 +399,7 @@ class Thunder:
         # unresolved or declined deletion, or delete without a replacement.
         if self.env.get('SLOW_REQUEUE')!='yes' or self.slot_count()!=limit:return False
         db=self.app.db
-        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR (h=? AND state!='moved') LIMIT 1",(h,)).fetchone():return False
+        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR (h=? AND state NOT IN ('moved','protected')) LIMIT 1",(h,)).fetchone():return False
         candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
             JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
             LEFT JOIN thunder_yields y USING(h)
@@ -421,8 +430,10 @@ class Thunder:
         policy=self.slow_policy()
         n=p.get('received')
         if (p.get('protocol')!='requeue-v2' or not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
-                or old['rate'] is None or not 0<=now-old['at']<=5 or now-old['start']<policy[0]
+                or old['rate'] is None or not 0<=now-old['at']<=5 or not old['total']
                 or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
+                or n>=old['total'] or p.get('total',old['total'])!=old['total']
+                or now-old['start']<self.slow_wait(policy,n,old['total'])
                 or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
         # Allocate a new queue position even if no new tasks arrived.
@@ -430,11 +441,14 @@ class Thunder:
             VALUES(?,?,?,?,'issued',?)
             ON CONFLICT(h) DO UPDATE SET id=excluded.id,nonce=excluded.nonce,
               tid=excluded.tid,permit=excluded.permit,state='issued',stamp=excluded.stamp,tail=NULL
-            WHERE state='moved' AND confirmed=0 AND nonce IS NOT excluded.nonce""",
+            WHERE confirmed=0 AND ((state='moved' AND nonce IS NOT excluded.nonce) OR state='protected')""",
             (h,p['nonce'],p['tid'],token,int(time.time()))).rowcount
         if not changed:return {}
         self.samples.pop(h,None)
-        return dict(permit=token,limit=policy[1])
+        cap=old['total']-1
+        if now-old['start']<policy[5]:
+            cap=min(cap,old['total']*policy[4]//100)
+        return dict(permit=token,limit=policy[1],maxReceived=cap)
 
     def slow_progress(self,p,now):
         h=p['h']
@@ -449,8 +463,8 @@ class Thunder:
         # Monotonic, roughly ten-second windows also cover a stalled counter.
         # Missing heartbeats, counter resets and configuration changes break continuity.
         identity=(p['nonce'],p['tid'],policy)
-        if not old or old['identity']!=identity or not 0<=now-old['seen']<=25 or n<old['last']:
-            self.samples[h]=dict(identity=identity,seen=now,last=n,at=now,start=now,base=n,rate=None)
+        if not old or old['identity']!=identity or old['total']!=total or not 0<=now-old['seen']<=25 or n<old['last']:
+            self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None)
             return {}
         old.update(seen=now,last=n)
         elapsed=now-old['at']
@@ -458,7 +472,7 @@ class Thunder:
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
         if rate>=policy[1]:old['start']=now
-        if (p.get('protocol')=='requeue-v2' and now-old['start']>=policy[0]
+        if (p.get('protocol')=='requeue-v2' and total and now-old['start']>=self.slow_wait(policy,n,total)
                 and self.can_yield(h,policy[2],n)):
             return dict(checkSlow='requeue-v2')
         return {}
@@ -488,6 +502,11 @@ class Thunder:
             require((item['state']=='moved')==p['deleted'])
             return dict(accepted=True)
         require(not item['confirmed'] or p['deleted'])
+        if not p['deleted'] and p.get('protectedProgress') is True:
+            # The Agent crossed the boundary before invoking delete. A later
+            # permit is safe only after another continuous low-speed interval.
+            db.execute("UPDATE thunder_yields SET state='protected' WHERE h=? AND state='issued'",(h,))
+            return dict(accepted=True)
         if p['deleted'] and (self.share or item['confirmed']) and not self.cleared_folder(h):
             # The agent has already removed the task. Persist the receipt so it
             # can forget the claim, then recheck locally without a second delete.

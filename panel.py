@@ -8,10 +8,10 @@ hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
-slow_fields={'SLOW_REQUEUE','AUTO_PAUSE','SLOW_MINUTES','SLOW_KIB'}
+slow_fields={'SLOW_REQUEUE','AUTO_PAUSE','SLOW_MINUTES','SLOW_KIB','HIGH_PROGRESS_PCT','HIGH_PROGRESS_MINUTES'}
 fields.extend(sorted(slow_fields))
-limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
-defaults.update(SLOW_REQUEUE='no',AUTO_PAUSE='no',SLOW_MINUTES='10',SLOW_KIB='200')
+limits.update(HIGH_PROGRESS_PCT=(1,99),HIGH_PROGRESS_MINUTES=(1,10080),SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
+defaults.update(HIGH_PROGRESS_PCT='90',HIGH_PROGRESS_MINUTES='30',SLOW_REQUEUE='no',AUTO_PAUSE='no',SLOW_MINUTES='10',SLOW_KIB='200')
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -81,7 +81,8 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
         WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
-        CASE WHEN phase='queued' AND y.state='moved' THEN y.tail
+        CASE WHEN phase='queued' AND y.state='moved' THEN 1 ELSE 0 END,
+        CASE WHEN phase='queued' AND y.state='moved' THEN y.id
              WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END,coalesce(y.id,0)
         LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
@@ -92,7 +93,11 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
             sample=app.thunder.samples.get(task['h'])
             if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
                 task['speedKiB']=round(sample['rate']/1024,1)
-                if sample['rate']<sample['identity'][2][1] and sample['at']-sample['start']>=sample['identity'][2][0]:
+                policy=sample['identity'][2]
+                wait=app.thunder.slow_wait(policy,sample['last'],sample['total'])
+                if policy[3] and wait>policy[0]:
+                    task['protectedMinutes']=wait//60
+                if sample['rate']<policy[1]:
                     task['slowSeconds']=int(sample['at']-sample['start'])
         task['createdEstimated']=bool(task['createdEstimated'])
         if opened and task['h'] in opened:task['events']=logs(task['h'])

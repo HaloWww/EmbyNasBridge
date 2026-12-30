@@ -199,7 +199,8 @@ async function yieldReceipt(p){
       localStorage.setItem(mark,'deleted:'+tid);
     }
   }
-  const result=await api({op:'yieldReceipt',h,nonce,tid,permit,deleted});
+  const protectedProgress=localStorage.getItem(mark)==='protected:'+tid;
+  const result=await api({op:'yieldReceipt',h,nonce,tid,permit,deleted,protectedProgress});
   if(!result?.accepted)return;
   if(deleted&&localStorage.getItem(slot)===tid)localStorage.removeItem(slot);
   localStorage.removeItem(mark);
@@ -211,14 +212,16 @@ async function yieldSlow(p){
   const check=await xunlei.tasks.detail({id:tid});
   if(!ownedDownload(p,check,path))return;
   const start=Date.now();
-  const {permit,limit}=await api({op:'yieldPermit',protocol:'requeue-v2',h,nonce,tid,received:check.progress.downloaded});
+  const {permit,limit,maxReceived}=await api({op:'yieldPermit',protocol:'requeue-v2',h,nonce,tid,total:check.size,received:check.progress.downloaded});
   if(!/^[0-9a-f]{32}$/.test(permit))return;
   const latest=await xunlei.tasks.detail({id:tid});
   const elapsed=Date.now()-start;
   const delta=latest?.progress?.downloaded-check.progress.downloaded;
-  if(ownedDownload(p,latest,path)&&latest.size===check.size&&elapsed>=0&&elapsed<5000&&
-     delta>=0&&delta<limit*Math.max(0.1,elapsed/1000)){
-    const mark='yield-'+permit;
+  const mark='yield-'+permit;
+  const verified=ownedDownload(p,latest,path)&&latest.size===check.size&&Number.isSafeInteger(maxReceived);
+  if(verified&&latest.progress.downloaded>maxReceived){
+    localStorage.setItem(mark,'protected:'+tid);
+  }else if(verified&&elapsed>=0&&elapsed<5000&&delta>=0&&delta<limit*Math.max(0.1,elapsed/1000)){
     localStorage.setItem(mark,'pending:'+tid);
     const result=await xunlei.tasks.delete({id:tid,deleteFiles:true});
     localStorage.setItem(mark,(result?.deleted===true?'deleted:':'kept:')+tid);

@@ -84,6 +84,38 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.phase(h),'queued')
         self.assertFalse(self.t.can_yield(h,5,0))
 
+    def test_guarded_receipt_can_retry_but_not_replay(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        h=self.keys[0]
+        reply=dict(self.legacy(h),deleted=False,protectedProgress=True)
+        for _ in range(2):self.assertTrue(self.t.dispatch(reply,None)['accepted'])
+        self.assertTrue(self.t.can_yield(h,5,0))
+        self.assertEqual(self.phase(h),'waiting')
+
+    def test_protection_at_byte_boundary_and_live_change(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        h=self.keys[0]
+        j=self.t.row(h)
+        msg=dict(protocol='requeue-v2',h=h,nonce=j['nonce'],tid=j['tid'],received=8100000000,total=9000000000)
+        def tick():
+            self.clock+=10
+            return self.t.dispatch(dict(msg,op='progress',active=True,pct=90),None)
+        for i in range(18):self.assertFalse(tick())
+        self.assertTrue(tick()['checkSlow'])
+        msg['received']+=1
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
+        for i in range(161):self.assertFalse(tick())
+        self.assertTrue(tick()['checkSlow'])
+        self.cfg.update(HIGH_PROGRESS_MINUTES='4',HIGH_PROGRESS_PCT='85')
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
+        for i in range(24):self.assertFalse(tick())
+        self.assertTrue(tick()['checkSlow'])
+        self.assertEqual(self.t.dispatch(dict(msg,op='yieldPermit'),None)['maxReceived'],8999999999)
+        self.cfg.update(SLOW_MINUTES='15')
+        self.assertEqual(self.t.slow_wait(self.t.slow_policy(),99,100),900)
+
     def test_repeat_moves_use_new_claim_and_fifo_after_fresh(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
         h,other=self.keys[0],self.keys[5]

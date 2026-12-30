@@ -141,15 +141,21 @@ sandbox.api=async p=>{
    if(r.op==='progress')return {checkSlow:'requeue-v2'};
    if(r.op==='yieldPermit'){
      assert.equal(r.protocol,'requeue-v2');
-     return {permit:token,limit:204800};
+     assert.equal(r.total,6250);return {permit:token,limit:204800,maxReceived:5625};
    }
-   assert.equal(r.op,'yieldReceipt');receipts.push(r.deleted);return {accepted:true};
+   assert.equal(r.op,'yieldReceipt');receipts.push(r.deleted);guarded=r.protectedProgress;return {accepted:true};
  };
- let calls=0;
+ let calls=0,guarded;
  sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,status:'done'}:running;
  await sandbox.job({...active});
  assert.equal(deleted,before);
  assert.equal(receipts.at(-1),false);
+ calls=0;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,progress:{downloaded:5626}}:running;
+ await sandbox.job({...active});
+ assert.equal(deleted,before);
+ assert.equal(receipts.at(-1),false);
+ assert.equal(guarded,true);
  sandbox.xunlei.tasks.detail=async()=>running;
  sandbox.xunlei.tasks.delete=async opt=>{assert.equal(opt.id,'712');assert.equal(opt.deleteFiles,true);deleted++;return {deleted:true}};
  await sandbox.job({...active});
