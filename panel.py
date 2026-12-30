@@ -8,10 +8,10 @@ hidden=set("TOKEN PANEL_KEY EMBY_KEY JAVDB_COOKIE".split())
 limits=dict(PROBE_HOURS=(1,168),CACHE_DAYS=(0,365),WATCH_INTERVAL=(10,86400),WATCH_STABLE=(10,86400),PORT=(1024,65535),MAX_DOWNLOADS=(1,32),POLL=(2,3600),SSD_RESERVE_GIB=(0,1000000),RESERVE_GIB=(0,1000000))
 defaults=dict(WATCH_LTX="no",LTX_REPLACE="no",PROBE_HOURS="6",CACHE_DAYS="30",WATCH_INTERVAL="60",WATCH_STABLE="120",BIND="127.0.0.1",PORT="8765",MAX_DOWNLOADS="1",POLL="15",SSD_RESERVE_GIB="20",RESERVE_GIB="10",ALLOW_SHARED_DEVICE="no")
 paths=set("SSD SCRATCH LIBRARY STATE EMBY_LIBRARY".split())
-slow_fields={'SLOW_REQUEUE','SLOW_MINUTES','SLOW_KIB','SLOW_NEW_SLOTS'}
+slow_fields={'AUTO_PAUSE','SLOW_MINUTES','SLOW_KIB'}
 fields.extend(sorted(slow_fields))
-limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576),SLOW_NEW_SLOTS=(0,31))
-defaults.update(SLOW_REQUEUE='no',SLOW_MINUTES='10',SLOW_KIB='200',SLOW_NEW_SLOTS='1')
+limits.update(SLOW_MINUTES=(1,1440),SLOW_KIB=(1,1048576))
+defaults.update(AUTO_PAUSE='no',SLOW_MINUTES='10',SLOW_KIB='200')
 
 def load(env):
     path=Path(env["STATE"]).resolve(strict=True)/"panel.json"
@@ -20,7 +20,7 @@ def load(env):
             raise RuntimeError("Unsafe settings permissions")
         values=json.loads(path.read_text())
         values.pop('STAGE',None)  # legacy path; old backups are never removed
-        for obsolete in 'QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD REMOVE_QB_AFTER_IMPORT'.split():
+        for obsolete in 'QB QB_USER QB_PASSWORD QB_LOCAL THUNDER_FIRST QB_SSD REMOVE_QB_AFTER_IMPORT SLOW_REQUEUE SLOW_NEW_SLOTS'.split():
             values.pop(obsolete,None)
         if not set(values)<=set(fields): raise RuntimeError('Invalid settings keys')
         env.update(values)
@@ -53,7 +53,7 @@ def audit(app,detail):
     app.db.execute('DELETE FROM config_log WHERE id<=(SELECT max(id)-500 FROM config_log)')
 
 def audit_delta(app,before,delta):
-    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE'}
+    visible=set(limits)|{'WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE'}
     parts=[]
     for key,value in sorted(delta.items()):
         if key in visible:parts.append(f'{key}: {before[key]} → {value}')
@@ -75,9 +75,9 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
     total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
     query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
-        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation
+        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
-        LEFT JOIN thunder_yields y ON y.h=tasks.h
+        LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
         WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
@@ -92,7 +92,7 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
             sample=app.thunder.samples.get(task['h'])
             if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
                 task['speedKiB']=round(sample['rate']/1024,1)
-                if not task['rotation'] and sample['rate']<sample['identity'][2][1]:
+                if sample['rate']<sample['identity'][2][1] and sample['at']-sample['start']>=sample['identity'][2][0]:
                     task['slowSeconds']=int(sample['at']-sample['start'])
         task['createdEstimated']=bool(task['createdEstimated'])
         if opened and task['h'] in opened:task['events']=logs(task['h'])
@@ -118,7 +118,8 @@ def view(app,env):
         waiting=app.db.execute("SELECT count(*) FROM tasks WHERE phase='deferred' AND error=''").fetchone()[0])
     import time
     seen=getattr(getattr(app,'thunder',None),'slow_client',None)
-    return dict(slowAgent=seen is not None and time.monotonic()-seen<30,
+    controller=getattr(getattr(app,'thunder',None),'control_seen',None)
+    return dict(pauseController=controller is not None and time.monotonic()-controller<30,slowAgent=seen is not None and time.monotonic()-seen<30,
                 thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env,opened=[])['tasks'])
@@ -127,7 +128,7 @@ def validate(c,changes,Stop):
     for k,(lo,hi) in limits.items():
         if not c[k].isascii() or not c[k].isdigit() or not lo<=int(c[k])<=hi:
             raise Stop(f'{k} 必须在 {lo} 到 {hi} 之间')
-    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','SLOW_REQUEUE'):
+    for k in ('WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE'):
         if c[k] not in ('yes','no'):raise Stop(k+' 开关无效')
     try:ip=ipaddress.IPv4Address(c['BIND'])
     except ValueError:raise Stop('监听地址应为本机 IPv4')

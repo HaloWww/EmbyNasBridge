@@ -152,6 +152,13 @@ class Thunder:
             h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
         self.samples={}
         self.slow_client=None
+        self.control_seen=None
+        self.next_pause=0
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_pauses(
+            h TEXT PRIMARY KEY,nonce TEXT NOT NULL,tid TEXT NOT NULL,state TEXT NOT NULL,
+            stamp INTEGER NOT NULL,replacement TEXT,token TEXT)""")
+        # Manual pauses must be reconfirmed by the client after a restart.
+        app.db.execute("DELETE FROM thunder_pauses WHERE state='manual'")
         self.recheck_at={}
         # One durable decision per download. A lost HTTP reply must never
         # authorize another delete. Existing task times and sources stay intact.
@@ -173,12 +180,8 @@ class Thunder:
             END""")
 
     def slow_policy(self):
-        if self.env.get('SLOW_REQUEUE')!='yes':return None
-        minutes=int(self.env.get('SLOW_MINUTES','10'))
-        kib=int(self.env.get('SLOW_KIB','200'))
-        limit=int(self.env.get('MAX_DOWNLOADS','1'))
-        if not (1<=minutes<=1440 and 1<=kib<=1048576 and 1<=limit<=32):return None
-        return minutes*60,kib*1024,limit
+        return (int(self.env.get('SLOW_MINUTES','10'))*60,
+                int(self.env.get('SLOW_KIB','200'))*1024,int(self.env.get('MAX_DOWNLOADS','1')))
 
     @staticmethod
     def hold_size(size):
@@ -189,38 +192,157 @@ class Thunder:
         floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
         return min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
 
-    def can_yield(self,h,limit,received):
-        # Count only actual unfinished downloads. A queued replacement must be
-        # untouched; already rotated jobs cannot trigger a second round.
+    def slot_count(self):
+        # A missed heartbeat never frees a slot. Keep the disk allocation for
+        # paused downloads too, so there is room to finish after resuming.
+        return self.app.db.execute("""SELECT count(*) FROM tasks
+            LEFT JOIN thunder_yields y USING(h) LEFT JOIN thunder_jobs j USING(h)
+            LEFT JOIN thunder_space s USING(h)
+            LEFT JOIN thunder_pauses p ON p.h=j.h AND p.tid=j.tid AND p.nonce=j.nonce
+            WHERE phase='waiting' AND error='' AND coalesce(y.confirmed,0)=0
+            AND coalesce(j.ready,0)=0 AND coalesce(s.finished,0)=0
+            AND coalesce(p.state,'') NOT IN ('manual','paused')""").fetchone()[0]
+
+    def pause_choice(self,now,checking=None):
         db=self.app.db
-        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR h=? LIMIT 1",(h,)).fetchone():return False
-        candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
+        limit=int(self.env.get('MAX_DOWNLOADS','1'))
+        if self.env.get('AUTO_PAUSE')!='yes' or not self.online() or now<self.next_pause:return
+        if db.execute("SELECT 1 FROM thunder_yields WHERE state='issued' AND confirmed=0").fetchone():return
+        # Never preempt for a recycled task. Keep all lanes busy if there
+        # are only old items, and service new arrivals in submission order.
+        new=db.execute("""SELECT t.h,b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
             JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
             WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
             AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) ORDER BY t.rowid LIMIT 1""").fetchone()
-        if not candidate or not candidate[0]:return False
-        active=db.execute("""SELECT j.h,b.received,MAX(0,b.estimate-b.received) AS remaining
-            FROM tasks t JOIN thunder_jobs j USING(h)
-            JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
-            WHERE t.phase='waiting' AND t.error='' AND j.tid!='' AND j.ready=0 AND j.files=''
-            AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)""").fetchall()
-        if len(active)!=limit or not any(x['h']==h and received>=x['received'] for x in active):return False
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h)
+            ORDER BY t.rowid LIMIT 1""").fetchone()
+        if not new or not new['estimate'] or self.slot_count()!=limit:return
+        rows=db.execute("""SELECT t.h,t.code,j.nonce,j.tid,b.received,b.estimate,j.pct,p.state
+            FROM tasks t JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h)
+            LEFT JOIN thunder_pauses p ON p.h=j.h
+            WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND b.finished=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
+            ORDER BY t.rowid""").fetchall()
+        remaining=sum(max(0,(r['estimate'] or 8*2**30)-r['received']) for r in rows)
         if self.share:
-            # Do not count bytes that might be released by the pending deletion.
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
-            except (ValueError,OSError):return False
-            if self.hold_size(candidate[0])+sum(x['remaining'] for x in active if x['h']!=h)>budget:return False
-        return not db.execute(
-            'SELECT 1 FROM thunder_parts WHERE h=? UNION ALL SELECT 1 FROM thunder_local WHERE h=?',(h,h)).fetchone()
+            except (OSError,RuntimeError,ValueError):return
+            if remaining+self.hold_size(new['estimate'])>budget:return
+        ranked=[]
+        for r in rows:
+            if r['state']=='manual':continue
+            v=self.samples.get(r['h'])
+            checking_request=r['state']=='request' and r['h']==checking
+            if ((r['state'] and not checking_request) or not r['tid'] or r['pct']>=100 or not v or v['rate'] is None
+                    or v['identity'][:2]!=(r['nonce'],r['tid']) or v['last']<r['received']
+                    or not 0<=now-v['seen']<=20 or now-v['at']>20):return
+            ranked.append((v['rate'],r))
+        if len(ranked)!=limit:return
+        # Prefer lower completion ratios for tied speeds.
+        _,slow=min(ranked,key=lambda x:(x[0],x[1]['pct']))
+        return slow,new['h']
+
+    def admissions(self,limit):
+        # A confirmed pause lends one slot to exactly one fresh job. As soon
+        # as any other slot opens, reserve it for the original claim first.
+        with self.lock:
+            db=self.app.db
+            active=self.slot_count()
+            parked=db.execute("""SELECT p.*,t.phase,t.error FROM thunder_pauses p
+                LEFT JOIN tasks t ON t.h=p.replacement WHERE p.state!='manual' LIMIT 1""").fetchone()
+            if parked and parked['state']=='paused':
+                if active<limit:
+                    if (parked['phase']=='queued' and not parked['error'] and limit-active==1
+                            and self.env.get('AUTO_PAUSE')=='yes' and time.time()-parked['stamp']<90):
+                        return active,parked['replacement'],True
+                    db.execute("UPDATE thunder_pauses SET state='resume',stamp=? WHERE h=? AND state='paused'",
+                               (int(time.time()),parked['h']))
+                    active+=1
+            if active<limit and self.env.get('AUTO_PAUSE')=='yes':
+                # A manually paused job or a natural completion may already
+                # have freed the needed slot. A new task can use it directly.
+                first=db.execute("""SELECT t.h FROM tasks t JOIN thunder_jobs j USING(h)
+                    LEFT JOIN thunder_yields y USING(h) WHERE phase='queued' AND error=''
+                    AND y.h IS NULL AND j.tid='' ORDER BY t.rowid LIMIT 1""").fetchone()
+                if first:return active,first[0],False
+            return active,None,False
+
+    def control(self,p,now):
+        # Separate authenticated controller. It never receives a URL or a
+        # delete command and cannot mark the agent online by polling.
+        self.control_seen=now
+        db=self.app.db
+        item=db.execute("""SELECT p.*,t.code FROM thunder_pauses p JOIN tasks t USING(h)
+            JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h)
+            WHERE p.state!='manual' AND p.tid=j.tid AND p.nonce=j.nonce AND t.error=''
+            AND t.phase='waiting' AND j.ready=0 AND j.files='' AND b.finished=0 LIMIT 1""").fetchone()
+        if p.get('result'):
+            if not item or any(p.get(k)!=item[k] for k in ('h','token','tid','nonce')):return {}
+            if p['result']=='check':
+                if item['state']=='resume':return dict(proceed=True)
+                if item['state']!='request' or not 0<=time.time()-item['stamp']<15:return {}
+                choice=self.pause_choice(now,checking=item['h'])
+                return dict(proceed=bool(choice and choice[0]['h']==item['h'] and choice[1]==item['replacement']))
+            if p['result']=='paused' and item['state']=='request':
+                db.execute("UPDATE thunder_pauses SET state='paused',stamp=? WHERE h=?",(int(time.time()),item['h']))
+                self.samples.pop(item['h'],None)
+                self.app.note(item,'已确认迅雷暂停，保留原任务和断点')
+            elif p['result']=='running' and item['state']=='resume':
+                db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
+                self.next_pause=now+60
+                self.app.note(item,'已恢复原迅雷任务，继续下载')
+            elif p['result']=='refused' and item['state']=='request':
+                db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
+                self.next_pause=now+60
+                self.app.note(item,'无法唯一核对迅雷任务，保持下载',level='warn')
+            else:return {}
+            self.app.wake.set()
+            return dict(accepted=True)
+        if not self.online():return {}
+        if not item:
+            if db.execute("SELECT 1 FROM thunder_pauses WHERE state!='manual'").fetchone():return {}
+            choice=self.pause_choice(now)
+            if not choice:return {}
+            slow,replacement=choice
+            token=secrets.token_hex(16)
+            db.execute("""INSERT INTO thunder_pauses(h,nonce,tid,state,stamp,replacement,token)
+                VALUES(?,?,?,'request',?,?,?)""",
+                (slow['h'],slow['nonce'],slow['tid'],int(time.time()),replacement,token))
+            self.app.note(slow,'新任务等待名额，正在核对最慢一路')
+            return dict(action='pause',h=slow['h'],tid=slow['tid'],nonce=slow['nonce'],code=slow['code'],token=token)
+        if item['state']=='paused':return {}
+        # A repeated poll may only verify a lost pause result. Never toggle
+        # blindly, even after a service restart.
+        return dict(action='resume' if item['state']=='resume' else 'verify',
+                    **{k:item[k] for k in ('h','tid','nonce','code','token')})
+
+    def record_pause(self,p):
+        # Only an explicit pause observation counts. A stalled byte counter,
+        # missing client, or Thunder's own waiting queue never releases a slot.
+        db=self.app.db
+        h=p['h']
+        # Explicitly observed manual resume overrides the parked state.
+        if p.get('active') is True and db.execute("""DELETE FROM thunder_pauses WHERE h=?
+                AND tid=? AND nonce=? AND state IN ('paused','resume')""",(h,p['tid'],p['nonce'])).rowcount:
+            self.next_pause=time.monotonic()+60
+            self.app.wake.set()
+        if type(p.get('paused'))!=bool:return
+        if p['paused']:
+            require(p.get('active') is False and p.get('pct',100)<100)
+            changed=db.execute("""INSERT OR IGNORE INTO thunder_pauses(h,nonce,tid,state,stamp)
+                VALUES(?,?,?,'manual',?)""",(h,p['nonce'],p['tid'],int(time.time()))).rowcount
+        else:
+            changed=db.execute("""DELETE FROM thunder_pauses WHERE h=? AND nonce=? AND tid=? AND state='manual'""",
+                        (h,p['nonce'],p['tid'])).rowcount
+        if changed:self.app.wake.set()
 
     def slow_progress(self,p,now):
         h=p['h']
         policy=self.slow_policy()
         n=p.get('received')
-        if (not policy or p.get('active') is not True or type(n)!=int or not 0<=n<2**50
-                or p['pct']>=100 or p.get('total') and n>=p['total']):
+        total=p.get('total')
+        if (p.get('active') is not True or type(n)!=int or not 0<=n<2**50
+                or p['pct']>=100 or total is not None and (type(total)!=int or not n<total<2**50)):
             self.samples.pop(h,None)
             return {}
         old=self.samples.get(h)
@@ -236,24 +358,7 @@ class Thunder:
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
         if rate>=policy[1]:old['start']=now
-        if now-old['start']>=policy[0] and self.can_yield(h,policy[2],n):
-            return dict(checkSlow=True)
         return {}
-
-    def authorize_yield(self,p,now):
-        h=p['h']
-        old=self.samples.get(h)
-        policy=self.slow_policy()
-        n=p.get('received')
-        if (not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
-                or old['rate'] is None or not 0<=now-old['at']<=5 or now-old['start']<policy[0]
-                or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
-                or not self.can_yield(h,policy[2],n)):return {}
-        token=secrets.token_hex(16)
-        self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
-            VALUES(?,?,?,?,'issued',?)""",(h,p['nonce'],p['tid'],token,int(time.time())))
-        self.samples.pop(h,None)
-        return dict(permit=token,limit=policy[1])
 
     def cleared_folder(self,h):
         # Only look at directory entries. An unavailable share, unexpected file
@@ -801,6 +906,7 @@ class Thunder:
         if p['op']=='verify':
             require(len(data)==MAX and hashlib.sha256(data).hexdigest()==p['digest'])
             return dict(verified=True)
+        if p['op']=='control':return self.control(p,now)
         if not p.get('lease'):
             returning=p['op']=='poll' and not self.online()
             self.last=now
@@ -808,7 +914,7 @@ class Thunder:
         if p['op']=='poll':
             many=p.get('many') is True
             capable=many and p.get('slowQueue') is True
-            if capable:self.slow_client=now
+            if many and p.get('pauseStatus') is True:self.slow_client=now
             self.samples={h:v for h,v in self.samples.items() if now-v['seen']<=25}
             if self.share:
                 require(many)
@@ -887,10 +993,13 @@ class Thunder:
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
         require(not db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone())
-        if p['op']=='yieldPermit':
-            require(row['tid'] and not row['files'])
-            return self.authorize_yield(p,now)
-        if p['op']!='progress':self.samples.pop(h,None)
+        # Old agents may retry this request across an upgrade. No new
+        # authorizations are issued, only receipts for earlier ones survive.
+        if p['op']=='yieldPermit':return {}
+        if p['op']!='progress':
+            self.samples.pop(h,None)
+            if p['op'] in ('finish','error'):
+                db.execute('DELETE FROM thunder_pauses WHERE h=? AND nonce=? AND tid=?',(h,p['nonce'],tid))
         if p['op']=='error':
             # Do not copy arbitrary client messages or resource URLs into the panel.
             reason=p.get('reason')
@@ -927,8 +1036,10 @@ class Thunder:
             elif type(received)==int and 0<received<2**50:
                 db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
             pct=max(0,min(100,int(p['pct'])))
-            if row['tid']!=tid or row['pct']!=pct or row['detail']!='迅雷下载中':
-                db.execute("UPDATE thunder_jobs SET tid=?,detail='迅雷下载中',pct=? WHERE h=?",(tid,pct,h))
+            self.record_pause(p)
+            detail='迅雷已暂停，保留下载进度' if p.get('paused') is True else '迅雷下载中'
+            if row['tid']!=tid or row['pct']!=pct or row['detail']!=detail:
+                db.execute("UPDATE thunder_jobs SET tid=?,detail=?,pct=? WHERE h=?",(tid,detail,pct,h))
                 if not row['tid']:self.worker_signal.set()
             return self.slow_progress(p,now)
         require(row['tid']==tid)

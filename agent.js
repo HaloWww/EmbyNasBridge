@@ -178,9 +178,9 @@ function runningDownload(t){
   return ['running','downloading'].includes(t?.status)&&Number.isSafeInteger(t.progress?.downloaded)&&
     t.progress.downloaded>=0&&(!t.size||t.progress.downloaded<t.size);
 }
-function ownedDownload(p,t,path){
+function ownedTask(p,t,path){
   const list=t?.meta?.res?.files;
-  return runningDownload(t)&&String(t.id)===p.tid&&localStorage.getItem('claim-'+p.nonce)===p.tid&&
+  return String(t.id)===p.tid&&localStorage.getItem('claim-'+p.nonce)===p.tid&&
     inTaskFolder(t.meta?.opts?.path,path,!p.ed2k)&&(!list||Array.isArray(list)&&list.every(safeFile));
 }
 async function yieldReceipt(p){
@@ -203,32 +203,13 @@ async function yieldReceipt(p){
   localStorage.removeItem(mark);
   progressAck.delete(nonce);
 }
-async function yieldSlow(p){
-  const {h,nonce,tid}=p,path='T:\\Downloads\\'+h;
-  const check=await xunlei.tasks.detail({id:tid});
-  if(!ownedDownload(p,check,path))return;
-  const start=Date.now();
-  const {permit,limit}=await api({op:'yieldPermit',h,nonce,tid,received:check.progress.downloaded});
-  if(!/^[0-9a-f]{32}$/.test(permit))return;
-  const latest=await xunlei.tasks.detail({id:tid});
-  const elapsed=Date.now()-start;
-  const delta=latest?.progress?.downloaded-check.progress.downloaded;
-  if(ownedDownload(p,latest,path)&&elapsed>=0&&elapsed<5000&&
-     delta>=0&&delta<limit*Math.max(0.1,elapsed/1000)){
-    const mark='yield-'+permit;
-    localStorage.setItem(mark,'pending:'+tid);
-    const result=await xunlei.tasks.delete({id:tid,deleteFiles:true});
-    localStorage.setItem(mark,(result?.deleted===true?'deleted:':'kept:')+tid);
-  }
-  return yieldReceipt({h,nonce,tid,permit});
-}
 async function reportProgress(p,bytes,pct){
   const old=progressAck.get(p.nonce),now=Date.now();
   if(p.scheduler&&old&&old.tid===p.tid&&old.pct===pct&&old.total===bytes.total&&
-      old.received===bytes.received&&old.active===bytes.active&&now>=old.at&&now-old.at<10000)return;
-  const answer=await api({op:'progress',h:p.h,nonce:p.nonce,tid:p.tid,pct,...bytes});
+      old.received===bytes.received&&old.active===bytes.active&&old.paused===bytes.paused&&
+      now>=old.at&&now-old.at<10000)return;
+  await api({op:'progress',h:p.h,nonce:p.nonce,tid:p.tid,pct,...bytes});
   if(p.scheduler)progressAck.set(p.nonce,{at:now,tid:p.tid,pct,...bytes});
-  if(answer?.checkSlow&&bytes.active&&p.scheduler)return yieldSlow(p);
 }
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
@@ -294,7 +275,9 @@ async function job(p){
   if(!d.meta?.opts?.path&&d.status!=='done')return reportProgress(p,bytes,0);
   if(!inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return api({...p,op:'error',reason:'path'});
   if(d.status!=='done'){
-    bytes.active=ownedDownload(p,d,path);
+    const owned=ownedTask(p,d,path);
+    bytes.active=owned&&runningDownload(d);
+    bytes.paused=owned&&['pause','paused'].includes(d.status);
     const pct=bytes.total?Math.min(100,Math.floor(100*(bytes.received||0)/bytes.total)):0;
     log(d.status+' '+pct+'%');
     return reportProgress(p,bytes,pct);
@@ -399,7 +382,7 @@ async function job(p){
 const running=new Map();
 let stablePolls=0,lastQueue='';
 async function tick(){
-  const p=await api({op:'poll',many:true,wait:true,slowQueue:true});
+  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true});
   const jobs=p.jobs||(p.h?[p]:[]);
   if(progressAck.size){
     const active=new Set(jobs.map(j=>j.nonce));

@@ -11,7 +11,7 @@ class SlowQueue(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root=Path(temp.name).resolve()
         (self.root/'thunder.key').write_text('0'*64)
-        self.cfg=dict(MAX_DOWNLOADS='5',SLOW_REQUEUE='yes',SLOW_MINUTES='10',SLOW_KIB='200')
+        self.cfg=dict(MAX_DOWNLOADS='5',AUTO_PAUSE='yes',SLOW_MINUTES='10',SLOW_KIB='200')
         db=self.db=sqlite3.connect(':memory:',isolation_level=None)
         self.addCleanup(db.close)
         db.row_factory=sqlite3.Row
@@ -44,194 +44,10 @@ class SlowQueue(unittest.TestCase):
         return self.t.dispatch(dict(op='progress',h=h,tid=j['tid'],nonce=j['nonce'],active=active,
             pct=1,received=n,total=9000000000),None).get('checkSlow',False)
 
-    def permit(self,h):
-        j=self.t.row(h)
-        req=dict(h=h,tid=j['tid'],nonce=j['nonce'],received=self.t.samples[h]['last'])
-        response=self.t.dispatch(dict(req,op='yieldPermit'),None)
-        if response.get('permit'):return dict(req,op='yieldReceipt',permit=response['permit'],deleted=True)
-
-    def run_for(self,h,seconds,rate=0):
-        n=self.t.samples[h]['last']
-        for i in range(seconds//10):
-            self.clock+=10
-            n+=rate*10
-            if i<seconds//10-1:self.assertFalse(self.report(h,n))
-            else:return self.report(h,n)
-
     def cycle(self):
         with patch.dict(bridge.env,self.cfg,clear=True):bridge.Bridge.cycle(self.app)
 
     def phase(self,h):return self.db.execute('SELECT phase FROM tasks WHERE h=?',(h,)).fetchone()[0]
-
-    def test_tail_and_once(self):
-        h=self.keys[0]
-        self.assertTrue(self.run_for(h,600,199*1024))
-        reply=self.permit(h)
-        self.assertIsNotNone(reply)
-        self.assertEqual(self.phase(h),'waiting')
-        with self.assertRaises(ValueError):self.t.dispatch(dict(reply,permit='bad'),None)
-        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
-        jobs=self.t.dispatch(dict(op='poll',many=True,slowQueue=True),None)['jobs']
-        self.assertEqual(jobs[0]['action'],'yieldReceipt')
-        self.assertNotIn(h,[j['h'] for j in self.t.dispatch(dict(op='poll',many=True),None)['jobs']])
-        self.t.dispatch(reply,None)
-        self.assertEqual(self.phase(h),'queued')
-        j=self.t.row(h)
-        self.assertEqual((j['tid'],j['pct']),('',0))
-        self.assertNotEqual(j['nonce'],reply['nonce'])
-        self.assertEqual(tuple(self.db.execute('SELECT uri,received FROM thunder_source JOIN thunder_space USING(h) WHERE h=?',(h,)).fetchone()),(self.ed,0))
-        self.assertTrue(self.t.dispatch(reply,None)['accepted'])
-        with self.assertRaises(ValueError):self.t.dispatch(dict(reply,op='progress',pct=5),None)
-        new=self.add()
-        self.cycle()
-        self.assertEqual(self.phase(self.keys[5]),'waiting')
-        self.assertEqual(self.phase(h),'queued')
-        self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(self.keys[5],))
-        self.cycle()
-        self.assertEqual((self.phase(h),self.phase(new)),('waiting','queued'))
-        self.db.execute("UPDATE thunder_jobs SET tid='100' WHERE h=?",(h,))
-        self.report(h,0)
-        self.assertFalse(self.run_for(h,600))
-        self.assertIsNone(self.permit(h))
-        self.assertEqual(self.t.row(h)['tid'],'100')
-
-    def test_breaks_and_threshold(self):
-        h=self.keys[0]
-        self.assertFalse(self.run_for(h,590))
-        self.assertFalse(self.run_for(h,10,200*1024))
-        self.assertFalse(self.run_for(h,590))
-        self.clock+=30
-        self.assertFalse(self.report(h,2048000))
-        self.assertFalse(self.run_for(h,590))
-        self.report(h,2048000,False)
-        self.report(h,2048000)
-        self.assertFalse(self.run_for(h,590))
-        self.cfg['SLOW_KIB']='100'
-        self.assertFalse(self.run_for(h,10))
-        self.assertTrue(self.run_for(h,600))
-        self.cfg['SLOW_REQUEUE']='no'
-        self.assertIsNone(self.permit(h))
-
-    def test_no_queue_or_spare_slots(self):
-        h=self.keys[1]
-        self.db.execute("UPDATE tasks SET phase='done' WHERE phase='queued'")
-        self.assertFalse(self.run_for(h,600))
-        self.add()
-        self.cfg['MAX_DOWNLOADS']='6'
-        self.report(h,0)
-        self.assertFalse(self.run_for(h,600))
-        self.cfg['MAX_DOWNLOADS']='5'
-        self.report(h,0)
-        self.assertTrue(self.run_for(h,600))
-        self.db.execute("UPDATE thunder_space SET finished=1 WHERE h=?",(self.keys[0],))
-        self.assertIsNone(self.permit(h))
-
-    def test_50_downloads(self):
-        while len(self.keys)<50:self.add()
-        for i in range(60):
-            self.clock+=10
-            for h in self.keys[:5]:self.assertEqual(self.report(h,0),i==59)
-        h=self.keys[0]
-        reply=self.permit(h)
-        for other in self.keys[1:5]:self.assertIsNone(self.permit(other))
-        self.t.dispatch(reply,None)
-        self.cycle()
-        self.assertEqual([k for k in self.keys if self.phase(k)=='waiting'],self.keys[1:6])
-        self.assertIsNone(self.permit(self.keys[1]))
-
-    def test_rotate_all_fresh_backlog_without_loop(self):
-        while len(self.keys)<50:self.add()
-        def current():
-            return [r[0] for r in self.db.execute("SELECT h FROM tasks WHERE phase='waiting'")]
-        for turn in range(45):
-            group=current()
-            self.assertEqual(len(group),5)
-            for h in group:self.report(h,0)
-            for _ in range(60):
-                self.clock+=10
-                for h in group:ready=self.report(h,0)
-            self.assertTrue(ready)
-            h=group[0]
-            self.t.dispatch(self.permit(h),None)
-            self.cycle()
-            self.assertEqual(current(),self.keys[turn+1:turn+6])
-            self.db.execute("UPDATE thunder_jobs SET tid=? WHERE h=?",(str(100+turn),self.keys[turn+5]))
-        # The only five still downloading have no fresh replacements.
-        for h in current():
-            self.report(h,0)
-            self.assertFalse(self.run_for(h,600))
-        self.assertEqual(self.db.execute("SELECT count(*) FROM thunder_yields WHERE state='moved'").fetchone()[0],45)
-        self.db.execute("UPDATE tasks SET phase='done' WHERE phase='waiting'")
-        self.cycle()
-        self.assertEqual(current(),self.keys[:4])
-        # The tail now contains 41 already-rotated jobs. A new arrival must
-        # still start without discarding one byte from the four in flight.
-        newcomer=self.add()
-        self.cycle()
-        self.assertEqual(current(),self.keys[:4]+[newcomer])
-        self.assertEqual(self.db.execute('SELECT count(*) FROM thunder_yields').fetchone()[0],45)
-
-    def rotated_queue(self):
-        self.db.execute("INSERT INTO thunder_yields(h,state,tail) SELECT h,'moved',6 FROM tasks ORDER BY rowid")
-        self.db.execute("UPDATE tasks SET phase='queued'")
-        self.db.execute("UPDATE thunder_jobs SET tid='',detail='',pct=0")
-        self.t.last=self.clock
-
-    def test_new_slot_survives_restart_and_late_arrivals(self):
-        self.rotated_queue()
-        self.cycle()
-        first=self.keys[:4]
-        for i,h in enumerate(first):
-            self.assertEqual(self.phase(h),'waiting')
-            self.db.execute("UPDATE thunder_jobs SET tid=? WHERE h=?",(str(i+100),h))
-            self.report(h,90000+i)
-        def fingerprint():
-            return [tuple(row) for row in self.db.execute("""SELECT t.h,j.tid,j.nonce,s.received
-                FROM tasks t JOIN thunder_jobs j USING(h) JOIN thunder_space s USING(h)
-                WHERE j.tid!='' ORDER BY t.rowid""")]
-        before=fingerprint()
-        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
-        self.t.last=self.clock
-        new=self.add()
-        next_new=self.add()
-        self.cycle()
-        self.assertEqual(self.phase(self.keys[4]),'queued')
-        self.assertEqual(self.phase(new),'waiting')
-        self.assertEqual(self.phase(next_new),'queued')
-        self.assertEqual(fingerprint(),before)
-        self.db.execute("UPDATE thunder_jobs SET tid='1234' WHERE h=?",(new,))
-        self.report(new,0)
-        self.assertTrue(self.run_for(new,600))
-        self.t.dispatch(self.permit(new),None)
-        self.cycle()
-        self.assertEqual(self.phase(next_new),'waiting')
-        self.assertEqual(self.phase(new),'queued')
-        self.assertEqual(fingerprint(),before)
-
-    def test_reserve_bounds_and_existing_full_queue(self):
-        self.rotated_queue()
-        self.cfg['SLOW_NEW_SLOTS']='0'
-        self.cycle()
-        self.assertEqual([self.phase(h) for h in self.keys],['waiting']*5+['queued'])
-        self.cfg['SLOW_NEW_SLOTS']='2'
-        new=self.add()
-        self.cycle()
-        self.assertEqual([self.phase(h) for h in self.keys],['waiting']*5+['queued']*2)
-        self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(self.keys[0],))
-        self.cycle()
-        self.assertEqual(self.phase(new),'waiting')
-        self.assertEqual(self.phase(self.keys[5]),'queued')
-        self.db.execute("UPDATE tasks SET phase='queued' WHERE h!=?",(new,))
-        self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(new,))
-        self.cycle()
-        self.assertEqual([self.phase(h) for h in self.keys[:6]],['waiting']*3+['queued']*3)
-        self.cfg.update(MAX_DOWNLOADS='1',SLOW_NEW_SLOTS='31')
-        self.db.execute("UPDATE tasks SET phase='queued' WHERE h!=?",(new,))
-        self.cycle()
-        self.assertEqual([self.phase(h) for h in self.keys[:6]],['waiting']+['queued']*5)
-        self.cfg.update(MAX_DOWNLOADS='5',SLOW_REQUEUE='no')
-        self.cycle()
-        self.assertEqual([self.phase(h) for h in self.keys[:6]],['waiting']*5+['queued'])
 
     def test_fresh_tasks_can_use_all_slots(self):
         self.db.execute("UPDATE tasks SET phase='queued'")
@@ -259,43 +75,173 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.db.execute('SELECT error FROM tasks WHERE h=?',(rejected,)).fetchone()[0],'test rejection')
         self.assertEqual(self.phase(successor),'waiting')
 
-    def test_permit_invalid_after_queue_change_or_speed_recovery(self):
-        h=self.keys[0]
-        self.assertTrue(self.run_for(h,600))
-        self.db.execute("UPDATE tasks SET error='stopped' WHERE phase='queued'")
-        self.assertIsNone(self.permit(h))
-        self.db.execute("UPDATE tasks SET error='' WHERE phase='queued'")
-        self.clock+=1
-        self.assertFalse(self.report(h,1048576))
-        self.assertIsNone(self.permit(h))
-        self.clock+=6
-        self.assertIsNone(self.permit(h))
-        self.assertFalse(self.db.execute('SELECT 1 FROM thunder_yields').fetchone())
 
-    def test_space_and_counter_rechecked_before_authorization(self):
+    def legacy(self,h):
+        row=self.t.row(h)
+        self.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
+             VALUES(?,?,?,'legacy','issued',0)""",(h,row['nonce'],row['tid']))
+        return dict(h=h,nonce=row['nonce'],tid=row['tid'],op='yieldReceipt',permit='legacy',deleted=True)
+
+    def run_for(self,h,seconds):
+        for _ in range(seconds//10):
+            self.clock+=10
+            self.assertFalse(self.report(h,0))
+
+    def measure(self):
+        self.clock+=10
+        for h,n in zip(self.keys,[400000,80000,9000,445000,40000]):self.report(h,n)
+
+    def ctrl(self,cmd=None,result=None):
+        return self.t.dispatch(dict(cmd or {},op='control',result=result),None)
+
+    def test_all_old_use_every_slot_and_legacy_cannot_delete(self):
+        self.db.execute("INSERT INTO thunder_yields(h,state,tail) SELECT h,'moved',6 FROM tasks")
+        self.db.execute("UPDATE tasks SET phase='queued'")
+        self.cfg.update(SLOW_NEW_SLOTS='1',SLOW_REQUEUE='yes')
+        self.cycle()
+        self.assertEqual(self.t.slot_count(),5)
+        self.measure()
+        self.assertFalse(self.ctrl())
         h=self.keys[0]
-        self.t.share=str(self.root)
-        self.cfg['SSD_RESERVE_GIB']='20'
-        required=20*2**30+4*9000000000+self.t.hold_size(8*2**30)
-        with patch.object(self.t,'local_free',return_value=required-1) as free:
-            self.assertFalse(self.run_for(h,600))
-            free.return_value=required
-            self.assertTrue(self.run_for(h,10))
-            free.return_value=required-1
-            self.assertIsNone(self.permit(h))
-            free.side_effect=OSError()
-            self.assertIsNone(self.permit(h))
-        self.t.share=''
-        self.report(h,12345678)
         self.report(h,0)
-        self.assertFalse(self.run_for(h,600))
-        self.assertIsNone(self.permit(h))
-        self.assertFalse(self.db.execute("SELECT 1 FROM thunder_yields").fetchone())
+        self.run_for(h,660)
+        self.assertEqual(self.t.dispatch(dict(op='yieldPermit',h=h,nonce=self.t.row(h)['nonce'],tid='1',received=0),None),{})
+        self.assertEqual(self.t.row(h)['tid'],'1')
+
+    def test_new_preempts_slowest_then_resumes_same_claim(self):
+        self.db.execute("INSERT INTO thunder_yields(h,state,tail) SELECT h,'moved',6 FROM tasks")
+        while len(self.keys)<50:
+            self.db.execute("INSERT INTO thunder_yields(h,state,tail) VALUES(?,'moved',6)",(self.add(),))
+        newcomer=self.add()
+        self.measure()
+        cmd=self.ctrl()
+        h=self.keys[2]
+        self.assertEqual((cmd['h'],cmd['action']),(h,'pause'))
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
+        self.assertEqual(self.ctrl()['action'],'verify')
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertFalse(self.ctrl(dict(cmd,token='bad'),'paused'))
+        self.assertTrue(self.ctrl(cmd,'paused'))
+        self.assertFalse(self.ctrl(cmd,'paused'))
+        self.assertEqual(self.t.slot_count(),4)
+        self.cycle()
+        self.assertEqual(self.phase(newcomer),'waiting')
+        self.assertEqual(self.phase(self.keys[5]),'queued')
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertFalse(self.ctrl())
+        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
+        self.t.last=self.clock
+        self.cycle()
+        self.assertEqual(self.t.slot_count(),5)
+        self.db.execute('UPDATE thunder_space SET finished=1 WHERE h=?',(newcomer,))
+        self.cycle()
+        resume=self.ctrl()
+        self.assertEqual((resume['action'],resume['tid'],resume['nonce']),('resume',cmd['tid'],cmd['nonce']))
+        self.assertTrue(self.ctrl(resume,'running'))
+        self.assertFalse(self.ctrl(resume,'running'))
+        self.assertEqual(self.db.execute("select received from thunder_space where h=?",(h,)).fetchone()[0],9000)
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertEqual(self.phase(self.keys[5]),'queued')
+
+    def test_manual_pause_wait_and_resume(self):
+        h=self.keys[0]
+        row=self.t.row(h)
+        p=dict(op='progress',h=h,nonce=row['nonce'],tid=row['tid'],pct=1,received=50,active=False)
+        self.t.dispatch(p,None)
+        self.assertEqual(self.t.slot_count(),5)
+        self.t.dispatch(dict(p,paused=True),None)
+        self.assertEqual(self.t.slot_count(),4)
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[5]),'waiting')
+        self.assertFalse(self.ctrl())
+        self.t.dispatch(dict(p,paused=False,active=True),None)
+        self.assertFalse(self.db.execute('SELECT 1 FROM thunder_pauses').fetchone())
+
+    def test_disk_budget_keeps_paused_bytes_reserved(self):
+        self.measure()
+        self.t.share=str(self.root)
+        needed=20*2**30+5*9000000000-sum([400000,80000,9000,445000,40000])+self.t.hold_size(8*2**30)
+        with patch.object(self.t,'local_free',return_value=needed-1) as free:
+            self.assertFalse(self.ctrl())
+            free.side_effect=OSError()
+            self.assertFalse(self.ctrl())
+            free.side_effect=None
+            free.return_value=needed
+            self.assertEqual(self.ctrl()['action'],'pause')
+
+    def test_offline_counter_rewind_and_missing_samples(self):
+        self.assertFalse(self.ctrl())
+        self.measure()
+        self.report(self.keys[2],1)
+        self.assertFalse(self.ctrl())
+        self.clock+=30
+        self.assertFalse(self.ctrl())
+        self.assertFalse(self.t.online())
+
+    def test_refusal_and_stale_receipt(self):
+        self.measure()
+        cmd=self.ctrl()
+        self.assertTrue(self.ctrl(cmd,'refused'))
+        self.assertFalse(self.ctrl(cmd,'paused'))
+        self.assertFalse(self.ctrl())
+        self.assertEqual(self.t.slot_count(),5)
+
+    def test_early_finish_cancels_action(self):
+        self.measure()
+        cmd=self.ctrl()
+        self.t.dispatch(dict(cmd,op='finish'),None)
+        self.assertFalse(self.ctrl(cmd,'paused'))
+        self.assertEqual(self.t.slot_count(),4)
+        self.assertFalse(self.db.execute('SELECT 1 FROM thunder_pauses').fetchone())
+
+    def test_recheck_stops_if_new_job_no_longer_waits(self):
+        self.measure()
+        cmd=self.ctrl()
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
+        self.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(self.keys[5],))
+        self.assertFalse(self.ctrl(cmd,'check')['proceed'])
+        self.assertTrue(self.ctrl(cmd,'refused'))
+        self.assertEqual(self.t.slot_count(),5)
+
+    def test_recheck_stops_if_slowest_recovers(self):
+        self.measure()
+        cmd=self.ctrl()
+        self.clock+=10
+        self.report(cmd['h'],18000000)
+        self.assertFalse(self.ctrl(cmd,'check')['proceed'])
+        self.assertTrue(self.ctrl(cmd,'refused'))
+        self.assertEqual(self.t.slot_count(),5)
+
+    def test_multi_arrival_no_double_pause(self):
+        for _ in range(20):self.add()
+        self.measure()
+        cmd=self.ctrl()
+        self.ctrl(cmd,'paused')
+        self.cycle()
+        self.assertFalse(self.ctrl())
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertEqual(self.phase(self.keys[5]),'waiting')
+        self.assertEqual(self.phase(self.keys[6]),'queued')
+        self.db.execute("UPDATE tasks SET error='failed' WHERE h=?",(self.keys[5],))
+        self.cycle()
+        self.assertEqual(self.ctrl()['action'],'resume')
+        self.assertEqual(self.phase(self.keys[6]),'queued')
+
+    def test_skip_during_admission_reserves_original_before_next_queued(self):
+        next_job=self.add()
+        self.measure()
+        cmd=self.ctrl()
+        self.ctrl(cmd,'paused')
+        self.app.step=lambda task:'skipped' if task['h']==self.keys[5] else 'waiting'
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[5]),'skipped')
+        self.assertEqual(self.phase(next_job),'queued')
+        self.assertEqual(self.ctrl()['action'],'resume')
+        self.assertEqual(self.t.slot_count(),5)
 
     def test_confirmed_residue_frees_slot_and_rechecks_without_delete(self):
         h=self.keys[0]
-        self.assertTrue(self.run_for(h,600))
-        reply=self.permit(h)
+        reply=self.legacy(h)
         self.t.share=str(self.root)
         folder=self.root/h
         folder.mkdir()
@@ -322,7 +268,7 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(keep.read_bytes(),b'keep')
         self.assertEqual(self.phase(h),'waiting')
         with patch.object(self.t,'local_free',return_value=100*2**30):
-            self.assertTrue(self.t.can_yield(next_h,5,0))
+            self.assertEqual(self.t.slot_count(),5)
         keep.unlink()
         self.clock+=29
         poll()
@@ -348,8 +294,7 @@ class SlowQueue(unittest.TestCase):
         self.assertFalse(self.t.cleared_folder(h))
 
     def test_upgrade_does_not_lose_an_outstanding_permit(self):
-        self.assertTrue(self.run_for(self.keys[0],600))
-        reply=self.permit(self.keys[0])
+        reply=self.legacy(self.keys[0])
         self.db.execute("DROP INDEX thunder_yield_state")
         self.db.execute("ALTER TABLE thunder_yields DROP COLUMN confirmed")
         self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
@@ -361,8 +306,7 @@ class SlowQueue(unittest.TestCase):
 
     def test_not_deleted(self):
         h=self.keys[1]
-        self.assertTrue(self.run_for(h,600))
-        reply=self.permit(h)
+        reply=self.legacy(h)
         self.t.dispatch(dict(reply,deleted=False),None)
         self.assertEqual(self.t.row(h)['tid'],reply['tid'])
         self.assertEqual(self.phase(h),'waiting')

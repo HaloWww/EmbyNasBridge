@@ -1877,17 +1877,8 @@ class Bridge:
                 self.note(dict(h='',code='目录扫描'),self.watch_info,level='error')
         local_busy=False
         self.retry_turn=not getattr(self,'retry_turn',True)
-        # A task with a yield decision cannot yield again. Limit admissions
-        # from this group, never evict or reset downloads already in Thunder.
         limit=int(env.get('MAX_DOWNLOADS','1'))
-        reserve=min(limit-1,max(0,int(env.get('SLOW_NEW_SLOTS','1')))) if env.get('SLOW_REQUEUE')=='yes' else 0
-        # A missed heartbeat does not release a claim. If the agent returns
-        # during this cycle, all existing downloads still count toward the cap.
-        active,protected=self.db.execute("""SELECT count(*),count(y.h) FROM tasks
-            LEFT JOIN thunder_yields y USING(h) LEFT JOIN thunder_jobs j USING(h)
-            LEFT JOIN thunder_space s USING(h)
-            WHERE phase='waiting' AND error='' AND coalesce(y.confirmed,0)=0
-            AND coalesce(j.ready,0)=0 AND coalesce(s.finished,0)=0""").fetchone()
+        active,priority,borrowed=self.thunder.admissions(limit)
         tasks=self.db.execute('''SELECT tasks.*,y.state AS rotation,j.h IS NOT NULL AS assigned
             FROM tasks LEFT JOIN deferred USING(h)
             LEFT JOIN thunder_yields y ON y.h=tasks.h
@@ -1898,11 +1889,12 @@ class Bridge:
             AND (phase!='deferred' OR coalesce(due,0)<=?)
             ORDER BY CASE WHEN phase='waiting' AND j.ready=1 THEN 0
                      WHEN phase='queued' THEN 1 ELSE 2 END,
+                     CASE WHEN phase='queued' AND tasks.h=? THEN 0 ELSE 1 END,
                      coalesce(s.finished,0),
                      (phase='deferred')!=?,coalesce(due,0),mode='inbox',
                      CASE WHEN phase='queued' AND y.state='moved' THEN y.tail ELSE tasks.rowid END,
                      coalesce(y.id,0)''',
-            (int(time.time()),int(self.retry_turn))).fetchall()
+            (int(time.time()),priority,int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue
             if (self.thunder.online() and t['phase'] in ('local','waiting','deferred','queued')
@@ -1919,14 +1911,15 @@ class Bridge:
                 local_busy=True
             if t['phase']=='deferred':retry_used=True
             if t['phase']=='queued':
+                if borrowed and t['h']!=priority:
+                    # Don't give a failed replacement's slot to another job
+                    # before the paused original can reclaim it.
+                    continue
                 if not self.thunder.online() and t['assigned']:
                     self.note(t,'迅雷助手离线，等待恢复')
                     continue
                 if active>=limit:
                     self.note(t,'低速已让位，排队等待重新下载' if t['rotation']=='moved' else '等待下载名额')
-                    continue
-                if t['rotation'] and protected>=limit-reserve:
-                    self.note(t,f'为新任务保留 {reserve} 个名额，等待其他下载完成')
                     continue
             try:
                 self.running_h=t['h']
@@ -1943,7 +1936,6 @@ class Bridge:
                 if phase!=t['phase']: self.db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,t['h']))
                 if phase=='waiting' and t['phase']=='queued':
                     active+=1
-                    if t['rotation']:protected+=1
                     self.thunder.worker_signal.set()
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
@@ -1961,6 +1953,8 @@ class Bridge:
                 reason=str(e) if isinstance(e,Stop) else type(e).__name__
                 self.note(t,reason,level='error')
                 self.db.execute('UPDATE tasks SET error=? WHERE h=?',(reason,t['h']))
+        if borrowed and active<limit:
+            self.thunder.admissions(limit)
 
     def run(self):
         while True:
@@ -2063,7 +2057,7 @@ class API(BaseHTTPRequestHandler):
                 finally:app.apply_lock.release()
             elif self.path=='/settings/save':
                 try:
-                    danger={'WATCH_LTX','LTX_REPLACE','SLOW_REQUEUE'}
+                    danger={'WATCH_LTX','LTX_REPLACE'}
                     changes=p.get('changes',{})
                     if isinstance(changes,dict) and any(changes.get(k)=='yes' and env.get(k)!='yes'
                             and k not in (p.get('confirmed') if isinstance(p.get('confirmed'),list) else []) for k in danger):

@@ -95,49 +95,38 @@ sandbox.api=async p=>{
  const active={h,nonce,tid:'712',scheduler:true,ed2k};
  const pending={...active,action:'yieldReceipt',permit};
  const running={id:'712',status:'running',size:6250,progress:{downloaded:30},meta:{opts:{path:original},res:{files:[{name:'index.html'}]}}};
- let receipts=[],drop=false,detail=running;
+ const receipts=[],observed=[];
+ const before=deleted;
  sandbox.api=async r=>{
-   if(r.op==='progress')return {checkSlow:true};
-   if(r.op==='yieldPermit')return {permit,limit:204800};
+   if(r.op==='progress'){observed.push(r);return {checkSlow:true}} // Legacy NAS cannot trigger a deletion.
    assert.equal(r.op,'yieldReceipt');
-   if(drop)throw Error('lost receipt');
    receipts.push(r.deleted);return {accepted:true};
  };
- sandbox.xunlei.tasks.detail=async()=>detail;
- const before=deleted;
  claim.set(slot,'712');
- for(detail of [{...running,status:'done'},{...running,status:'paused'},{...running,id:'345'},
-      {...running,meta:{opts:{path:original+'-other'}}},{...running,progress:{downloaded:6250}},
-      {...running,meta:{opts:{path:original},res:{files:[{name:'..\\outside'}]}}}]){
-   await sandbox.yieldSlow(active);
- }
- detail=running;
- claim.set(slot,'444');
- await sandbox.yieldSlow(active);
- assert.equal(deleted,before);
- claim.set(slot,'712');
- let attempts=0;
- sandbox.xunlei.tasks.detail=async()=>++attempts===1?running:{...running,status:'done'};
- await sandbox.yieldSlow(active);
- assert.deepEqual(receipts,[false]);
- assert.equal(deleted,before);
  sandbox.xunlei.tasks.detail=async()=>running;
- drop=true;
- await assert.rejects(sandbox.job({...active}),/lost receipt/);
- assert.equal(deleted,before+1);
- drop=false;
- await sandbox.job(pending);
- assert.equal(deleted,before+1);
- assert.deepEqual(receipts,[false,true]);
- assert(!claim.has(slot));
- assert(!claim.has('yield-'+permit));
+ await sandbox.job({...active});
+ assert(observed.at(-1).active&&!observed.at(-1).paused);
+ sandbox.xunlei.tasks.detail=async()=>({...running,status:'pause'});
+ await sandbox.job({...active});
+ assert(!observed.at(-1).active&&observed.at(-1).paused);
+ claim.set(slot,'222');
+ await sandbox.job({...active});
+ assert(!observed.at(-1).paused);
  claim.set(slot,'712');
+ sandbox.xunlei.tasks.detail=async()=>({...running,status:'wait'});
+ await sandbox.job({...active});
+ assert(!observed.at(-1).active&&!observed.at(-1).paused);
+ sandbox.xunlei.tasks.detail=async()=>running;
+ await sandbox.job({...active});
+ assert(observed.at(-1).active);
+ assert.equal(deleted,before);
+ assert.equal(claim.get(slot),'712');
  claim.set('yield-'+permit,'pending:712');
  sandbox.xunlei.tasks.detail=async()=>{throw Error('task_not_found')};
  await sandbox.job(pending);
- assert.equal(receipts.at(-1),true);
- assert.equal(deleted,before+1);
- console.log('PASS slow task ownership, pause, completion race, delete-once and lost receipts');
+ assert.deepEqual(receipts,[true]);
+ assert.equal(deleted,before);
+ console.log('PASS running downloads cannot be deleted by slow responses; legacy receipts reconcile only');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
 const multi=[

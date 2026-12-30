@@ -50,7 +50,7 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  const list=nodes.log.children.at(-1),trace=nodes.log.children.find(n=>n.tag==='details');
  const [first,second,unknown]=list.children;
  assert(flat(second).some(n=>n.textContent==='0 KiB/s · 连续低速 5 分 1 秒'));
- assert(flat(unknown).some(n=>n.textContent==='已让位一次，不再自动删除'));
+ assert(flat(unknown).some(n=>n.textContent==='曾移至队尾，当前保留进度'));
  console.log('PASS stalled rate, slow timer and once-only rotation status');
  assert.equal(first.firstChild.tag,'time');
  assert.equal(first.firstChild.dateTime,new Date(90000).toISOString());
