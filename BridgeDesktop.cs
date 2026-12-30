@@ -34,6 +34,30 @@ public class BridgeDesktop {
  [DllImport("user32.dll")] static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] static extern void mouse_event(int a,int x,int y,int b,int c);
  public static int Pid(IntPtr w){int id;GetWindowThreadProcessId(w,out id);return id;}
+ // An empty Chromium view can survive while Thunder's downloader is healthy.
+ // A missing menu image alone is not evidence of a blank window.
+ public static bool WhiteView(Bitmap image){
+  if(image.Width<800||image.Height<500)return false;
+  for(int y=0;y<image.Height;y+=4)for(int x=0;x<image.Width;x+=4){
+   Color c=image.GetPixel(x,y);
+   if(c.R<250||c.G<250||c.B<250)return false;
+  }
+  return true;
+ }
+ public static bool BlankThunder(IntPtr w,string exe){
+  if(w==IntPtr.Zero||GetForegroundWindow()!=w||Window(exe,false)!=w||Window(exe,true)!=IntPtr.Zero)return false;
+  var title=new System.Text.StringBuilder(256);
+  GetWindowText(w,title,256);
+  Rectangle bounds;
+  if(title.ToString()!="\u8fc5\u96f7"||!GetWindowRect(w,out bounds))return false;
+  int width=bounds.Width-bounds.X-32,height=bounds.Height-bounds.Y-32;
+  if(width<800||height<500||width>8192||height>8192)return false;
+  using(var b=new Bitmap(width,height)){
+   using(var g=Graphics.FromImage(b))g.CopyFromScreen(bounds.X+16,bounds.Y+16,0,0,b.Size);
+   Rectangle after;
+   return WhiteView(b)&&GetWindowRect(w,out after)&&bounds.Equals(after)&&GetForegroundWindow()==w;
+  }
+ }
  // Cache pixels once. Calling GetPixel twice per candidate can stall
  // the startup task for tens of seconds on a virtual display.
  static byte[] Mask(Bitmap b){

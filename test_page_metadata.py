@@ -138,6 +138,9 @@ requests.sessions.Session.request=fixture
             d=self.b.scrape(task)
         self.assertTrue((d/'once').exists())
         self.assertIn('网页资料',self.b.last_scrape)
+        events=[x[0] for x in self.b.db.execute('SELECT detail FROM events WHERE h=?',(task['h'],))]
+        self.assertTrue(any('标题来自 LTX' in m and '日期来自 JavDB' in m for m in events))
+        self.assertTrue(any('封面请求 1 次（LTX）' in m for m in events))
         meta=ElementTree.parse(d/'movie.nfo')
         self.assertEqual(meta.findtext('title'),CODE+' Title A')
         self.assertEqual(meta.findtext('actor/name'),'Actor A')
@@ -152,6 +155,37 @@ requests.sessions.Session.request=fixture
             self.assertEqual(self.b.scrape(task),d)
             self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
             self.assertEqual(self.b.cache_hits,1)
+
+    def test_index_search_dedup_and_full_rechecks(self):
+        task=self.submit()
+        task['phase']='indexing'
+        h=task['h']
+        queries=[]
+        class Empty:
+            def json(self):return {'Items':[]}
+        def emby(path,params):
+            queries.append(params['SearchTerm'])
+            return Empty()
+        self.b.emby=emby
+        def verify(h,primary_only=False):
+            list(self.b.search_items(CODE,'Path',primary_only))
+            return dict(indexed=False,present=False)
+        self.b.verify_item=verify
+        with patch('bridge.time.time',return_value=1000) as now:
+            for sec in (0,10,20,30,40,50,60,70,80):
+                now.return_value=1000+sec
+                self.b.indexed_or_wait(task,self.root)
+            self.assertEqual(len(queries),15)
+            self.assertEqual(queries.count(CODE),9)
+            self.assertEqual(queries.count('TEST123'),2)
+            self.b.db.execute("UPDATE index_wait SET due=0 WHERE h=?",(h,))
+            with patch.object(self.b,'notify_library') as notify:
+                self.b.indexed_or_wait(task,self.root)
+                notify.assert_called_once()
+            self.assertEqual(queries.count('TEST123'),3)
+            self.b.verify_item=lambda h,quick:dict(indexed=True,id='1')
+            self.assertTrue(self.b.indexed_or_wait(task,self.root)['indexed'])
+            self.assertNotIn(h,self.b.index_full_due)
 
     def test_incomplete_and_failed_cover_keep_existing_flow(self):
         self.payload['src']='JavDB'

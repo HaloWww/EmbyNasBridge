@@ -55,17 +55,34 @@ if([BridgeDesktop]::Window($exe,$false) -eq [IntPtr]::Zero){
 }
 $opened=$false
 
+$blankCount=0
+$blankWindow=[IntPtr]::Zero
+$refreshed=$false
 for($n=0;$n -lt 32;$n++){
  Start-Sleep 6
  if([BridgeDesktop]::Window($exe,$true) -ne [IntPtr]::Zero){Write-Host 'Agent open';$opened=$true;break}
  $win=[BridgeDesktop]::Window($exe,$false)
+ if($win -ne $blankWindow){$blankCount=0;$blankWindow=$win}
  Write-Host 'Window' $win
  if($win -eq [IntPtr]::Zero){if($n -eq 6){Start-Process $exe};continue}
  if((Get-Process -Id ([BridgeDesktop]::Pid($win))).Path -ne $exe){continue}
  [void][BridgeDesktop]::ShowWindow($win,9)
  [void][BridgeDesktop]::SetForegroundWindow($win)
  Start-Sleep 1
- if([BridgeDesktop]::GetForegroundWindow() -ne $win){Write-Host 'Waiting for Thunder to be in foreground';continue}
+ if([BridgeDesktop]::GetForegroundWindow() -ne $win){$blankCount=0;Write-Host 'Waiting for Thunder to be in foreground';continue}
+ if(!$refreshed -and [BridgeDesktop]::BlankThunder($win,$exe)){
+  $blankCount++
+  if($blankCount -ge 3){
+   Add-Type -AssemblyName System.Windows.Forms
+   if([BridgeDesktop]::BlankThunder($win,$exe)){
+    $refreshed=$true
+    [System.Windows.Forms.SendKeys]::SendWait('^r')
+    Write-Host 'Blank Thunder window refreshed once; waiting for the menu'
+   }
+  }
+  continue
+ }
+ $blankCount=0
  # Retry the label before toggling the menu again on slow boots.
  if([BridgeDesktop]::Click($win,"$PSScriptRoot\agent-label.png",$false)){
   Write-Host 'Agent requested';Start-Sleep 6;continue

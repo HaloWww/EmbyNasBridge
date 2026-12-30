@@ -1,7 +1,7 @@
 const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('fs');
 const h='c'.repeat(40),nonce='d'.repeat(32);
 const ed2k='ed2k://|file|ABC-103-LTX.mp4|6250|'+'a'.repeat(32)+'|/';
-let claim=new Map(),deleted=0,created=0,path,report;
+let claim=new Map(),deleted=0,created=0,path,report,reason;
 const sandbox={
   document:{querySelector:()=>({})},localStorage:{setItem:(k,v)=>claim.set(k,String(v)),getItem:k=>claim.get(k),removeItem:k=>claim.delete(k)},
   TextEncoder, xunlei:{tasks:{
@@ -14,7 +14,7 @@ vm.runInNewContext(fs.readFileSync('agent.js','utf8').replace('run();',''),sandb
 let files;
 sandbox.api=async p=>{
  if(p.op==='plan')files=p.files;
- if(p.op==='cleaned')report=p.deleted;
+ if(p.op==='cleaned'){report=p.deleted;reason=p.reason}
  return {done:true};
 };
 (async()=>{
@@ -25,9 +25,11 @@ sandbox.api=async p=>{
  const original=path;
  path='T:\\Downloads\\another';
  await sandbox.job(p);
+ assert.equal(reason,'folder');
  assert.equal(deleted,0);assert.equal(report,false);
  path=original;
  await sandbox.job({...p,receiptOnly:true});
+ assert.equal(reason,'receipt');
  assert.equal(deleted,0);assert.equal(report,false);
  await sandbox.job({...p,files:[{...files[0],size:50}]});
  assert.equal(deleted,0);

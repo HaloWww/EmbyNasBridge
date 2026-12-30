@@ -226,7 +226,7 @@ def overlay_page(nfo,code,fields):
             tags.add(name)
     write_nfo(tree,nfo)
 
-def render_page(folder,code,page):
+def render_page(folder,code,page,attempts=None):
     """Runs with the same isolated environment and artwork rules as scrape_cli."""
     from scrape_cli import Movie, make_artwork, write_nfo as make_nfo
     from PIL import Image
@@ -237,6 +237,8 @@ def render_page(folder,code,page):
         source=out/'cover'
         for url in covers:
             try:
+                if attempts is not None:
+                    attempts.append('LTX' if page.get('ltx',{}).get('cover')==url else 'JavDB')
                 with requests.get(url,stream=True,allow_redirects=False,timeout=(3,6)) as response:
                     if response.status_code!=200 or int(response.headers.get('Content-Length',0))>16*2**20:continue
                     with source.open('wb') as f:
@@ -328,6 +330,7 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS clips(h TEXT PRIMARY KEY,old_id TEXT,records TEXT)')
         self.thunder=Thunder(self,env)
         self.progress={}
+        self.index_full_due={}
         self.cookie_lock=Lock()
         self.cookie_result=None
         self.last_check=0
@@ -479,7 +482,7 @@ class Bridge:
             self.library_warning='' if ok else 'Emby 没有扫描当前入库目录。请把这个目录加入 Emby 电影库，否则文件写完也不会显示。'
         except Exception:self.library_warning='无法确认 Emby 是否扫描当前目录。'
 
-    def verify_item(self,h):
+    def verify_item(self,h,primary_only=False):
         task=self.db.execute("SELECT * FROM tasks WHERE h=? AND phase IN ('done','indexing','cleanup')",(h,)).fetchone()
         if not task:raise Stop('找不到已写入的任务')
         dest=self.target(task)
@@ -498,7 +501,7 @@ class Bridge:
         if plan and task['phase']=='indexing' and not copy:raise Stop('缺少新版写入凭据，拒绝清理原片')
         expected=Path(plan['alias']) if plan else Path(getattr(self,'read_env',env)['EMBY_LIBRARY'])/dest.name
         present=False
-        for row in self.search_items(task['code'],'Path,MediaSources'):
+        for row in self.search_items(task['code'],'Path,MediaSources',primary_only):
             for src in row.get('MediaSources') or []:
                 path=Path(src.get('Path') or '')
                 file=dest/path.name
@@ -557,9 +560,9 @@ class Bridge:
         sources=[(x.get('Name',''),x.get('Path','')) for x in row.get('MediaSources') or []]
         return row['Id'],values,sources,version_tags(row)
 
-    def search_items(self,code,fields):
+    def search_items(self,code,fields,primary_only=False):
         seen=set()
-        for term in terms_for(code):
+        for term in ([code_of(code)] if primary_only else terms_for(code)):
             start=0
             while True:
                 page=self.emby('Items',params=dict(SearchTerm=term,Recursive='true',
@@ -1063,14 +1066,22 @@ class Bridge:
                      PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
         rendered=private=False
         if fields.get('title') and (fields.get('actors') or fields.get('date')) and covers:
-            self.note(t,'使用随任务发送的网页资料，正在获取封面')
+            sources=[]
+            for key,label in (('title','标题'),('actors','演员'),('date','日期')):
+                if key in fields:sources.append(label+'来自'+(' LTX' if key in page.get('ltx',{}) else ' JavDB'))
+            self.note(t,'使用网页资料，'+'、'.join(sources)+'，正在获取封面')
+            cover_detail=''
             try:
                 proc=subprocess.run([sys.executable,str(HOME/'bridge.py'),'--render-page'],
                     input=json.dumps([code,page]).encode(),cwd=d,env=child,timeout=22,
-                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
                 rendered=proc.returncode==0 and valid(d)
+                attempts=[line[6:] for line in (proc.stdout or b'').splitlines()
+                          if line in (b'cover:LTX',b'cover:JavDB')]
+                if attempts:
+                    cover_detail='，封面请求 '+str(len(attempts))+' 次（'+' → '.join(a.decode() for a in attempts)+'）'
             except subprocess.TimeoutExpired:pass
-            if not rendered:self.note(t,'网页封面不可用，改用原有刮削流程补齐')
+            if not rendered:self.note(t,'网页资料处理未完成'+cover_detail+'，改用原有刮削流程补齐')
         elif page:self.note(t,'网页资料不完整，继续刮削补齐')
         for private in (() if rendered else (False,True)):
             if private:
@@ -1099,7 +1110,7 @@ class Bridge:
         (d/'ready').write_bytes(t['src'].encode())
         if rendered:
             self.last_scrape=code+' · 使用网页资料'
-            self.note(t,'已使用随任务发送的网页资料，跳过在线搜索和详情页')
+            self.note(t,'已使用随任务发送的网页资料'+cover_detail+'，跳过在线搜索和详情页')
         else:self.last_scrape=code+(' · 登录后成功' if private else ' · 公开页面成功')
         if days:
             try:
@@ -1726,10 +1737,19 @@ class Bridge:
         # Poll for completed metadata independently of expensive scan notifications.
         present=False
         try:
-            result=self.verify_item(h)
+            # During Emby's library monitor delay, searching spelling variants
+            # on every poll repeats the same empty queries. Keep explicit checks,
+            # cleanup, periodic reconciliation and re-notifications exhaustive.
+            quick=(row is not None and t['phase']=='indexing' and now<due
+                   and now-started<1800 and now<self.index_full_due.get(h,0))
+            result=self.verify_item(h,quick)
             if result['indexed']:
+                self.index_full_due.pop(h,None)
                 self.db.execute('DELETE FROM index_wait WHERE h=?',(h,))
                 return result
+            if not quick:
+                self.index_full_due={k:v for k,v in self.index_full_due.items() if v>now}
+                self.index_full_due[h]=now+60
             present=result.get('present',False)
         except (requests.RequestException,Stop) as exc:
             if isinstance(exc,Stop) and not str(exc).startswith('接口 HTTP 5'):raise
@@ -2328,7 +2348,10 @@ class API(BaseHTTPRequestHandler):
 if __name__=='__main__':
     if sys.argv[1:]==['--render-page']:
         code,page=json.load(sys.stdin)
-        sys.exit(0 if render_page(Path.cwd(),code_of(code),page) else 1)
+        attempts=[]
+        result=render_page(Path.cwd(),code_of(code),page,attempts)
+        for source in attempts:print('cover:'+source)
+        sys.exit(0 if result else 1)
     if len(env['TOKEN'])<32 or not all(env[k] for k in ('EMBY','EMBY_KEY','EMBY_LIBRARY')):
         sys.exit('请填写独立密钥和配置')
     BUILD=hashlib.sha256(b''.join((HOME/n).read_bytes() for n in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py'))).hexdigest()

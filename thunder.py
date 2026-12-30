@@ -670,7 +670,9 @@ class Thunder:
             self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
                           'Emby 已入库，迅雷助手离线。请重新打开 NAS Agent，恢复后继续清理副本')
             return 'cleanup'
-        if src['ack']!=1:raise stop('迅雷任务身份或文件不符，已保留副本')
+        if src['ack']!=1:
+            reason=row['detail'] if str(row['detail']).startswith('清理未通过') else '迅雷任务身份或文件不符'
+            raise stop(reason+'，已保留副本')
         if folder.exists():
             # The receipt may have arrived minutes after the first verification.
             # Validate all remaining copies before unlinking even the first one.
@@ -1000,6 +1002,16 @@ class Thunder:
             require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error=''",(h,)).fetchone())
             require(db.execute('UPDATE thunder_source SET ack=? WHERE h=? AND authorized>0 AND ack IN (0,2)',
                         (1 if p.get('deleted') is True else -1,h)).rowcount==1)
+            if p.get('deleted') is not True:
+                reasons={'receipt':'缺少删除回执','claim_missing':'Agent 缺少本地接单记录',
+                         'claim_changed':'Agent 接单记录不一致','missing':'未找到原迅雷任务',
+                         'detail':'无法读取迅雷任务','identity':'迅雷任务编号不一致',
+                         'incomplete':'迅雷任务尚未完成','folder':'下载目录不符',
+                         'unsafe':'文件列表不完整或路径不安全','series':'存在未核对的视频或分卷',
+                         'subtitle':'存在未核对的字幕','manifest':'文件名、大小或完成状态不符',
+                         'refused':'迅雷未确认删除'}
+                reason=reasons.get(str(p.get('reason')),'任务身份或文件不符')
+                db.execute('UPDATE thunder_jobs SET detail=? WHERE h=?',('清理未通过 · '+reason,h))
             self.app.wake.set()
             return {}
         require(row and not row['ready'] and row['nonce']==p['nonce'] and not row['detail'].startswith('错误'))

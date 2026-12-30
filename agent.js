@@ -167,7 +167,7 @@ async function taskDetail(p){
     missing=errorIs(e,/\b(?:task_)?not_found\b/i);
     if(!missing&&!failedAgain(p.nonce,'detail'))throw e;
   }
-  if(p.action==='cleanup')await api({...p,op:'cleaned',deleted:false});
+  if(p.action==='cleanup')await api({...p,op:'cleaned',deleted:false,reason:missing?'missing':'detail'});
   else await api({...p,op:'error',reason:missing?'missing':'detail'});
   failures.delete(p.nonce);
 }
@@ -223,18 +223,25 @@ async function job(p){
       localStorage.removeItem(slot);
     }
     if(localStorage.getItem(slot)==='deleted:'+p.tid)return acknowledge();
-    if(p.receiptOnly||localStorage.getItem(slot)!==p.tid)return api({...p,op:'cleaned',deleted:false});
+    const refuse=reason=>api({...p,op:'cleaned',deleted:false,reason});
+    if(p.receiptOnly)return refuse('receipt');
+    if(!localStorage.getItem(slot))return refuse('claim_missing');
+    if(localStorage.getItem(slot)!==p.tid)return refuse('claim_changed');
     const t=await taskDetail(p);
     if(!t)return;
     const list=t.meta?.res?.files;
-    const safe=localStorage.getItem(slot)===p.tid&&t.status==='done'&&String(t.id)===p.tid&&
-      inTaskFolder(t.meta?.opts?.path,path,true)&&Array.isArray(list)&&list.length>0&&list.every(safeFile)&&
-      Array.isArray(p.files)&&p.files.length>0&&completeSeries(list,p.files)&&
-      list.every(f=>!subtitle.test(f.name)||f.download===false||p.files.some(r=>r.name===f.name&&r.size===f.size))&&p.files.every(f=>list.filter(item=>item.status==='done'&&
-        item.name===(f.original||f.name)&&item.size===f.size).length===1);
-    if(!safe)return api({...p,op:'cleaned',deleted:false});
+    if(localStorage.getItem(slot)!==p.tid)return refuse('claim_changed');
+    if(t.status!=='done')return refuse('incomplete');
+    if(String(t.id)!==p.tid)return refuse('identity');
+    if(!inTaskFolder(t.meta?.opts?.path,path,true))return refuse('folder');
+    if(!Array.isArray(list)||!list.length||!list.every(safeFile))return refuse('unsafe');
+    if(!Array.isArray(p.files)||!p.files.length||!completeSeries(list,p.files))return refuse('series');
+    if(list.some(f=>subtitle.test(f.name)&&f.download!==false&&!p.files.some(r=>r.name===f.name&&r.size===f.size)))
+      return refuse('subtitle');
+    if(!p.files.every(f=>list.filter(item=>item.status==='done'&&
+        item.name===(f.original||f.name)&&item.size===f.size).length===1))return refuse('manifest');
     const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
-    if(result?.deleted!==true)return api({...p,op:'cleaned',deleted:false});
+    if(result?.deleted!==true)return refuse('refused');
     localStorage.setItem(slot,'deleted:'+p.tid);
     return acknowledge();
   }
