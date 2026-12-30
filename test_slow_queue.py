@@ -84,6 +84,44 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.phase(h),'queued')
         self.assertFalse(self.t.can_yield(h,5,0))
 
+    def test_repeat_moves_use_new_claim_and_fifo_after_fresh(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
+        h,other=self.keys[0],self.keys[5]
+        self.db.execute("INSERT INTO thunder_yields(h,state,tail) SELECT h,'moved',6 FROM tasks")
+        stale=None
+        for i in range(2):
+            self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+            j=self.t.row(h)
+            msg=dict(protocol='requeue-v2',h=h,nonce=j['nonce'],tid=j['tid'],received=0)
+            for step in range(i,19):
+                self.clock+=10
+                result=self.t.dispatch(dict(msg,op='progress',active=True,pct=0,total=9000000000),None)
+                self.assertEqual(bool(result),step==18)
+            granted=self.t.dispatch(dict(msg,op='yieldPermit'),None)
+            receipt=dict(msg,op='yieldReceipt',deleted=True,permit=granted['permit'])
+            if stale:
+                with self.assertRaises((ValueError,RuntimeError)):self.t.dispatch(stale,None)
+            self.assertTrue(self.t.dispatch(receipt,None)['accepted'])
+            self.assertNotEqual(self.t.row(h)['nonce'],j['nonce'])
+            self.assertEqual(self.db.execute('SELECT uri FROM thunder_source WHERE h=?',(h,)).fetchone()[0],self.ed)
+            stale=receipt
+            if i==0:
+                fresh=self.add()
+                self.cycle()
+                self.assertEqual(self.phase(fresh),'waiting')
+                self.assertEqual(self.phase(other),'queued')
+                self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(fresh,))
+            self.cycle()
+            self.assertEqual(self.phase(other),'waiting')
+            self.assertEqual(self.phase(h),'queued')
+            self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(other,))
+            self.cycle()
+            self.db.execute("UPDATE thunder_jobs SET tid=? WHERE h=?",(str(90+i),h))
+            self.report(h,0)
+            self.assertFalse(self.t.can_yield(h,5,0))
+            other=self.add()
+            self.db.execute("INSERT INTO thunder_yields(h,state,tail) VALUES(?,'moved',9)",(other,))
+
     def test_fresh_tasks_can_use_all_slots(self):
         self.db.execute("UPDATE tasks SET phase='queued'")
         self.db.execute("UPDATE thunder_jobs SET tid='',detail='',pct=0")

@@ -2239,8 +2239,8 @@ class Bridge:
                      CASE WHEN phase='queued' AND tasks.h=? THEN 0 ELSE 1 END,
                      coalesce(s.finished,0),
                      (phase='deferred')!=?,coalesce(due,0),mode='inbox',
-                     CASE WHEN phase='queued' AND y.state='moved' THEN y.tail ELSE tasks.rowid END,
-                     coalesce(y.id,0)''',
+                     CASE WHEN phase='queued' AND y.state='moved' THEN 1 ELSE 0 END,
+                     CASE WHEN phase='queued' AND y.state='moved' THEN y.id ELSE tasks.rowid END''',
             (int(time.time()),priority,int(self.retry_turn))).fetchall()
         for t in tasks:
             if t['phase']=='deferred' and retry_used:continue

@@ -386,16 +386,18 @@ class Thunder:
         if changed:self.app.wake.set()
 
     def can_yield(self,h,limit,received):
-        # Count only actual unfinished downloads. A queued replacement must be
-        # untouched; already rotated jobs cannot trigger a second round.
+        # A confirmed move belongs to a previous claim. Never retry an
+        # unresolved or declined deletion, or delete without a replacement.
         if self.env.get('SLOW_REQUEUE')!='yes' or self.slot_count()!=limit:return False
         db=self.app.db
-        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR h=? LIMIT 1",(h,)).fetchone():return False
+        if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR (h=? AND state!='moved') LIMIT 1",(h,)).fetchone():return False
         candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
             JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
+            LEFT JOIN thunder_yields y USING(h)
             WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
             AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h) ORDER BY t.rowid LIMIT 1""").fetchone()
+            AND (y.h IS NULL OR (y.state='moved' AND y.confirmed=0))
+            ORDER BY y.h IS NOT NULL,coalesce(y.id,t.rowid) LIMIT 1""").fetchone()
         if not candidate or not candidate[0]:return False
         active=db.execute("""SELECT j.h,b.received,b.estimate
             FROM tasks t JOIN thunder_jobs j USING(h)
@@ -423,8 +425,14 @@ class Thunder:
                 or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
                 or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
-        self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
-            VALUES(?,?,?,?,'issued',?)""",(h,p['nonce'],p['tid'],token,int(time.time())))
+        # Allocate a new queue position even if no new tasks arrived.
+        changed=self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
+            VALUES(?,?,?,?,'issued',?)
+            ON CONFLICT(h) DO UPDATE SET id=excluded.id,nonce=excluded.nonce,
+              tid=excluded.tid,permit=excluded.permit,state='issued',stamp=excluded.stamp,tail=NULL
+            WHERE state='moved' AND confirmed=0 AND nonce IS NOT excluded.nonce""",
+            (h,p['nonce'],p['tid'],token,int(time.time()))).rowcount
+        if not changed:return {}
         self.samples.pop(h,None)
         return dict(permit=token,limit=policy[1])
 
@@ -494,7 +502,7 @@ class Thunder:
                 self.local_dirty=True
                 self.app.wake.set()
             return dict(accepted=True)
-        # Place immediately behind every existing row but ahead of future arrivals.
+        # Keep the legacy tail for rollback. New scheduling uses the permit id.
         # The trigger changes claim, progress and scheduler phase atomically.
         db.execute("""UPDATE thunder_yields SET state=?,confirmed=0,tail=(SELECT max(rowid) FROM tasks)
             WHERE h=? AND state='issued'""",('moved' if p['deleted'] else 'kept',h))
@@ -504,7 +512,7 @@ class Thunder:
             self.local_dirty=True
         task=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
         if hasattr(self.app,'note') and 'code' in task.keys():
-            self.app.note(task,'持续低速，迅雷已清理临时文件，保留链接移至队尾，本任务不再自动让位'
+            self.app.note(task,'持续低速，迅雷已清理临时文件，保留链接和资料移至队尾，重新下载后重新计时'
                           if p['deleted'] else '低速让位未确认删除，保留任务，不再自动删除',level='warn')
         self.app.wake.set()
         return dict(accepted=True)
