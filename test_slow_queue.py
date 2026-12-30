@@ -49,6 +49,26 @@ class SlowQueue(unittest.TestCase):
 
     def phase(self,h):return self.db.execute('SELECT phase FROM tasks WHERE h=?',(h,)).fetchone()[0]
 
+    def test_real_poll_to_cycle_to_poll_backfills_five_space_waiters(self):
+        self.t.share=str(self.root/'Downloads')
+        Path(self.t.share).mkdir()
+        self.cfg.update(THUNDER_SMB_ROOT=self.t.share,SSD_RESERVE_GIB='0',AUTO_PAUSE='no')
+        self.db.execute("UPDATE thunder_jobs SET tid='',pct=0,detail=''")
+        self.db.execute("UPDATE thunder_space SET received=0,estimate=?",(10*2**30,))
+        small=self.keys[-1]
+        self.db.execute("UPDATE thunder_space SET estimate=4096 WHERE h=?",(small,))
+        self.t.local_free=lambda:self.t.hold_size(4096)
+        poll=lambda:self.t.dispatch(dict(op='poll',many=True),None)['jobs']
+        self.assertEqual(poll(),[])
+        self.cycle()
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertEqual([j['h'] for j in poll()],[small])
+        self.assertEqual(self.db.execute('SELECT h FROM thunder_offers').fetchone()[0],small)
+        self.assertEqual(len([h for h in self.keys[:5] if self.phase(h)=='queued']),1)
+        self.assertEqual(self.db.execute('SELECT count(*) FROM tasks').fetchone()[0],6)
+        self.assertEqual(self.t.dispatch(dict(op='progress',h=small,nonce=self.t.row(small)['nonce'],tid='9',pct=1,received=10,total=4096),None).get('checkSlow',False),False)
+        self.assertEqual(self.t.row(small)['tid'],'9')
+
     def test_slow_requeue_boundaries(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
         h=self.keys[0]

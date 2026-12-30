@@ -65,6 +65,54 @@ class SharedDiskTests(unittest.TestCase):
         (folder/'alias').symlink_to(f)
         self.assertEqual(self.t.outstanding(self.h,size,123),size-123)
 
+    def test_space_backfill_never_borrows_started_or_ambiguous_slots(self):
+        db=self.app.db
+        for c in 'bcdef1':self.add(c*40)
+        db.execute("UPDATE tasks SET phase='queued' WHERE h IN (?,?)",('f'*40,'1'*40))
+        db.execute('UPDATE thunder_space SET estimate=?',(9*2**30,))
+        db.execute('UPDATE thunder_space SET estimate=? WHERE h=?',(2**29,'1'*40))
+        budget=self.t.hold_size(2**29)
+        self.t.local_free=lambda:budget
+        now=thunder.time.monotonic()
+        self.t.last=now
+        # Ambiguous old recipients, durable offers, pauses and in-flight leases
+        # must stay waiting, even with no TID or bytes acknowledged yet.
+        (self.share/('e'*40)).mkdir()
+        db.execute('INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs WHERE h=?',('d'*40,))
+        self.t.leases['c'*40]=('lease',now+45)
+        self.t.offer='b'*40
+        self.t.local_reservations(now)
+        self.assertEqual(self.t.admissions(5),(4,'1'*40,True))
+        self.assertEqual({r[0] for r in db.execute("SELECT h FROM tasks WHERE phase='queued'")},{'a'*40,'f'*40,'1'*40})
+        self.assertEqual(self.t.slot_count(),4)
+        db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",('1'*40,))
+        # Don't actually allocate a large file in this regression test.
+        self.assertEqual(self.t.reservations(dict(free=budget),now)['wanted'],{'1'*40:budget})
+        self.assertEqual(self.t.admissions(5),(5,None,False))
+        db.execute("UPDATE tasks SET phase='queued' WHERE h=?",('1'*40,))
+        db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",('a'*40,))
+        self.t.local_free=lambda:budget-1
+        self.t.local_reservations(now)
+        self.assertEqual(self.t.admissions(5),(5,None,False))
+
+    def test_no_space_backfill_for_stale_plan_or_lost_offer_or_offline_agent(self):
+        other='b'*40
+        self.add(other)
+        db=self.app.db
+        db.execute("UPDATE tasks SET phase='queued' WHERE h=?",(other,))
+        needed=self.t.hold_size(4096)
+        db.execute('UPDATE thunder_space SET estimate=? WHERE h=?',(2**30,self.h))
+        self.t.local_free=lambda:needed
+        now=thunder.time.monotonic()
+        self.t.local_reservations(now)
+        self.assertEqual(self.t.admissions(1),(1,None,False))
+        self.t.last=now
+        self.t.local_reservations(now-20)
+        self.assertEqual(self.t.admissions(1),(1,None,False))
+        self.t.local_reservations(now)
+        db.execute('INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs WHERE h=?',(self.h,))
+        self.assertEqual(self.t.admissions(1),(1,None,False))
+
     def test_five_jobs_completion_order_and_no_http(self):
         for c in 'bcde':self.add(c*40)
         jobs=self.poll()

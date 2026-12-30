@@ -121,6 +121,10 @@ class Thunder:
         self.last=None
         self.worker_seen=None
         self.holds=set()
+        self.space_plan=None
+        # A poll response may be lost after Thunder creates the download. Never
+        # lend a slot that this server has already offered, even after restart.
+        app.db.execute("CREATE TABLE IF NOT EXISTS thunder_offers(h TEXT,nonce TEXT,PRIMARY KEY(h,nonce))")
         self.hold_time=None
         self.worker_signal=threading.Event()
         self.agent_signal=threading.Event()
@@ -286,6 +290,49 @@ class Thunder:
         _,slow=min(ranked,key=lambda x:(x[0],x[1]['pct']))
         return slow,new['h']
 
+    def space_backfill(self,now):
+        """Lend one never-started slot; no download or file is cancelled or moved."""
+        plan=self.space_plan
+        if not self.share or not plan or not 0<=now-plan[0]<=12:return
+        _,budget,blocked=plan
+        db=self.app.db
+        try:
+            root=self.local_root()
+            floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
+            budget=min(budget,self.local_free()-floor)
+        except (OSError,ValueError,RuntimeError):return
+        if budget<=0:return
+        pristine=""" FROM tasks t JOIN thunder_jobs j USING(h) JOIN thunder_space s USING(h)
+            JOIN thunder_source src USING(h) WHERE t.error='' AND j.tid='' AND j.files=''
+            AND j.ready=0 AND j.pct=0 AND s.received=0 AND s.finished=0 AND src.ack=0 AND src.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_pauses p WHERE p.h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_offers o WHERE o.h=t.h AND o.nonce=j.nonce) """
+        candidate=db.execute("SELECT t.h"+pristine+""" AND t.phase='queued' AND j.detail NOT LIKE '错误%'
+            AND s.estimate>0 AND s.estimate+max(16777216,s.estimate/100)<=?
+            ORDER BY t.rowid LIMIT 1""",(budget,)).fetchone()
+        if not candidate:return
+        # Local reservations always create the hash directory BEFORE offering
+        # a job. For older versions without an offer record, refuse to park any
+        # job with a directory (also symlinks), stale/partial hold or live lease.
+        for row in db.execute("SELECT t.h,j.nonce,s.estimate"+pristine+"""
+                AND t.phase='waiting' AND j.detail=? ORDER BY t.rowid DESC""",
+                ('迅雷下载盘可用空间不足，等待释放',)).fetchall():
+            h,nonce,size=row
+            if (h not in blocked or h in self.holds or h in self.leases or h==self.offer
+                    or not re.fullmatch('[0-9a-f]{40}',h) or not size or self.hold_size(size)<=budget):continue
+            if not root.is_dir():return
+            try:
+                for path in (root/h,root/'.bridge-space'/(h+'.hold')):
+                    try:path.lstat()
+                    except FileNotFoundError:continue
+                    break
+                else:
+                    if db.execute("UPDATE tasks SET phase='queued' WHERE h=? AND phase='waiting' AND error=''",(h,)).rowcount:
+                        self.space_plan=None
+                        return candidate[0]
+            except OSError:return
+
     def admissions(self,limit):
         # A confirmed pause lends one slot to exactly one fresh job. As soon
         # as any other slot opens, reserve it for the original claim first.
@@ -302,6 +349,9 @@ class Thunder:
                     db.execute("UPDATE thunder_pauses SET state='resume',stamp=? WHERE h=? AND state='paused'",
                                (int(time.time()),parked['h']))
                     active+=1
+            if active==limit and not parked and self.online():
+                first=self.space_backfill(time.monotonic())
+                if first:return active-1,first,True
             if active<limit and self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes':
                 # A manually paused job or a natural completion may already
                 # have freed the needed slot. A new task can use it directly.
@@ -845,6 +895,7 @@ class Thunder:
             # Allocation may have grown since the initial free-space sample.
             budget=min(budget,self.local_free()+sum(held.values())-floor)
         budget-=pending
+        blocked=set()
         for r in rows:
             if r['detail'].startswith('错误'):continue
             h=r['h']
@@ -855,8 +906,11 @@ class Thunder:
                 wanted[h]=amount
                 if held.get(h)==amount:self.holds.add(h)
                 msg='迅雷已预留空间，等待接单' if h in self.holds else '正在预留迅雷下载空间'
-            else:msg='迅雷下载盘可用空间不足，等待释放'
+            else:
+                msg='迅雷下载盘可用空间不足，等待释放'
+                if h not in held:blocked.add(h)
             if msg!=r['detail']:db.execute('UPDATE thunder_jobs SET detail=? WHERE h=?',(msg,h))
+        self.space_plan=(now,budget,blocked) if self.share and blocked else None
         if self.holds-previous:self.agent_signal.set()
         return dict(wanted=wanted,floor=floor)
 
@@ -1101,6 +1155,8 @@ class Thunder:
                             db.execute("UPDATE thunder_jobs SET detail='等待迅雷磁盘预留程序上线' WHERE h=?",(row['h'],))
                         continue
                     if row['h'] not in self.holds:continue
+                if self.share and not row['tid']:
+                    db.execute('INSERT OR IGNORE INTO thunder_offers VALUES(?,?)',(row['h'],row['nonce']))
                 jobs.append(dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri']))
             if many:return dict(jobs=jobs)
             return jobs[0] if jobs else {}
