@@ -1953,6 +1953,7 @@ class Bridge:
                 reason=str(e) if isinstance(e,Stop) else type(e).__name__
                 self.note(t,reason,level='error')
                 self.db.execute('UPDATE tasks SET error=? WHERE h=?',(reason,t['h']))
+                if t['phase']=='waiting':self.wake.set()
         if borrowed and active<limit:
             self.thunder.admissions(limit)
 

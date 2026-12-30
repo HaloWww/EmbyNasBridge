@@ -197,7 +197,6 @@ class SlowQueue(unittest.TestCase):
     def test_recheck_stops_if_new_job_no_longer_waits(self):
         self.measure()
         cmd=self.ctrl()
-        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
         self.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(self.keys[5],))
         self.assertFalse(self.ctrl(cmd,'check')['proceed'])
         self.assertTrue(self.ctrl(cmd,'refused'))
@@ -216,6 +215,7 @@ class SlowQueue(unittest.TestCase):
         for _ in range(20):self.add()
         self.measure()
         cmd=self.ctrl()
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
         self.ctrl(cmd,'paused')
         self.cycle()
         self.assertFalse(self.ctrl())
@@ -231,6 +231,7 @@ class SlowQueue(unittest.TestCase):
         next_job=self.add()
         self.measure()
         cmd=self.ctrl()
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
         self.ctrl(cmd,'paused')
         self.app.step=lambda task:'skipped' if task['h']==self.keys[5] else 'waiting'
         self.cycle()
@@ -238,6 +239,26 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.phase(next_job),'queued')
         self.assertEqual(self.ctrl()['action'],'resume')
         self.assertEqual(self.t.slot_count(),5)
+
+    def test_agent_ack_when_button_repaints_late(self):
+        self.measure()
+        cmd=self.ctrl()
+        self.assertFalse(self.ctrl(cmd,'paused'))
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
+        self.assertFalse(self.ctrl(cmd,'check'))
+        msg=dict(cmd,op='progress',active=False,paused=True,pct=1,received=9000,total=9000000000)
+        self.t.dispatch(msg,None)
+        self.assertEqual(self.t.slot_count(),4)
+        self.assertFalse(self.ctrl(cmd,'paused'))
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[5]),'waiting')
+        self.db.execute("UPDATE tasks SET error='empty' WHERE h=?",(self.keys[5],))
+        self.cycle()
+        self.assertEqual(self.ctrl()['action'],'resume')
+        self.t.dispatch(dict(msg,active=True,paused=False,received=9500),None)
+        self.assertFalse(self.ctrl())
+        self.assertEqual(self.t.slot_count(),5)
+        self.assertEqual(self.t.row(cmd['h'])['tid'],cmd['tid'])
 
     def test_confirmed_residue_frees_slot_and_rechecks_without_delete(self):
         h=self.keys[0]

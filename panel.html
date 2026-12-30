@@ -278,7 +278,7 @@ function taskView(root){
    extra.className='task-extra';
    const summary=make('span','');summary.className='task-summary';
    const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
-   const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
+   const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'正在核对任务',armed:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    if(t.error){const error=make('p',t.error);error.className='bad';extra.append(error)}
    if(t.speedKiB!=null)extra.append(make('small',t.speedKiB+' KiB/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));

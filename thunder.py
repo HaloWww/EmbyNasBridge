@@ -267,10 +267,10 @@ class Thunder:
                 if first:return active,first[0],False
             return active,None,False
 
-    def control(self,p,now):
+    def control(self,p,now,*,observed=False):
         # Separate authenticated controller. It never receives a URL or a
         # delete command and cannot mark the agent online by polling.
-        self.control_seen=now
+        if not observed:self.control_seen=now
         db=self.app.db
         item=db.execute("""SELECT p.*,t.code FROM thunder_pauses p JOIN tasks t USING(h)
             JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h)
@@ -282,8 +282,10 @@ class Thunder:
                 if item['state']=='resume':return dict(proceed=True)
                 if item['state']!='request' or not 0<=time.time()-item['stamp']<15:return {}
                 choice=self.pause_choice(now,checking=item['h'])
-                return dict(proceed=bool(choice and choice[0]['h']==item['h'] and choice[1]==item['replacement']))
-            if p['result']=='paused' and item['state']=='request':
+                if not choice or choice[0]['h']!=item['h'] or choice[1]!=item['replacement']:return dict(proceed=False)
+                db.execute("UPDATE thunder_pauses SET state='armed' WHERE h=? AND state='request'",(item['h'],))
+                return dict(proceed=True)
+            if p['result']=='paused' and item['state']=='armed':
                 db.execute("UPDATE thunder_pauses SET state='paused',stamp=? WHERE h=?",(int(time.time()),item['h']))
                 self.samples.pop(item['h'],None)
                 self.app.note(item,'已确认迅雷暂停，保留原任务和断点')
@@ -291,7 +293,7 @@ class Thunder:
                 db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
                 self.next_pause=now+60
                 self.app.note(item,'已恢复原迅雷任务，继续下载')
-            elif p['result']=='refused' and item['state']=='request':
+            elif p['result']=='refused' and item['state'] in ('request','armed'):
                 db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
                 self.next_pause=now+60
                 self.app.note(item,'无法唯一核对迅雷任务，保持下载',level='warn')
@@ -322,18 +324,30 @@ class Thunder:
         db=self.app.db
         h=p['h']
         # Explicitly observed manual resume overrides the parked state.
-        if p.get('active') is True and db.execute("""DELETE FROM thunder_pauses WHERE h=?
-                AND tid=? AND nonce=? AND state IN ('paused','resume')""",(h,p['tid'],p['nonce'])).rowcount:
-            self.next_pause=time.monotonic()+60
-            self.app.wake.set()
+        parked=db.execute("SELECT * FROM thunder_pauses WHERE h=? AND tid=? AND nonce=?",(h,p['tid'],p['nonce'])).fetchone()
+        if parked and p.get('active') is True and parked['state'] in ('paused','resume'):
+            if parked['state']=='resume':
+                self.control(dict(parked,result='running'),time.monotonic(),observed=True)
+            else:
+                db.execute("DELETE FROM thunder_pauses WHERE h=?",(h,))
+                self.next_pause=time.monotonic()+60
+                self.app.wake.set()
+            return
         if type(p.get('paused'))!=bool:return
         if p['paused']:
             require(p.get('active') is False and p.get('pct',100)<100)
+            if parked and parked['state']=='armed':
+                # A verified Agent sample can arrive before the window has
+                # repainted its action button. No need to wait for a tooltip.
+                self.control(dict(parked,result='paused'),time.monotonic(),observed=True)
+                return
+            if parked:return
             changed=db.execute("""INSERT OR IGNORE INTO thunder_pauses(h,nonce,tid,state,stamp)
                 VALUES(?,?,?,'manual',?)""",(h,p['nonce'],p['tid'],int(time.time()))).rowcount
-        else:
+        elif parked and parked['state']=='manual':
             changed=db.execute("""DELETE FROM thunder_pauses WHERE h=? AND nonce=? AND tid=? AND state='manual'""",
                         (h,p['nonce'],p['tid'])).rowcount
+        else:return
         if changed:self.app.wake.set()
 
     def slow_progress(self,p,now):
@@ -434,7 +448,7 @@ class Thunder:
             try:
                 db.execute("UPDATE thunder_jobs SET nonce=?,tid='',detail='' WHERE h=?",
                            (secrets.token_hex(16),h))
-                db.execute("UPDATE tasks SET error='' WHERE h=?",(h,))
+                db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=?",(h,))
                 self.holds.discard(h)
             except BaseException:
                 db.execute('ROLLBACK TO new_ed2k_claim')

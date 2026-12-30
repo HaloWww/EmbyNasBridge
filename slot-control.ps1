@@ -1,5 +1,5 @@
 ﻿# Run in the dedicated Thunder user's session, without elevation.
-# No input injection: only a single named, enabled InvokePattern may be used.
+# Only an identified per-task UI Automation action can be invoked.
 param([switch]$SelfTest,[switch]$Probe)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
@@ -20,7 +20,7 @@ function Get-BridgeTaskNames($Folder,$Code) {
  $pattern='(?i)(?<![a-z0-9])'+(($Code.Split('-')|ForEach-Object{[regex]::Escape($_)}) -join '[-_. ]*')+'(?![a-z0-9])'
  foreach($f in Get-ChildItem -Force -LiteralPath $Folder){
    if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){return}
-   $name=$f.Name -replace '(?i)\.(xltd|td)$',''
+   $name=$f.Name -replace '(?i)\.(?:(?:emule|bt)\.)?(xltd|td)$',''
    if($name -match $pattern -and ($f.PSIsContainer -or $name -match '(?i)\.(mp4|mkv|avi|wmv|ts|m4v|mov|webm)$')){$name}
  }
 }
@@ -35,13 +35,13 @@ if($SelfTest){
  $dir=Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
  [void][IO.Directory]::CreateDirectory($dir)
  try{
-   foreach($name in 'TEST-123.mp4.xltd','TEST-123.mp4.xltd.cfg','TEST-1234.mp4','TEST-123.srt'){
+   foreach($name in 'TEST-123.mp4.emule.xltd','TEST-123.mp4.xltd.cfg','TEST-1234.mp4','TEST-123.srt'){
      [IO.File]::WriteAllText((Join-Path $dir $name),'test')
    }
    $matchesFound=@(Get-BridgeTaskNames $dir 'TEST-123')
    if($matchesFound.Count -ne 1 -or $matchesFound[0] -ne 'TEST-123.mp4'){throw 'Ambiguous identity'}
  }finally{
-   foreach($name in 'TEST-123.mp4.xltd','TEST-123.mp4.xltd.cfg','TEST-1234.mp4','TEST-123.srt'){
+   foreach($name in 'TEST-123.mp4.emule.xltd','TEST-123.mp4.xltd.cfg','TEST-1234.mp4','TEST-123.srt'){
       [IO.File]::Delete((Join-Path $dir $name))
    }
    [IO.Directory]::Delete($dir)
@@ -51,6 +51,7 @@ if($SelfTest){
 }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
 $el=[System.Windows.Automation.AutomationElement]
 $scope=[System.Windows.Automation.TreeScope]
 $type=[System.Windows.Automation.ControlType]
@@ -66,39 +67,113 @@ function Get-BridgeWindow {
  })
  if($windows.Count -eq 1){return $windows[0]}
 }
-function Get-BridgeBinding($Name) {
- $window=Get-BridgeWindow
- if(!$window){return}
+function Find-BridgeRow($Window,$Name,[switch]$Scroll) {
  $label=[System.Windows.Automation.PropertyCondition]::new($el::NameProperty,$Name)
- $found=$window.FindAll($scope::Descendants,$label)
+ $found=$Window.FindAll($scope::Descendants,$label)
  if($found.Count -ne 1){return}
  $row=$found[0]
  for($level=0;$level -lt 7 -and $row;$level++){
-   $ct=$row.Current.ControlType
-   if($ct -eq $type::ListItem -or $ct -eq $type::DataItem){break}
+   $v=$row.Current
+   if($v.ClassName -match '^task-item-wrapper(\s|$)' -or $v.ControlType -eq $type::ListItem -or $v.ControlType -eq $type::DataItem){
+     if($Scroll -and $v.IsOffscreen){
+       $scrollItem=$null
+       if($row.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scrollItem)){
+         $scrollItem.ScrollIntoView()
+         Start-Sleep -Milliseconds 300
+         return Find-BridgeRow $Window $Name
+       }
+     }
+     if($v.IsEnabled -and !$v.IsOffscreen){return $row}
+     return
+   }
    $row=$walker.GetParent($row)
  }
- if(!$row -or $level -eq 7 -or !$row.Current.IsEnabled){return}
- $filter=[System.Windows.Automation.PropertyCondition]::new($el::ControlTypeProperty,$type::Button)
- $actions=@(foreach($b in $row.FindAll($scope::Descendants,$filter)){
-   if(!$b.Current.IsEnabled){continue}
-   $title=$b.Current.Name.Trim()
-   if($title -in $script:pauseNames){$state='running'}
-   elseif($title -in $script:resumeNames){$state='paused'}
-   else{continue}
+}
+function Select-BridgeDownloads($Window){
+ $filter=[System.Windows.Automation.PropertyCondition]::new($el::NameProperty,'下载')
+ $menus=@($Window.FindAll($scope::Descendants,$filter)|Where-Object{$_.Current.ClassName -eq 'app-menu-body-item'})
+ if($menus.Count -ne 1){return}
+ foreach($n in $menus[0].FindAll($scope::Descendants,[Windows.Automation.Condition]::TrueCondition)){
    $invoke=$null
-   if($b.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
-     [pscustomobject]@{State=$state;Pattern=$invoke}
+   if($n.Current.ClassName -match '(^| )nav-menu-item( |$)' -and $n.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){
+     $invoke.Invoke()
+     Start-Sleep -Milliseconds 700
+     return
    }
- })
- if($actions.Count -eq 1){return $actions[0]}
+ }
+}
+function Get-BridgeBinding($Name,[switch]$Navigate) {
+ $window=Get-BridgeWindow
+ if(!$window){return}
+ $row=Find-BridgeRow $window $Name -Scroll
+ if(!$row -and $Navigate){
+   Start-Sleep -Milliseconds 500
+   $row=Find-BridgeRow $window $Name -Scroll
+   if(!$row){Select-BridgeDownloads $window; $row=Find-BridgeRow $window $Name -Scroll}
+ }
+ if(!$row){return}
+ $buttons=[Windows.Automation.PropertyCondition]::new($el::ControlTypeProperty,$type::Button)
+ $visible=@($row.FindAll($scope::Descendants,$buttons)|Where-Object{$_.Current.IsEnabled -and !$_.Current.IsOffscreen})
+ $named=@($visible|Where-Object{$_.Current.Name -in ($script:pauseNames+$script:resumeNames)})
+ if($named.Count -gt 1){return}
+ if($named.Count -eq 1){$visible=$named}
+ elseif($row.Current.ClassName -notmatch '^task-item-wrapper(\s|$)'){return}
+ else{
+   $visible=@($visible|Where-Object{$_.Current.ClassName -match '(^| )button--icon-sm( |$)'}|Sort-Object {$_.Current.BoundingRectangle.Left} -Descending)
+ }
+ $tip=[Windows.Automation.PropertyCondition]::new($el::ClassNameProperty,'tippy-box')
+ $original=[Windows.Forms.Cursor]::Position
+ $hover=$null
+ try{
+   foreach($b in $visible){
+     $invoke=$null
+     if(!$b.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){continue}
+     $title=[string]$b.Current.Name
+     $rect=$b.Current.BoundingRectangle
+     if(!$title){
+       # Hover only. Geometry can associate a tooltip with a UIA button,
+       # but can never authorize a click or substitute for a named action.
+       $point=$b.GetClickablePoint()
+       $hover=[Drawing.Point]::new([int]$point.X,[int]$point.Y)
+       [Windows.Forms.Cursor]::Position=$hover
+       for($i=0;$i -lt 10;$i++){
+         Start-Sleep -Milliseconds 130
+         if([Windows.Forms.Cursor]::Position -ne $hover){return}
+         $tips=@($window.FindAll($scope::Descendants,$tip)|Where-Object{!$_.Current.IsOffscreen})
+         if($tips.Count -ne 1){continue}
+         $t=$tips[0].Current.BoundingRectangle
+         if([Math]::Abs($t.X+$t.Width/2-$point.X) -gt $rect.Width/2 -or
+            [Math]::Min([Math]::Abs($t.Bottom-$rect.Top),[Math]::Abs($t.Top-$rect.Bottom)) -gt $rect.Height){continue}
+         $title=$tips[0].Current.Name
+         if($title){break}
+       }
+     }
+     if($title -eq '下载'){
+       # Thunder 25 labels resume as "Download" on paused rows only.
+       # Never treat a new download, failed task or toolbar action as resume.
+       $paused=[Windows.Automation.PropertyCondition]::new($el::NameProperty,'已暂停')
+       if(!$row.FindFirst($scope::Descendants,$paused)){continue}
+       $state='paused'
+     }
+     elseif($title -in $script:pauseNames){$state='running'}
+     elseif($title -in $script:resumeNames){$state='paused'}
+     else{continue}
+     $same=Find-BridgeRow $window $Name
+     if(!$same -or ![Windows.Automation.Automation]::Compare($same,$row) -or
+        !$b.Current.IsEnabled -or $b.Current.IsOffscreen -or !$b.Current.BoundingRectangle.Equals($rect)){return}
+     return [pscustomobject]@{State=$state;Pattern=$invoke;Title=$title}
+   }
+ }finally{
+   if($hover -and [Windows.Forms.Cursor]::Position -eq $hover){[Windows.Forms.Cursor]::Position=$original}
+ }
 }
 if($Probe){
  $window=Get-BridgeWindow
  if(!$window){'No unique Thunder window';return}
+ Start-Sleep -Milliseconds 500
  $nodes=$window.FindAll($scope::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
  $actions=@($nodes|Where-Object{$_.Current.Name -in ($script:pauseNames+$script:resumeNames)})
- [pscustomobject]@{Elements=$nodes.Count;Actions=$actions.Count;Rows=@($nodes|Where-Object{$_.Current.ControlType -in @($type::ListItem,$type::DataItem)}).Count}
+ [pscustomobject]@{Elements=$nodes.Count;Actions=$actions.Count;Rows=@($nodes|Where-Object{$_.Current.ClassName -like 'task-item-wrapper*'}).Count}
  return
 }
 $agent=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'app.js'))
@@ -122,7 +197,7 @@ function Invoke-BridgeCommand($q){
  if($q.action -ne 'pause' -and !$owned){return 'refused'}
  $names=@(Get-BridgeTaskNames (Join-Path 'T:\Downloads' $q.h) $q.code)
  if($names.Count -ne 1 -or ($owned -and $saved.name -cne $names[0])){return 'unknown'}
- $binding=Get-BridgeBinding $names[0]
+ $binding=Get-BridgeBinding $names[0] -Navigate
  if(!$binding){return 'unknown'}
  $action=Resolve-BridgeAction $q.action $binding.State $owned
  if($action -notin @('invokePause','invokeResume')){return $action}

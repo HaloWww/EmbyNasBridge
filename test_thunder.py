@@ -235,11 +235,13 @@ with tempfile.TemporaryDirectory() as d:
         assert not t.resubmit_ed2k(e,'37')
         db.execute(f'update thunder_space set {col}=0 where h=?',(e,))
     assert t.resubmit_ed2k(e,'37') and not t.resubmit_ed2k(e,'37')
+    assert db.execute('SELECT phase FROM tasks WHERE h=?',(e,)).fetchone()[0]=='queued'
     assert t.row(e)['nonce']!=old and not t.row(e)['tid']
     reject(lambda:t.dispatch(dict(claim,op='progress',pct=0),None))
     assert not any(j['h']==e for j in pollmany())
     print('PASS explicit ED2K resubmit, stale claim, partial bytes and reservation guards')
 
+    db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(e,))
     claim.update(nonce=t.row(e)['nonce'],tid='40')
     for received in (53,0):
         t.dispatch(dict(claim,op='progress',pct=0,total=12410181,received=received),None)
