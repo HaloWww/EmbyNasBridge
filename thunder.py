@@ -192,6 +192,40 @@ class Thunder:
         floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
         return min(shutil.disk_usage(root).free+floor,shutil.disk_usage(root.parent.parent).free)
 
+    def outstanding(self,h,size,received):
+        """Only charge bytes that are not already backed by the local SSD."""
+        remaining=max(0,size-received)
+        if not self.share or not remaining or not re.fullmatch('[0-9a-f]{40}',h):
+            return remaining
+        try:
+            root=self.local_root()
+            folder=root/h
+            dev=root.stat().st_dev
+            if not stat.S_ISDIR(folder.lstat().st_mode):return remaining
+            # Thunder preallocates a single .xltd, optionally below one BT
+            # directory. Never credit sidecars, sparse holes or other tasks.
+            pending=[folder]
+            allocated=0
+            count=0
+            while pending:
+                parent=pending.pop()
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        count+=1
+                        if count>128:return remaining
+                        st=entry.stat(follow_symlinks=False)
+                        if st.st_dev!=dev or stat.S_ISLNK(st.st_mode):return remaining
+                        if stat.S_ISDIR(st.st_mode):
+                            if parent!=folder:return remaining
+                            pending.append(Path(entry.path))
+                        elif entry.name.lower().endswith('.xltd'):
+                            if (allocated or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1
+                                    or not size<=st.st_size<=size+4095):return remaining
+                            allocated=min(size,st.st_blocks*512)
+            return max(0,size-max(received,allocated))
+        except (OSError,ValueError,RuntimeError):
+            return remaining
+
     def slot_count(self):
         # A missed heartbeat never frees a slot. Keep the disk allocation for
         # paused downloads too, so there is room to finish after resuming.
@@ -223,8 +257,8 @@ class Thunder:
             WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND b.finished=0
             AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
             ORDER BY t.rowid""").fetchall()
-        remaining=sum(max(0,(r['estimate'] or 8*2**30)-r['received']) for r in rows)
         if self.share:
+            remaining=sum(self.outstanding(r['h'],r['estimate'] or 8*2**30,r['received']) for r in rows)
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
             except (OSError,RuntimeError,ValueError):return
             if remaining+self.hold_size(new['estimate'])>budget:return
@@ -731,12 +765,16 @@ class Thunder:
         previous=self.holds
         self.holds=set()
         self.hold_time=now
+        pending=sum(self.outstanding(r['h'],r['size'],r['received']) for r in rows
+                    if r['tid'] and not r['detail'].startswith('错误'))
+        if self.share:
+            # Allocation may have grown since the initial free-space sample.
+            budget=min(budget,self.local_free()+sum(held.values())-floor)
+        budget-=pending
         for r in rows:
             if r['detail'].startswith('错误'):continue
             h=r['h']
-            if r['tid']:
-                budget-=max(0,r['size']-r['received'])
-                continue
+            if r['tid']:continue
             amount=self.hold_size(r['size'])
             if amount<=budget:
                 budget-=amount

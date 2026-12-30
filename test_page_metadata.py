@@ -81,6 +81,30 @@ class PageTest(unittest.TestCase):
         self.b.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(h,))
         self.assertFalse(self.b.load_page(h,CODE))
 
+    def test_local_ordinary_preempts_only_unclaimed_ordinary(self):
+        self.payload['src']='JavDB'
+        h=self.submit()['h']
+        folder=self.root/'ordinary'
+        folder.mkdir()
+        (folder/(CODE+'.mp4')).write_bytes(b'local')
+        db=self.b.db
+        with patch.dict(os.environ,WATCH_NORMAL_DIR=str(folder),WATCH_STABLE='0'):
+            self.b.scan()
+            for col,value,reset in [('src','LTX','JavDB'),('phase','waiting','queued')]:
+                db.execute('UPDATE tasks SET '+col+'=? WHERE h=?',(value,h))
+                self.b.scan()
+                self.assertIn('同番号任务占用 1',self.b.watch_info)
+                db.execute('UPDATE tasks SET '+col+'=? WHERE h=?',(reset,h))
+            db.execute("UPDATE thunder_space SET received=123 WHERE h=?",(h,))
+            self.b.scan()
+            self.assertIn('同番号任务占用 1',self.b.watch_info)
+            db.execute("UPDATE thunder_space SET received=0 WHERE h=?",(h,))
+            self.b.thunder.prepare(h,self.root)
+            self.b.scan()
+            self.assertEqual(db.execute("SELECT phase FROM tasks WHERE h=?",(h,)).fetchone()[0],'skipped')
+            self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE mode='inbox' AND phase='local'").fetchone()[0],1)
+            self.assertTrue(self.b.thunder.row(h))
+
     def test_validation(self):
         plots=bridge.clean_page(dict(ltx=dict(code=CODE,plot='LTXLib 影片資料庫'),
                                      javdb=dict(code=CODE,plot='Original synopsis')),CODE)

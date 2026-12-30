@@ -1996,7 +1996,7 @@ class Bridge:
         if not root.is_dir() or not os.access(root,os.R_OK|os.X_OK):raise Stop('导入目录不可读')
         if any(root==x or root in x.parents or x in root.parents for x in (self.lib,self.state,self.ssd,self.tmp)):
             raise Stop('导入目录与工作目录重叠')
-        pending=ignored=added=duplicates=errors=0
+        pending=ignored=added=duplicates=errors=blocked=0
         now=time.monotonic()
         delay=int(env.get('WATCH_STABLE','120'))
         def unreadable(_):
@@ -2035,12 +2035,39 @@ class Bridge:
                         known.add(h)
                         duplicates+=1
                         continue
-                    if self.db.execute("SELECT 1 FROM tasks WHERE code=? AND phase NOT IN ('done','skipped','cancelled') AND NOT (mode='new' AND phase='waiting' AND error='下载任务已被移除') LIMIT 1",(code,)).fetchone():
-                        pending+=1
+                    conflicts=self.db.execute("""SELECT h FROM tasks WHERE code=? AND phase NOT IN ('done','skipped','cancelled')
+                        AND NOT (mode='new' AND phase='waiting' AND error='下载任务已被移除')""",(code,)).fetchall()
+                    if conflicts and (not normal or len(conflicts)!=1):
+                        blocked+=1
                         continue
-                    self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
                     owned=source!='LTX' and self.upgradable(self.lib/code,code)
-                    self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox',?,'')",(h,code,source,'skipped' if owned else 'local'))
+                    # Prefer a stable ordinary local file over an unclaimed ordinary
+                    # download. Preserve the original source and all retry metadata.
+                    self.db.execute('SAVEPOINT admit_local')
+                    try:
+                        if conflicts:
+                            old=conflicts[0][0]
+                            changed=self.db.execute("""UPDATE tasks SET phase='skipped'
+                                WHERE h=? AND phase='queued' AND error='' AND src='JavDB' AND mode='new'
+                                AND h IN (SELECT j.h FROM thunder_jobs j JOIN thunder_space b USING(h)
+                                    JOIN thunder_source s USING(h) WHERE j.h=? AND j.tid='' AND j.ready=0
+                                    AND j.files='' AND j.detail='' AND b.received=0 AND b.finished=0
+                                    AND s.authorized=0 AND s.ack=0)
+                                AND h NOT IN (SELECT h FROM thunder_yields WHERE state!='moved' OR confirmed!=0)
+                                AND h NOT IN (SELECT h FROM thunder_parts)
+                                AND h NOT IN (SELECT replacement FROM thunder_pauses WHERE replacement IS NOT NULL)
+                                """,(old,old)).rowcount
+                            if not changed:
+                                blocked+=1
+                                continue
+                        self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
+                        self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox',?,'')",(h,code,source,'skipped' if owned else 'local'))
+                    except BaseException:
+                        self.db.execute('ROLLBACK TO admit_local')
+                        raise
+                    finally:self.db.execute('RELEASE admit_local')
+                    if conflicts:
+                        self.note(dict(h=old,code=code),'普通版目录已有稳定文件，跳过未接单下载，保留链接',level='skip')
                     known.add(h)
                     if owned:
                         self.note(dict(h=h,code=code),'已有受管普通版，可选择独立并存',level='skip')
@@ -2048,7 +2075,7 @@ class Bridge:
                         continue
                     self.note(dict(h=h,code=code),'文件已稳定，按 '+source+' 排队')
                     added+=1
-        return f'新增 {added} · 等待稳定 {pending} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
+        return f'新增 {added} · 等待稳定 {pending} · 同番号任务占用 {blocked} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
 
     def cycle(self):
         if time.monotonic()>=getattr(self,'check_after',0):self.check_library()

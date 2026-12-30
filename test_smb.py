@@ -42,6 +42,29 @@ class SharedDiskTests(unittest.TestCase):
         (self.share/job['h']/'clip.mp4').write_bytes(self.data)
         return dict(job,op='plan',native=True,files=[dict(name='clip.mp4',size=len(self.data))])
 
+    def test_preallocated_download_not_charged_twice(self):
+        size=32*2**20
+        folder=self.share/self.h/'bt'
+        folder.mkdir(parents=True)
+        f=folder/'movie.mp4.xltd'
+        with f.open('wb') as out:
+            out.truncate(size)
+            self.assertEqual(self.t.outstanding(self.h,size,123),size-123)
+            os.posix_fallocate(out.fileno(),0,size)
+        self.assertEqual(self.t.outstanding(self.h,size,123),0)
+        self.assertEqual(self.t.outstanding(self.h,size+1,123),size+1-123)
+        self.app.db.execute("UPDATE thunder_jobs SET tid='12' WHERE h=?",(self.h,))
+        self.app.db.execute("UPDATE thunder_space SET estimate=?,received=123 WHERE h=?",(size,self.h))
+        other='b'*40
+        self.add(other)
+        needed=self.t.hold_size(4096)
+        self.t.local_free=lambda:needed
+        self.assertEqual(self.t.reservations(dict(free=needed),1)['wanted'],{other:needed})
+        self.t.local_free=lambda:needed-1
+        self.assertEqual(self.t.reservations(dict(free=needed),2)['wanted'],{})
+        (folder/'alias').symlink_to(f)
+        self.assertEqual(self.t.outstanding(self.h,size,123),size-123)
+
     def test_five_jobs_completion_order_and_no_http(self):
         for c in 'bcde':self.add(c*40)
         jobs=self.poll()
