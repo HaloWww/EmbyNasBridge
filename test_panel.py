@@ -184,6 +184,34 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         after=by_id(call('live',opened=[]))
         assert after[a]['created']>=before and not after[a]['createdEstimated']
         assert after[c]['created']==rows[c]['created']
+        from thunder import EMPTY_ED2K,EMPTY_MAGNET
+        first,second,part='1'*40,'2'*40,'3'*40
+        with db:
+            for i,h in enumerate((first,second,part),1):
+                msg=EMPTY_ED2K if i==1 else EMPTY_MAGNET
+                db.execute("INSERT INTO tasks VALUES(?,?,'LTX','new','waiting',?)",(h,'TEST-20'+str(i),msg))
+                db.execute("INSERT INTO thunder_jobs(h,nonce,tid,detail) VALUES(?,?,?,?)",(h,h[:32],str(i),msg))
+                db.execute("INSERT INTO thunder_source(h,uri) VALUES(?,?)",(h,'ed2k://test' if i==1 else None))
+                db.execute("INSERT INTO thunder_space(h,estimate,received) VALUES(?,123456,?)",(h,int(i==3)))
+                db.execute("INSERT INTO page_metadata VALUES(?,?,'{}')",(h,'TEST-20'+str(i)))
+                db.execute("INSERT INTO ltx_subtitles VALUES(?,'https://example.invalid/test.srt')",(h,))
+        result=call('live',opened=[],onlyEmpty=True)
+        assert result['emptyCount']==2 and set(by_id(result))=={first,second}
+        assert by_id(result)[first]['emptyId']=='1'
+        items=[dict(h=first,code='TEST-201',tid='1'),dict(h=second,code='TEST-202',tid='2')]
+        call('resolve-empty',400,action='delete',items=[items[0],dict(items[1],tid='old')])
+        assert call('live',onlyEmpty=True)['total']==2
+        call('resolve-empty',400,action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+first)])
+        call('resolve-empty',400,action='replace',items=[dict(items[0],link='ed2k://|file|TEST-999.mp4|9999|'+'a'*32+'|/')])
+        assert call('resolve-empty',action='delete',items=items[1:])['changed']==1
+        assert not db.execute('SELECT 1 FROM tasks WHERE h=?',(second,)).fetchone()
+        new='4'*40
+        assert call('resolve-empty',action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+new)])['changed']==1
+        for table in ('ltx_subtitles','page_metadata','task_times','tasks','thunder_jobs'):
+            assert db.execute('SELECT 1 FROM '+table+' WHERE h=?',(new,)).fetchone()
+            assert not db.execute('SELECT 1 FROM '+table+' WHERE h IN (?,?)',(first,second)).fetchone()
+        assert call('live',onlyEmpty=True)['total']==0
+        print('PASS zero-byte filter, stale batch rollback, link validation, replacement, metadata and deletion')
         print('PASS legacy task times, exact creation, re-submission and independent inline logs by ID')
     finally:
         db.close()

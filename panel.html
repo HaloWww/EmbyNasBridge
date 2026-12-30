@@ -27,6 +27,9 @@
 #log .task-extra{flex-basis:100%}#log .task-extra:empty{display:none}#log .task-extra p{margin:4px 0}
 #log .task-events{grid-column:1/-1;margin:12px 0 0;max-height:260px}
 #log .task-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0;border:none;margin-bottom:8px}
+#log .task-filters[hidden]{display:none}
+#log .task-main input[type=checkbox]{width:auto;min-width:0}
+#log .task-extra input[type=text]{width:100%;min-width:0;box-sizing:border-box}
 #log .task-filters button{margin:0;padding:8px 12px}
 #log .task-filters input{max-width:100%;margin-right:auto}
 @media(max-width:680px){
@@ -220,8 +223,12 @@ function taskView(root){
  trace.append(make('summary','全部任务日志 · 最近 100 条'),events);
  const find=make('input',''),prev=make('button','上一页'),next=make('button','下一页'),pageInfo=make('small','');
  const filters=make('div','');filters.className='task-filters';
- filters.append(find,prev,pageInfo,next);
- root.append(filters,stamp,trace,disks,list);
+ const pending=make('button','待补链接'),batch=make('div',''),submit=make('button','提交已填链接'),remove=make('button','删除勾选任务');
+ let onlyEmpty=false;
+ batch.className='task-filters';batch.hidden=true;
+ batch.append(make('small','只列出迅雷明确失败且下载量为 0 字节的任务。补链保留原版本、字幕和刮削资料。'),submit,remove);
+ filters.append(find,pending,prev,pageInfo,next);
+ root.append(filters,batch,stamp,trace,disks,list);
  const rows=new Map();
  let page=0,search='',timer,polling=false,again=false,order='',space='';
  function refresh(delay=0){
@@ -229,6 +236,31 @@ function taskView(root){
   if(timer!=null)clearTimeout(timer);
   timer=setTimeout(poll,delay);
  }
+ function toggleEmpty(on){
+  onlyEmpty=on;page=0;search='';find.value='';batch.hidden=!on;
+  for(const row of rows.values())row.snapshot=null;
+  refresh()
+ }
+ pending.onclick=()=>toggleEmpty(!onlyEmpty);
+ async function resolve(action){
+  const items=[];
+  for(const [h,row] of rows){
+   const input=row.repair;
+   if(!input)continue;
+   const {tid,code,link,check}=input;
+   if(action==='replace'?link.value.trim():check.checked)
+    items.push({h,tid,code,...(action==='replace'?{link:link.value.trim()}:{})});
+  }
+  if(!items.length)return msg(action==='replace'?'请先填写新链接':'请先勾选要删除的任务',true);
+  const hint=action==='replace'?'确认这些链接与原番号、版本一致并重新排队？':'永久删除勾选的 Bridge 任务、原链接、日志和关联资料？不会删除迅雷端文件或已入库影片。';
+  if(!confirm(hint+'\n'+items.map(i=>i.code).join('、')))return;
+  submit.disabled=remove.disabled=true;
+  try{
+   const result=await api('resolve-empty',{action,items});
+   msg('已处理 '+result.changed+' 项');refresh()
+  }catch(e){msg(e.message,true)}finally{submit.disabled=remove.disabled=false}
+ }
+ submit.onclick=()=>resolve('replace');remove.onclick=()=>resolve('delete');
  trace.ontoggle=()=>refresh();
  find.type='search';find.placeholder='按番号筛选';find.setAttribute('aria-label','按番号筛选');
  find.oninput=()=>{page=0;search=find.value.trim();refresh(250)};
@@ -252,6 +284,7 @@ function taskView(root){
  function render(data){
   page=data.page||0;
   const total=data.total??data.tasks.length;
+  pending.textContent=onlyEmpty?'返回全部任务':'待补链接 ('+(data.emptyCount||0)+')';
   pageInfo.textContent=' 第 '+(page+1)+' / '+Math.max(1,Math.ceil(total/20))+' 页 · 共 '+total+' 项 ';
   prev.disabled=!page;next.disabled=(page+1)*20>=total;
   stamp.textContent='每 2 秒更新 · '+new Date(data.now*1000).toLocaleTimeString()+'　'+data.watch;
@@ -271,7 +304,7 @@ function taskView(root){
    if(!rows.has(t.h))rows.set(t.h,createRow(t));
    const row=rows.get(t.h);
    if(!row.box.hidden&&history)updateLog(row.box,history);
-   const snapshot=JSON.stringify([t,t.h===data.running]);
+   const snapshot=JSON.stringify([t,t.h===data.running,onlyEmpty]);
    if(snapshot===row.snapshot)continue;
    const line=row.main,extra=make('div','');
    if(!row.snapshot||row.created!==t.created||row.estimated!==t.createdEstimated){
@@ -282,13 +315,27 @@ function taskView(root){
    const summary=make('span','');summary.className='task-summary';
    const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
    const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'正在核对任务',armed:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
-   summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
+   summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'待补链接 · 0 字节':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    if(t.error){const error=make('p',t.error);error.className='bad';extra.append(error)}
    if(t.protectedMinutes)extra.append(make('small','高进度保护 · 连续低速满 '+t.protectedMinutes+' 分钟才让位'));
    if(t.speedKiB!=null)extra.append(make('small',t.speedKiB+' KiB/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));
    if(t.rotation&&['queued','waiting'].includes(t.phase))extra.append(make('small',
       t.rotation==='residue'?'已释放名额，保留残留文件，每 30 秒自动复查':t.rotation==='issued'?'等待迅雷确认临时文件清理':t.rotation==='moved'?'曾移至队尾，当前保留进度':'保留原下载任务'));
    line.replaceChildren(summary,row.log);
+   if(t.emptyId&&onlyEmpty){
+    if(row.repair?.tid!==t.emptyId){
+     const check=make('input',''),link=make('input','');
+     check.type='checkbox';check.setAttribute('aria-label','勾选删除 '+t.code);
+     link.type='text';link.autocomplete='off';link.placeholder='粘贴同番号、同版本的磁力或 ED2K 链接';
+     link.setAttribute('aria-label',t.code+' 新下载链接');
+     row.repair={tid:t.emptyId,code:t.code,link,check};
+    }
+    const label=make('label','');label.append(row.repair.check,document.createTextNode(' 勾选删除'));
+    line.append(label);extra.append(row.repair.link)
+   }else{
+    row.repair=null;
+    if(t.emptyId){const edit=make('button','处理待补链接');edit.onclick=()=>toggleEmpty(true);line.append(edit)}
+   }
    if(t.phase==='skipped'&&t.mode==='inbox'&&!t.normalOnly&&t.src!=='LTX'){
     const redo=make('button','按 LTX 重新导入');
     redo.onclick=async()=>{
@@ -338,7 +385,7 @@ function taskView(root){
     line.append(verify);
    }
    if(t.phase==='deferred'&&t.reason)extra.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
-   if((t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
+   if(!t.emptyId&&(t.error||t.phase==='deferred'||t.phase==='skipped')&&t.phase!=='cancelled'){
     const removed=t.phase==='waiting'&&t.error==='下载任务已被移除';
     if(t.failedEd2kId){
      const again=make('button','重新提交 ED2K');
@@ -385,7 +432,7 @@ function taskView(root){
   polling=true;timer=null;
   try{
    const opened=[...rows].filter(([,r])=>!r.box.hidden).map(([h])=>h);
-   const data=await api('live',{opened,showAll:trace.open===true,page,search});
+   const data=await api('live',{opened,showAll:trace.open===true,page,search,onlyEmpty});
    if(stamp.isConnected&&!again)render(data);
   }catch(e){stamp.textContent='状态刷新失败：'+e.message+'，正在重新连接。NAS 任务不受影响。'}
   finally{

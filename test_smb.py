@@ -64,6 +64,18 @@ class SharedDiskTests(unittest.TestCase):
         (self.share/job['h']/'clip.mp4').write_bytes(self.data)
         return dict(job,op='plan',native=True,files=[dict(name='clip.mp4',size=len(self.data))])
 
+    def test_preallocated_bt_with_nested_extras(self):
+        folder=self.share/self.h/'movie'
+        (folder/'ads').mkdir(parents=True)
+        part=folder/'movie.mp4.bt.xltd'
+        size=16*2**20
+        with part.open('wb') as out:os.posix_fallocate(out.fileno(),0,size)
+        self.assertEqual(self.t.outstanding(self.h,size+1024,0),size+1024)
+        (folder/(self.h.upper()+'.torrent')).write_bytes(b'torrent')
+        self.assertEqual(self.t.outstanding(self.h,size+1024,0),1024)
+        (folder/'ads'/'alias').symlink_to(part)
+        self.assertEqual(self.t.outstanding(self.h,size+1024,0),size+1024)
+
     def test_preallocated_download_not_charged_twice(self):
         size=32*2**20
         folder=self.share/self.h/'bt'

@@ -60,7 +60,7 @@ def audit_delta(app,before,delta):
         else:parts.append(key+(' 已更新（隐藏内容）' if value else ' 已清除'))
     audit(app,'面板保存成功 · '+'；'.join(parts))
 
-def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
+def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty=False):
     import time
     if opened is not None:
         if not isinstance(opened,list) or len(opened)>20 or any(not isinstance(x,str) or not 0<len(x)<=64 for x in opened):
@@ -72,13 +72,19 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
     page=max(0,int(page))
     term=str(search).strip().upper()[:64]
     running=getattr(app,'running_h',None)
-    total=app.db.execute('SELECT count(*) FROM tasks WHERE instr(code,?)>0',(term,)).fetchone()[0]
+    pending=app.thunder.empty_downloads(app.db) if hasattr(app,'thunder') else {}
+    condition='instr(code,?)>0'
+    params=[term]
+    if only_empty:
+        condition+=' AND tasks.h IN (SELECT value FROM json_each(?))'
+        params.append(json.dumps(list(pending)))
+    total=app.db.execute('SELECT count(*) FROM tasks WHERE '+condition,params).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
     query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
         CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
         LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
-        WHERE instr(code,?)>0 ORDER BY CASE WHEN tasks.h=? THEN 0
+        WHERE """+condition+""" ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
         CASE WHEN phase='queued' AND y.state='moved' THEN 1 ELSE 0 END,
@@ -87,8 +93,9 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
         LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
     tasks=[]
-    for row in app.db.execute(query,(term,running,20*page)):
+    for row in app.db.execute(query,(*params,running,20*page)):
         task=dict(row)
+        if task['h'] in pending:task['emptyId']=pending[task['h']]
         if task['phase']=='waiting' and not task['error']:
             sample=app.thunder.samples.get(task['h'])
             if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
@@ -112,7 +119,7 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False):
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
         tasks.append(task)
-    return dict(tasks=tasks,page=page,total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
+    return dict(tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):

@@ -841,7 +841,8 @@ class Bridge:
         self.note(t,f'附加 LTX 字幕 {name}，共 {cues} 条')
         if cues<20:self.note(t,'字幕条数较少，可能只包含部分对白，请核对时间轴',level='warn')
 
-    def enqueue(self,p):
+    @staticmethod
+    def download_link(p):
         c=code_of(p['code'])
         ed=p.get('ed2k')
         if ed is not None:
@@ -857,6 +858,80 @@ class Bridge:
             ed='ed2k://|file|'+quote(name,safe='')+'|'+m[2]+'|'+m[3].lower()+'|/'
             h=hashlib.sha256(('ed2k:'+m[3].lower()+':'+m[2]).encode()).hexdigest()[:40]
         else:h=infohash(p['magnet'])
+        return c,h,ed
+
+    def resolve_empty(self,p):
+        action=p.get('action')
+        items=p.get('items')
+        if action not in ('replace','delete') or not isinstance(items,list) or not 1<=len(items)<=20:
+            raise Stop('请选择本页待补链接的任务')
+        changed=[]
+        # The long SMB writer can be busy with an unrelated job. Use a short
+        # isolated transaction and recheck every selected claim before commit.
+        with gate,self.thunder.lock:
+            db=sqlite3.connect((self.state/'tasks.db').as_uri()+'?mode=rw',uri=True,timeout=4)
+            db.row_factory=sqlite3.Row
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                pending=Thunder.empty_downloads(db)
+                for item in items:
+                    h=item.get('h','')
+                    if not re.fullmatch('[0-9a-f]{40}',h) or h in changed or h not in pending or pending[h]!=item.get('tid'):
+                        raise Stop('任务状态已变化，请刷新后重新选择')
+                    row=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
+                    code=row['code']
+                    if item.get('code')!=code or getattr(self,'running_h',None)==h:raise Stop('请核对任务并稍后重试')
+                    if any(db.execute('SELECT 1 FROM '+table+' WHERE h=?',(h,)).fetchone()
+                           for table in ('qb_copies','checkpoints','partials','moves','retirement','thunder_merges','thunder_merge_pending','imports')):
+                        raise Stop(code+' 有未处理的文件记录，已保留')
+                    for table in ('thunder_pauses','thunder_offers','thunder_yields','thunder_targets','deferred','index_wait'):
+                        db.execute('DELETE FROM '+table+' WHERE h=?',(h,))
+                    if action=='delete':
+                        for table in ('thunder_jobs','thunder_source','thunder_space','replacements','clips','coexist','keep_both','events'):
+                            db.execute('DELETE FROM '+table+' WHERE h=?',(h,))
+                        db.execute('DELETE FROM tasks WHERE h=?',(h,))
+                    else:
+                        link=item.get('link','').strip()
+                        try:
+                            _,new,ed=self.download_link({'code':code,'ed2k':link} if link.startswith('ed2k://') else {'code':code,'magnet':link})
+                        except (Stop,ValueError,KeyError):raise Stop(code+' 的链接格式、大小或番号不匹配')
+                        if new==h:raise Stop(code+' 仍是原来的资源，请换一个链接')
+                        if new in pending or db.execute('SELECT 1 FROM tasks WHERE h=? UNION ALL SELECT 1 FROM thunder_jobs WHERE h=?',(new,new)).fetchone():
+                            raise Stop(code+' 的新链接已在任务列表中')
+                        if self.thunder.share and os.path.lexists(self.thunder.local_root()/new):
+                            raise Stop(code+' 的新链接已有下载目录，请核对')
+                        # Keep the version, original timestamps, logs, scrape data
+                        # and subtitle address. Reuse the cached subtitle locally.
+                        sub=db.execute('SELECT url FROM ltx_subtitles WHERE h=?',(h,)).fetchone()
+                        if sub:
+                            name='subtitle-'+hashlib.sha256(sub[0].encode()).hexdigest()+'.srt'
+                            src=self.state/h/name
+                            dst=self.state/new/name
+                            if src.is_file() and src.resolve()==src and 0<src.stat().st_size<=2*1024*1024:
+                                dst.parent.mkdir(exist_ok=True)
+                                if dst.parent.resolve()!=dst.parent:raise Stop('字幕缓存目录异常')
+                                if not os.path.lexists(dst):os.link(src,dst)
+                                elif dst.is_symlink() or not src.samefile(dst):raise Stop('字幕缓存冲突')
+                        for table in ('page_metadata','ltx_subtitles','task_times','events','replacements','clips','coexist','keep_both'):
+                            db.execute('UPDATE '+table+' SET h=? WHERE h=?',(new,h))
+                        db.execute('UPDATE thunder_source SET h=?,uri=? WHERE h=?',(new,ed,h))
+                        db.execute("UPDATE thunder_jobs SET h=?,tid='',nonce=?,detail='' WHERE h=?",(new,secrets.token_hex(16),h))
+                        db.execute('UPDATE thunder_space SET h=?,estimate=? WHERE h=?',(new,int(ed.split('|')[3]) if ed else 8*2**30,h))
+                        db.execute("UPDATE tasks SET h=?,phase='queued',error='' WHERE h=?",(new,h))
+                        db.execute("INSERT INTO events VALUES(NULL,?,?,?,'info','已补充下载链接，沿用原版本和刮削资料')",(new,code,int(time.time())))
+                    changed.append(h)
+                db.commit()
+            finally:db.close()
+            for h in changed:
+                self.progress.pop(h,None)
+                self.thunder.holds.discard(h)
+                self.thunder.samples.pop(h,None)
+            self.thunder.local_dirty=True
+        self.wake.set()
+        return dict(changed=len(changed))
+
+    def enqueue(self,p):
+        c,h,ed=Bridge.download_link(p)
         mode=p.get('mode','new')
         if mode not in ('new','upgrade','version') or p['src'] not in ('LTX','JavDB'):
             raise Stop('来源或策略错误')
@@ -2352,7 +2427,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2378,7 +2453,7 @@ class API(BaseHTTPRequestHandler):
                     elif self.path=='/settings/preview':result=reader.preview_mode(p)
                     elif self.path=='/settings/live':
                         result=panel.live(reader,cfg,p.get('h'),p.get('page',0),p.get('search',''),
-                                          opened=p.get('opened'),show_all=p.get('showAll') is True)
+                                          opened=p.get('opened'),show_all=p.get('showAll') is True,only_empty=p.get('onlyEmpty') is True)
                     elif self.path=='/settings/read':result=panel.view(reader,cfg)
                     elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
                     elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)
@@ -2488,6 +2563,7 @@ class API(BaseHTTPRequestHandler):
                     result={'retried':1}
                     app.wake.set()
                 finally:app.apply_lock.release()
+            elif self.path=='/settings/resolve-empty':result=app.resolve_empty(p)
             elif self.path=='/settings/resubmit-ed2k':
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后再试')
                 try:

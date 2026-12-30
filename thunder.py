@@ -146,6 +146,8 @@ def join_mp4(paths,out,scratch=None,reserve=0):
             '-enc_time_base:v',merged[0]['time_base'],'-f','null','-'],90)
     return float(merged[0]['duration'])
 
+EMPTY_MAGNET='错误：迅雷报告磁力下载失败，已确认下载量为 0 字节'
+
 class Thunder:
     def __init__(self,app,env):
         self.app=app
@@ -256,10 +258,12 @@ class Thunder:
             folder=root/h
             dev=root.stat().st_dev
             if not stat.S_ISDIR(folder.lstat().st_mode):return remaining
-            # Thunder preallocates a single .xltd, optionally below one BT
-            # directory. Never credit sidecars, sparse holes or other tasks.
+            # Count one preallocated video, even when the reported torrent
+            # total also includes nested ads. Never credit their bytes.
             pending=[folder]
+            torrent_parent=part_parent=None
             allocated=0
+            partial=False
             count=0
             while pending:
                 parent=pending.pop()
@@ -270,12 +274,21 @@ class Thunder:
                         st=entry.stat(follow_symlinks=False)
                         if st.st_dev!=dev or stat.S_ISLNK(st.st_mode):return remaining
                         if stat.S_ISDIR(st.st_mode):
-                            if parent!=folder:return remaining
+                            if len(parent.relative_to(folder).parts)>=3:return remaining
                             pending.append(Path(entry.path))
+                        elif entry.name.lower()==h+'.torrent' and stat.S_ISREG(st.st_mode):
+                            if torrent_parent is not None:return remaining
+                            torrent_parent=parent
                         elif entry.name.lower().endswith('.xltd'):
-                            if (allocated or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1
-                                    or not size<=st.st_size<=size+4095):return remaining
-                            allocated=min(size,st.st_blocks*512)
+                            if part_parent is not None or not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:return remaining
+                            part_parent=parent
+                            if not size<=st.st_size<=size+4095:
+                                if not (entry.name.lower().endswith('.bt.xltd') and
+                                        Path(entry.name[:-8]).suffix.lower() in VIDEO and
+                                        size*9<=st.st_size*10<size*10):return remaining
+                                partial=True
+                            allocated=min(size,st.st_size,st.st_blocks*512)
+            if partial and part_parent!=torrent_parent:return remaining
             return max(0,size-max(received,allocated))
         except (OSError,ValueError,RuntimeError):
             return remaining
@@ -625,6 +638,20 @@ class Thunder:
                           if p['deleted'] else '低速让位未确认删除，保留任务，不再自动删除',level='warn')
         self.app.wake.set()
         return dict(accepted=True)
+
+    @staticmethod
+    def empty_downloads(db):
+        # A displayed 0% is not proof of zero bytes. Only an explicit final
+        # failure and matching historical counters qualify for link management.
+        return dict(db.execute("""SELECT t.h,j.tid FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
+            WHERE t.phase='waiting' AND t.error=j.detail AND j.detail IN (?,?)
+            AND j.tid!='' AND j.pct=0 AND j.files='' AND j.ready=0
+            AND b.received=0 AND b.finished=0 AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_parts WHERE h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields WHERE h=t.h AND state='issued')""",
+            (EMPTY_ED2K,EMPTY_MAGNET)))
 
     @staticmethod
     def failed_ed2k(db,h):
@@ -1315,6 +1342,10 @@ class Thunder:
                       'storage':'迅雷无法创建下载目录，请检查下载盘空间和目录权限',
                       'pending':'迅雷创建结果未确认，请检查任务是否存在，避免重复下载'}
             msg=messages.get(reason if isinstance(reason,str) else '', '迅雷任务异常或文件不明确，请核对后重试')
+            if reason=='torrent' and known and received==0 and row['tid'] and row['pct']==0:
+                if db.execute("""SELECT 1 FROM thunder_source JOIN thunder_space USING(h)
+                    WHERE h=? AND coalesce(uri,'')='' AND received=0""",(h,)).fetchone():
+                    msg=EMPTY_MAGNET.removeprefix('错误：')
             if reason=='ed2k' and row['tid'] and known and received==0:
                 src=db.execute('SELECT uri,received FROM thunder_source JOIN thunder_space USING(h) WHERE h=?',(h,)).fetchone()
                 if (src and src['uri'] and src['received']==0 and row['pct']==0 and
