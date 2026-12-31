@@ -302,7 +302,8 @@ def render_page(folder,code,page,attempts=None):
                             if f.tell()+len(chunk)>16*2**20:raise ValueError('cover too large')
                             f.write(chunk)
                 with Image.open(source,formats=('JPEG','PNG','WEBP')) as img:
-                    if min(img.size)<160 or img.width*img.height>32000000:continue
+                    if img.width*img.height>32000000:continue
+                    if min(img.size)<160 and not (img.width>=256 and img.height>=144):continue
                     img.verify()
                 make_artwork(source,out)
             except (requests.RequestException,ValueError,OSError,Image.DecompressionBombError,SyntaxError):

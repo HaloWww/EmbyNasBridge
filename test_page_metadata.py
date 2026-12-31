@@ -189,6 +189,13 @@ class PageTest(unittest.TestCase):
         self.assertEqual(bridge.clean_page({'ltx':dict(code='FC2-PPV-123456',title='Test')},'FC2-123456')
                          ['ltx']['title'],'Test')
 
+    def test_small_landscape_cover(self):
+        for size,ok in [((276,156),True),((128,72),False)]:
+            data=io.BytesIO()
+            Image.new('RGB',size,'white').save(data,'JPEG')
+            with patch('bridge.requests.get',return_value=Response(content=data.getvalue())):
+                self.assertEqual(bridge.render_page(self.root,CODE,dict(javdb=PAGE['javdb'])),ok)
+
     def test_artwork_priority_dedup_and_redirect(self):
         with patch('bridge.requests.get',side_effect=[Response(302),Response()]) as get:
             self.assertTrue(bridge.render_page(self.root,CODE,PAGE))
@@ -247,6 +254,23 @@ requests.sessions.Session.request=fixture
             self.assertEqual(self.b.scrape(task),d)
             self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
             self.assertEqual(self.b.cache_hits,1)
+
+    def test_segment_cleanup_uses_pinned_receipt(self):
+        import json
+        task=dict(self.submit(),phase='waiting',mode='new')
+        paths=[self.root/('TEST-123_%s.mp4'%i) for i in (1,2)]
+        entries={p.name:str(i) for i,p in enumerate(paths)}
+        probe=dict(streams=[dict(codec_type='video',codec_name='h264',width=1920,height=1080,duration=20),
+                            dict(codec_type='audio')],format=dict(duration=20))
+        run=self.b.thunder.separate_mp4
+        with patch('subprocess.check_output',return_value=json.dumps(probe)) as ff:
+            self.assertEqual(run(task,paths,entries,bridge.Stop),paths[0])
+            self.b.db.execute('INSERT INTO qb_manifest VALUES(?,?)',(task['h'],json.dumps(self.b.download_bundle)))
+            task['phase']='cleanup'
+            self.assertEqual(run(task,paths,entries,bridge.Stop),paths[0])
+            self.assertEqual(ff.call_count,2)
+            with self.assertRaises(ValueError):run(task,paths,dict(entries,extra='bad'),bridge.Stop)
+            with self.assertRaises(ValueError):run(task,paths[::-1],entries,bridge.Stop)
 
     def test_all_segments_required(self):
         import json

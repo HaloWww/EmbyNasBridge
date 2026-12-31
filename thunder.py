@@ -169,6 +169,7 @@ class Thunder:
         self.agent_signal=threading.Event()
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_space(
             h TEXT PRIMARY KEY,estimate INTEGER,received INTEGER DEFAULT 0,finished INTEGER DEFAULT 0)""")
+        app.db.execute("CREATE TABLE IF NOT EXISTS thunder_separate(h TEXT PRIMARY KEY,inputs TEXT)")
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merges(
             h TEXT PRIMARY KEY,inputs TEXT,sig TEXT,duration REAL)""")
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merge_pending(
@@ -781,6 +782,19 @@ class Thunder:
         if t['mode']!='new' or self.app.replacement(t['h']):
             raise stop('分段影片不允许自动覆盖已有版本')
         stem=t['code']+('-LTX' if t['src']=='LTX' else '')
+        # Cleanup already has a publication receipt. Check it against the
+        # pinned sources instead of probing every stream again on each poll.
+        if t['phase']=='cleanup':
+            record=self.app.db.execute('SELECT files FROM qb_manifest WHERE h=?',(t['h'],)).fetchone()
+            if not record:raise stop('缺少分段凭据')
+            bundle=json.loads(record[0])
+            mapping=bundle.get('segments',{})
+            require(bundle['entries']==entries and bundle['video']==str(paths[0]) and len(mapping)==len(paths))
+            for i,path in enumerate(paths,1):
+                name=stem+('' if i==1 else ' - Segment %02d'%i)+'.mp4'
+                require(mapping[name][0]==path.name)
+            self.app.download_bundle=bundle
+            return paths[0]
         segments={}
         for i,path in enumerate(paths,1):
             raw=subprocess.check_output(['ffprobe','-v','error','-show_entries',
@@ -796,6 +810,10 @@ class Thunder:
             require(0<seconds<86400 and abs(float(videos[0]['duration'])-seconds)<1)
             name=stem+('' if i==1 else ' - Segment %02d'%i)+'.mp4'
             segments[name]=[path.name,seconds]
+        raw=json.dumps(entries,sort_keys=True)
+        db=self.app.db
+        db.execute('INSERT OR IGNORE INTO thunder_separate VALUES(?,?)',(t['h'],raw))
+        require(db.execute('SELECT inputs FROM thunder_separate WHERE h=?',(t['h'],)).fetchone()[0]==raw)
         self.app.download_bundle=dict(h=t['h'],video=str(paths[0]),entries=entries,
             subs={},extras=False,segments=segments)
         return paths[0]
@@ -824,6 +842,11 @@ class Thunder:
             pending=db.execute('SELECT temp,inputs,sig,duration FROM thunder_merge_pending WHERE h=?',(h,)).fetchone()
             if not pending and not saved and not wmv:
                 if set(os.listdir(folder))!=set(entries):raise stop('分卷目录有未登记文件，保留原件')
+                # Avoid another full write after a previous mux failed validation.
+                if (db.execute('SELECT 1 FROM thunder_separate WHERE h=?',(h,)).fetchone() or
+                    db.execute("SELECT 1 FROM events WHERE h=? AND level='error' AND detail=? LIMIT 1",
+                               (h,'分卷文件身份、帧数或时长校验失败，保留原件')).fetchone()):
+                    return self.separate_mp4(t,paths,entries,stop)
                 try:
                     configs=[[{k:v for k,v in s.items() if k not in ('duration','start_time','nb_frames')}
                               for s in streams(path)] for path in paths]
@@ -849,7 +872,13 @@ class Thunder:
                 with self.library_write():
                     self.app.note(t,'正在无损合并 WMV 并核对音视频轨道和时长' if wmv else '正在无损合并分卷并核对音视频帧数和时长')
                     try:
-                        duration=join_wmv(paths,temp) if wmv else join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
+                        try:
+                            duration=join_wmv(paths,temp) if wmv else join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
+                        except (ValueError,KeyError):
+                            if wmv:raise
+                            temp.unlink(missing_ok=True)
+                            require(entries==inputs())
+                            return self.separate_mp4(t,paths,entries,stop)
                         require(entries==inputs())
                         with temp.open('rb') as f:os.fsync(f.fileno())
                         pending=(temp.name,json.dumps(entries),self.signature(temp),duration)
