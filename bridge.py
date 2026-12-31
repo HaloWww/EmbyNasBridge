@@ -2487,6 +2487,10 @@ class Bridge:
                     self.thunder.copy_local(seconds=20)
                     self.cycle()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
+                finally:
+                    if self.thunder.publication_turn:
+                        self.thunder.publication_turn=False
+                        self.thunder.agent_signal.set()
             wait=int(env.get('POLL','15'))
             if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR'):wait=min(wait,max(1,self.next_scan-time.monotonic()))
             self.wake.wait(wait)

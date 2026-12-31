@@ -156,6 +156,7 @@ class Thunder:
         self.lock=threading.Lock()
         self.committed=threading.Condition(self.lock)
         self.writer=threading.Lock()
+        self.publication_turn=False
         self.inflight=threading.BoundedSemaphore(3)
         self.last=None
         self.worker_seen=None
@@ -1257,6 +1258,9 @@ class Thunder:
                         if deadline is not None and not q.get('done') and time.monotonic()>=deadline:
                             self.app.wake.set()
                             return
+            # Give the scheduler one pass before the next SMB plan can
+            # reserve the writer. Otherwise completed movies can starve.
+            if seconds is not None:self.publication_turn=True
         except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
             reason='共享文件发生变化或与清单不符'
             if isinstance(exc,OSError):reason='共享或目标盘读写失败 (errno %s)'%exc.errno
@@ -1275,7 +1279,7 @@ class Thunder:
         return row[0] if row else None
 
     def transfer_turn(self,h):
-        return not self.writer.locked() and self.transfer_head() in (None,h)
+        return not self.publication_turn and not self.writer.locked() and self.transfer_head() in (None,h)
 
     def dispatch(self,p,data,*,received_digest=None):
         db=self.app.db
@@ -1475,6 +1479,7 @@ class Thunder:
                 self.app.wake.set()
             turn=self.transfer_turn(h)
             if self.share and not turn and not row['files']:
+                if row['detail']=='下载完成，等待 NAS 顺序写入' and row['pct']==100:return dict(turn=False)
                 db.execute("UPDATE thunder_jobs SET detail='下载完成，等待 NAS 顺序写入',pct=100 WHERE h=?",(h,))
                 return dict(turn=False)
             if not turn and not row['files'] and row['detail']!='下载完成，等待顺序回传':

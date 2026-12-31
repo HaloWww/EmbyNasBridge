@@ -215,7 +215,12 @@ class SharedDiskTests(unittest.TestCase):
             part=self.t.folder(self.h)/'.part-0'
             self.assertEqual(part.read_bytes(),self.data[:4096])
             self.assertEqual(self.t.verify_part(self.h,part,0),self.t.signature(part))
-            self.t.copy_local()
+            self.assertFalse(self.t.publication_turn)
+            self.t.copy_local(seconds=20)
+            self.assertFalse(self.t.transfer_turn('next'))
+            with self.t.library_write():pass
+            self.t.publication_turn=False
+            self.assertTrue(self.t.transfer_turn('next'))
             self.assertEqual((part.parent/'clip.mp4').read_bytes(),self.data)
 
     def test_resume(self):
