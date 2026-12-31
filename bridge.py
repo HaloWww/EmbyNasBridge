@@ -2484,7 +2484,7 @@ class Bridge:
         while True:
             with self.apply_lock:
                 try:
-                    self.thunder.copy_local()
+                    self.thunder.copy_local(seconds=20)
                     self.cycle()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
             wait=int(env.get('POLL','15'))

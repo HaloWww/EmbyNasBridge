@@ -202,6 +202,22 @@ class SharedDiskTests(unittest.TestCase):
         self.t.copy_local()
         self.assertTrue(self.t.row(self.h)['ready'])
 
+    def test_scheduler_slice(self):
+        with patch.object(thunder,'BATCH',4096):
+            p=self.finish(self.poll()[0])
+            self.t.dispatch(p,None)
+            self.app.wake.clear()
+            self.t.copy_local(seconds=0)
+            self.assertTrue(self.app.wake.is_set())
+            self.assertFalse(self.t.writer.locked())
+            self.assertTrue(self.t.transfer_active())
+            self.assertEqual(self.t.transfer_head(),self.h)
+            part=self.t.folder(self.h)/'.part-0'
+            self.assertEqual(part.read_bytes(),self.data[:4096])
+            self.assertEqual(self.t.verify_part(self.h,part,0),self.t.signature(part))
+            self.t.copy_local()
+            self.assertEqual((part.parent/'clip.mp4').read_bytes(),self.data)
+
     def test_resume(self):
         with patch.object(thunder,'BATCH',4096):
             p=self.finish(self.poll()[0])

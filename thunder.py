@@ -1223,7 +1223,7 @@ class Thunder:
             require(db.execute('UPDATE thunder_parts SET sig=? WHERE h=? AND idx=? AND sig=?',
                                (sig,h,i,record[0])).rowcount==1)
 
-    def copy_local(self):
+    def copy_local(self,*,seconds=None):
         if not self.share:return
         with self.lock:
             h=self.transfer_head()
@@ -1234,6 +1234,7 @@ class Thunder:
             files=json.loads(row['files'])
             folder,entries=self.local_sources(h,files)
             self.recover_local_batch(h,files,folder,entries)
+            deadline=time.monotonic()+seconds if seconds is not None else None
             request=dict(h=h,op='next',batch=True)
             q=self.receive(request,None,row,time.monotonic(),None,local=True)
             while not q.get('done'):
@@ -1251,6 +1252,11 @@ class Thunder:
                             self.app.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone())
                         q=self.receive(request,data,current,time.monotonic(),None,local=True)
                         del data
+                        # Only yield after fsync and the durable part receipt. The
+                        # pinned transfer stays at the head while the scheduler runs.
+                        if deadline is not None and not q.get('done') and time.monotonic()>=deadline:
+                            self.app.wake.set()
+                            return
         except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
             reason='共享文件发生变化或与清单不符'
             if isinstance(exc,OSError):reason='共享或目标盘读写失败 (errno %s)'%exc.errno

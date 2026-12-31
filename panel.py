@@ -118,6 +118,14 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
         if task['phase']=='skipped' and task['mode']=='inbox':task['normalOnly']=app.normal_inbox(task['h'])
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
+            if task['phase']=='waiting' and app.thunder.online():
+                # The worker may still be copying another video. Do not show
+                # stale percentages or overwrite a live scraper stage.
+                job=app.db.execute('SELECT detail,pct FROM thunder_jobs WHERE h=? AND ready=0',(task['h'],)).fetchone()
+                if job and job[0] and not job[0].startswith('错误'):
+                    previous=task['progress'] or {}
+                    task['progress']=dict(detail=job[0],pct=job[1],level='info',extra='',
+                        since=previous.get('since') if previous.get('detail')==job[0] else None)
         tasks.append(task)
     return dict(tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')

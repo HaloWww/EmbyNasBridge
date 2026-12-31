@@ -369,7 +369,7 @@ function taskView(root){
     const p=t.progress;
     const stage=make('p',p.detail+(p.pct!=null?' · '+p.pct+'%':'')+(p.extra?' · '+p.extra:''));
     stage.className='stage';
-    const elapsed=make('span','');elapsed.dataset.since=p.since;stage.append(elapsed);
+    if(p.since){const elapsed=make('span','');elapsed.dataset.since=p.since;stage.append(elapsed)}
     const meter=make('progress','');meter.max=100;if(p.pct!=null)meter.value=p.pct;
     meter.setAttribute('aria-label',p.detail);
     extra.append(stage,meter);
