@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.22
+// @version      0.7.23
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -773,6 +773,16 @@ const matchesCode=codeMatch(code);
 const listSelector=['.magnet-links','#magnets-content'].flatMap(root=>
   ['magnet:','ed2k:','ed2k%3a'].map(s=>root+' a[href^="'+s+'" i]')).join(',');
 const ltxName=s=>matchesCode.test(s)&&/(?:^|[^A-Z0-9])LTX(?![A-Z0-9])/i.test(s);
+// Filename hints cannot prove identity. Ask only on a clear competing ID.
+function rowConflict(label,names,match){
+  for(const value of [label,...names]){
+    const name=value.trim().split(/\r?\n/)[0];
+    if(match.test(name))continue;
+    const id=name.match(/^(?:[\w.-]+@)?(FC2[-_ ]*(?:PPV[-_ ]*)?\d{5,9}|[a-z]{2,24}[-_]\d{2,9})(?=$|[._ -])/i)?.[1];
+    if(id&&!/^(?:1pondo|caribbean|h264|hevc|video|movie|part|disc|sample|cd)[-_]/i.test(id))return id;
+  }
+  return '';
+}
 function listResource(row,available){
   // Chromium may not serialize an ED2K address as a valid anchor URL.
   const raw=row.getAttribute?.('href')||row.href;
@@ -786,7 +796,8 @@ function listResource(row,available){
   // A page-wide LTX category says nothing about other resources on that page.
   // Label the row only when its displayed name and link agree.
   const marked=available&&ltxName(label)&&names.length>0&&names.every(ltxName);
-  return {row,raw,label,src:marked?'LTX':'JavDB',uri,magnet:uri?undefined:raw};
+  const conflict=uri||marked?'':rowConflict(label,names,matchesCode);
+  return {row,raw,label,conflict,src:marked?'LTX':'JavDB',uri,magnet:uri?undefined:raw};
 }
 function sameResource(a,b){
   return !!b&&a.row===b.row&&a.raw===b.raw&&a.src===b.src&&a.label===b.label;
@@ -900,6 +911,8 @@ async function send(event,button,src,item){
     return true;
   }
   if(!current())return;
+  if(item?.conflict&&!confirm('当前影片是 '+code+'，这条磁力的文件名提示为 '+item.conflict+'。可能下载错片，仍要发送吗？'))return;
+  if(item?.conflict&&!current())return;
   busy=true;
   const old=button.textContent,server=target;
   let lookupMs=0,attempted=false;
@@ -1010,9 +1023,9 @@ function manual(){
     }
     for(const [a,item] of rows){
       if(added.has(a))continue;
-      const prefix=item.src==='LTX'?'发送 LTX 到':'发送到';
+      const prefix=item.conflict?'⚠ 番号不符 · 发送到':item.src==='LTX'?'发送 LTX 到':'发送到';
       const btn=action(item.src,item,prefix+(item.uri?'虚拟机迅雷':' NAS'));
-      btn.title=(item.src==='LTX'?'LTX 版':'普通版')+' · 仅发送本行'+(item.uri?' ED2K':'磁力');
+      btn.title=item.conflict?'文件名提示 '+item.conflict+'，与当前番号 '+code+' 不符，请核对':(item.src==='LTX'?'LTX 版':'普通版')+' · 仅发送本行'+(item.uri?' ED2K':'磁力');
       const host=a.closest('.magnet-name')||a;
       host.after(btn);
       added.set(a,{btn,item});
