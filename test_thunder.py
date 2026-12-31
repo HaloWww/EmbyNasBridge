@@ -298,7 +298,11 @@ assert ed2k_name('ABC-123.mp4','ABC-123(1).mp4','a'*40)
 assert not ed2k_name('ABC-123.mp4','ABC-124(1).mp4','a'*40)
 assert bridge.kirari_code('Kirari Vol 3 – Example (MKD-03)')=='MKD-S03'
 assert not bridge.kirari_code('Kirari Vol 3 – Example (MKD-04)')
-for code,name in [('021014-540','3xplanet_021014-540-carib-high_1.mp4'),('032715-004','002_3xplanet_1pondo  032715_004.mp4'),('092415-159','1pon-092415_159-1080p.mp4'),
+for bad in ['4k688.com@112626_01-10MU.mp4','112726_01-10MU-part1.mp4','112726_01-10MU-2.mp4']:
+    try:bridge.Bridge.check_title({'code':'112726-01'},Path(bad))
+    except bridge.Stop:pass
+    else:raise AssertionError(bad)
+for code,name in [('112726-01','4k688.com@112726_01-10MU.mp4'),('052015-881','Caribbean-052015-881-HD.mp4'),('021014-540','3xplanet_021014-540-carib-high_1.mp4'),('032715-004','002_3xplanet_1pondo  032715_004.mp4'),('092415-159','1pon-092415_159-1080p.mp4'),
                   ('MKD-S03','Kirari Vol 3 – Example (MKD-03).avi'),('HEYDOUGA-4030-1635','heydouga4030-1635.mp4')]:
     bridge.Bridge.check_title({'code':code},Path(name))
 try:bridge.Bridge.check_title({'code':'032715-001'},Path('1pondo-032715_004.mp4'))

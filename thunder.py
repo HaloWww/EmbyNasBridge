@@ -1132,6 +1132,33 @@ class Thunder:
                 check()
         finally:os.close(fd)
 
+    def recover_local_batch(self,h,files,folder,entries):
+        # A crash between fsync and the checkpoint can leave one extra batch.
+        # Trust neither the old prefix nor the tail without a byte comparison.
+        db=self.app.db
+        target=self.folder(h)
+        for i,f in enumerate(files):
+            path=target/('.part-'+str(i))
+            if not path.exists():continue
+            record=db.execute('SELECT sig FROM thunder_parts WHERE h=? AND idx=?',(h,i)).fetchone()
+            st=path.lstat()
+            sig=self.stat_signature(st)
+            if not record or record[0]==sig:continue
+            dev,ino,size,_=map(int,record[0].split(':'))
+            require((dev,ino)==(st.st_dev,st.st_ino) and 0<size<st.st_size==min(size+BATCH,f['size']))
+            with self.local_open(folder,entries[i]) as source,open(path,'rb',opener=lambda p,flags:os.open(p,flags|os.O_NOFOLLOW)) as part:
+                require(self.stat_signature(os.fstat(part.fileno()))==sig)
+                left=st.st_size
+                while left:
+                    data=part.read(min(left,MAX))
+                    require(data and data==source.read(len(data)))
+                    left-=len(data)
+                os.fsync(part.fileno())
+            self.local_sources(h,files)
+            require(self.signature(path)==sig and path.stat().st_ctime_ns==st.st_ctime_ns)
+            require(db.execute('UPDATE thunder_parts SET sig=? WHERE h=? AND idx=? AND sig=?',
+                               (sig,h,i,record[0])).rowcount==1)
+
     def copy_local(self):
         if not self.share:return
         with self.lock:
@@ -1142,6 +1169,7 @@ class Thunder:
         try:
             files=json.loads(row['files'])
             folder,entries=self.local_sources(h,files)
+            self.recover_local_batch(h,files,folder,entries)
             request=dict(h=h,op='next',batch=True)
             q=self.receive(request,None,row,time.monotonic(),None,local=True)
             while not q.get('done'):

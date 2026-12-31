@@ -11,6 +11,13 @@ const sandbox={
   }}
 };
 vm.runInNewContext(fs.readFileSync('agent.js','utf8').replace('run();',''),sandbox);
+for(const name of ['4k688.com@112726_01-10MU.mp4','112626_01-10MU.mp4'])assert.equal(sandbox.splitVideo([{name}]),false);
+assert.equal(sandbox.splitVideo([{name:'112626_01-10MU-part2.mp4'}]),true);
+for(const name of ['免費註冊即可觀賞影片,還等什麼,快加入吧!.mp4','点击观看 uun59.com.mp4']){
+  assert(sandbox.discardableClip({name,size:37447885}));
+  assert(!sandbox.discardableClip({name,size:44000000}));
+  assert(!sandbox.discardableClip({name:'ABC-123-'+name,size:37447885}));
+}
 let files;
 sandbox.api=async p=>{
  if(p.op==='plan')files=p.files;

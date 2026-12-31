@@ -86,11 +86,13 @@ function matchesEd2kName(expected,h,name){
       /^\([1-9]\d{0,2}\)$/.test(name.slice(i,name.length-base.length+i));
   });
 }
+const tenMusume=/^(?:4k688\.com@)?\d{6}[-_]\d{2}-10MU$/i;
 function ambiguousVideo(f){
   // Even unsupported formats must prevent whole-task deletion.
 
   if(!video.test(f.name))return false;
   const stem=f.name.normalize('NFKC').replace(video,'');
+  if(tenMusume.test(stem))return false;
   return /\d{2,}(?:[AB上下]|(?:part|cd|disc|disk|vol)\d+)(?:[._ -]|$)|\d{2,}[._ -]+(?:0|00|[1-9]\d)(?:[._ -]|$)/i.test(stem);
 }
 function splitVideo(files){
@@ -100,6 +102,7 @@ function splitVideo(files){
      Number(names[0].match(/VOL (\d+)/)[1])===Number(names[0].slice(-3,-1)))return false;
   const roots=new Set(names);
   return names.some(name=>{
+    if(tenMusume.test(name))return false;
     // A Japanese series volume inside a descriptive title is not a disc suffix.
     name=name.replace(/([\u3040-\u9fff])\s+VOL\.\d{2,3}\s+(?=[\u3040-\u9fff])/g,'$1 ');
     if(/(?:^|[\W_])(?:CD|PART|DISC|DISK|VOL)[\W_]*\d+|第\s*\d+\s*[部分卷]|\d{2,9}[._ -]+(?:\(|\[)?0?[1-9](?:[\W_]|$)/.test(name))return true;
@@ -140,6 +143,8 @@ function completeSeries(list,files){
   return !!parts&&parts.length===files.length&&parts.every((f,i)=>f.name===files[i].name&&f.size===files[i].size);
 }
 function discardableClip(f){
+  if(validSize(f.size)&&f.size<=40*1024**2&&
+     /^(?:想追蹤最新,最熱,最火,最牛,最給力的影片通通在這,快加入吧!|免費註冊即可觀賞影片,還等什麼,快加入吧!|房间火爆uun56\.com|点击观看 uun59\.com)\.mp4$/i.test(f.name))return true;
   if(validSize(f.size)&&f.size<=64*1024**2&&/^(?:UUE?\d{2}\.mp4|594\.wmv)$/i.test(f.name))return true;
   if(validSize(f.size)&&f.size<=32*1024**2&&/\.(mp4|wmv)$/i.test(f.name)&&
      /(?:gm\.gm85\.cc|uuf39\.com|直播|赌场|荷官|裸聊|视频聊天|聊天网|遊戲|游戏|试玩|試玩)/i.test(f.name)&&

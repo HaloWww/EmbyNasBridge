@@ -184,6 +184,24 @@ class SharedDiskTests(unittest.TestCase):
         self.poll()
         self.assertEqual(list((self.share/'.bridge-space').iterdir()),[])
 
+    def test_unrecorded_batch(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        self.t.local_sources(self.h,p['files'])
+        part=self.t.folder(self.h)/'.part-0'
+        size=len(self.data)//2
+        part.write_bytes(self.data[:size])
+        sig=self.t.signature(part)
+        self.app.db.execute('INSERT INTO thunder_parts VALUES(?,?,?)',(self.h,0,sig))
+        part.write_bytes(bytes([self.data[0]^1])+self.data[1:])
+        self.t.copy_local()
+        self.assertFalse(self.t.row(self.h)['ready'])
+        self.assertEqual(self.app.db.execute('SELECT sig FROM thunder_parts').fetchone()[0],sig)
+        part.write_bytes(self.data)
+        self.app.db.execute("UPDATE thunder_jobs SET detail=''")
+        self.t.copy_local()
+        self.assertTrue(self.t.row(self.h)['ready'])
+
     def test_resume(self):
         with patch.object(thunder,'BATCH',4096):
             p=self.finish(self.poll()[0])

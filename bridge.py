@@ -101,7 +101,10 @@ def kirari_code(stem):
     m=re.fullmatch(r'Kirari Vol (\d{1,2}) [–-] [^()]+ \(MKD-(\d{2})\)',stem,re.I)
     return 'MKD-S'+m[2] if m and int(m[1])==int(m[2]) else None
 
+TEN_MUSUME=re.compile(r'(?:4k688\.com@)?(\d{6})[-_](\d{2})-10MU',re.I)
+
 def split_hint(stem):
+    if TEN_MUSUME.fullmatch(stem):return False
     import unicodedata
     s=unicodedata.normalize('NFKC',stem).upper()
     s=re.sub(r'([\u3040-\u9fff])\s+VOL\.\d{2,3}\s+(?=[\u3040-\u9fff])',r'\1 ',s)
@@ -122,6 +125,7 @@ def grouped_parts(names):
 def filename_code(stem):
     import unicodedata
     if split_hint(stem):return None
+    if match:=TEN_MUSUME.fullmatch(stem):return '-'.join(match.groups())
     text=unicodedata.normalize('NFKC',stem).upper()
     text=re.sub(r'(?<![A-Z0-9])FC2[-_ ]*(?:PPV[-_ ]*)?(\d{5,9})(?![A-Z0-9])',r'FC2-\1',text)
     pattern=r'(?<![A-Z0-9])(FC2|\d{0,4}[A-Z]{2,12})[-_ ]+(\d{2,9})(?![A-Z0-9])'
@@ -1021,7 +1025,7 @@ class Bridge:
             if any('-'.join(pair)!=code for pair in ids):raise Stop('下载影片番号与任务不符，未入库，请核对')
             if ids:
                 stem=re.sub(r'(?i)^(?:\d{3}_)?3xplanet_(?=1pon(?:do)?[-_ ]|\d{6}[-_ ]\d{3})','',stem)
-                stem=re.sub(r'(?i)(?<![a-z0-9])1pon(?:do)?[-_ ]+(?=\d{6}[-_ ]\d{3})','',stem)
+                stem=re.sub(r'(?i)(?<![a-z0-9])(?:1pon(?:do)?|caribbean)[-_ ]+(?=\d{6}[-_ ]\d{3})','',stem)
         if kirari_code(stem)==code:
             stem=code
         if re.fullmatch(r'HEYDOUGA-\d{4}-\d{3,4}',code) and re.fullmatch(resource_pattern(code),stem,re.I):
