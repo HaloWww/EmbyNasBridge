@@ -21,7 +21,7 @@ class SlowQueue(unittest.TestCase):
         timer=patch.object(thunder.time,'monotonic',lambda:self.clock)
         timer.start()
         self.addCleanup(timer.stop)
-        self.app=SimpleNamespace(db=db,state=self.root,ssd=self.root,wake=threading.Event(),
+        self.app=SimpleNamespace(reconcile_late_index=lambda:None,db=db,state=self.root,ssd=self.root,wake=threading.Event(),
             note=lambda *a,**kw:None,check_after=1e20,next_probe=1e20,next_prune=1e20,
             running_h=None,progress={},step=lambda task:'waiting')
         self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)

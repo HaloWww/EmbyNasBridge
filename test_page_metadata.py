@@ -248,6 +248,23 @@ requests.sessions.Session.request=fixture
             self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
             self.assertEqual(self.b.cache_hits,1)
 
+    def test_late_index_needs_verification_and_backs_off(self):
+        h=self.submit()['h']
+        db=self.b.db
+        error='Emby 收录核对超时，保留现有文件，请检查媒体库后重试'
+        db.execute("UPDATE tasks SET phase='indexing',error=? WHERE h=?",(error,h))
+        db.execute('INSERT INTO index_wait VALUES(?,?,?,?)',(h,100,1500,2))
+        with patch('bridge.time.time',return_value=3000) as clock,patch.object(self.b,'verify_item') as verify:
+            verify.return_value=dict(indexed=False,present=True)
+            self.b.reconcile_late_index()
+            self.b.reconcile_late_index()
+            verify.assert_called_once_with(h)
+            self.assertEqual(db.execute('SELECT error FROM tasks WHERE h=?',(h,)).fetchone()[0],error)
+            clock.return_value=3901
+            verify.return_value=dict(indexed=True,id='23')
+            self.b.reconcile_late_index()
+            self.assertEqual(tuple(db.execute('SELECT phase,error FROM tasks WHERE h=?',(h,)).fetchone()),('indexing',''))
+
     def test_index_search_dedup_and_full_rechecks(self):
         task=self.submit()
         task['phase']='indexing'

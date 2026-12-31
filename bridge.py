@@ -2305,7 +2305,27 @@ class Bridge:
                     added+=1
         return f'新增 {added} · 等待稳定 {pending} · 同番号任务占用 {blocked} · 已处理或重复 {duplicates} · 番号不明或分卷 {ignored} · 不可读 {errors}'
 
+    def reconcile_late_index(self):
+        # Recheck one timed-out publication at a time. Never resend scan
+        # notifications or release a download on a missing or partial match.
+        now=int(time.time())
+        row=self.db.execute('''SELECT t.* FROM index_wait w JOIN tasks t USING(h)
+            WHERE t.phase='indexing' AND t.error IN (?,?)
+            AND w.started BETWEEN ? AND ? AND w.due<=?
+            ORDER BY w.due LIMIT 1''',('Emby 收录核对超时，保留现有文件，请检查媒体库后重试',
+            'Emby 核对超时，保留文件，请检查连接后重试',now-86400,now-2700,now)).fetchone()
+        if not row:return
+        h=row['h']
+        self.db.execute('UPDATE index_wait SET due=? WHERE h=?',(now+900,h))
+        try:
+            if not self.verify_item(h)['indexed']:return
+        except (requests.RequestException,Stop,OSError,KeyError,ValueError):return
+        if self.db.execute("UPDATE tasks SET error='' WHERE h=? AND phase='indexing' AND error=?",
+                           (h,row['error'])).rowcount:
+            self.note(row,'Emby 延迟收录已确认，恢复正常入库核对')
+
     def cycle(self):
+        self.reconcile_late_index()
         if time.monotonic()>=getattr(self,'check_after',0):self.check_library()
         if time.time()>=self.next_probe:self.probe()
         if time.time()>=self.next_prune:
