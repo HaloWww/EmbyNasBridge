@@ -282,7 +282,7 @@ def overlay_page(nfo,code,fields):
             tags.add(name)
     write_nfo(tree,nfo)
 
-def render_page(folder,code,page,attempts=None):
+def render_page(folder,code,page,attempts=None,allow_text=False):
     """Runs with the same isolated environment and artwork rules as scrape_cli."""
     from scrape_cli import Movie, make_artwork, write_nfo as make_nfo
     from PIL import Image
@@ -311,6 +311,10 @@ def render_page(folder,code,page,attempts=None):
             make_nfo(Movie(code=code,**fields),out/'movie.nfo')
             for name in ART:(out/name).replace(folder/name)
             return True
+        if allow_text and (fields.get('actors') or fields.get('date')):
+            make_nfo(Movie(code=code,**fields),out/'movie.nfo')
+            (out/'movie.nfo').replace(folder/'movie.nfo')
+            return None  # validated text-only output
     return False
 
 def terms_for(code):
@@ -387,6 +391,7 @@ class Bridge:
         self.db.execute('DROP TRIGGER IF EXISTS forget_page')
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_page AFTER DELETE ON tasks
             BEGIN DELETE FROM page_metadata WHERE h=OLD.h; END''')
+        self.db.execute('CREATE TABLE IF NOT EXISTS pending_artwork(h TEXT PRIMARY KEY,due INTEGER,tries INTEGER)')
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
@@ -1270,6 +1275,69 @@ class Bridge:
             if not all(x in actual for x in merged):raise Stop('片段回读不一致，暂留旧版')
         self.note(t,'已核对新版片段：'+str(len(records))+' 个')
 
+    def retry_artwork(self):
+        now=int(time.time())
+        t=self.db.execute('''SELECT t.*,a.tries FROM pending_artwork a JOIN tasks t USING(h)
+            WHERE a.due<=? AND t.phase='done' AND t.mode='new' ORDER BY a.due LIMIT 1''',(now,)).fetchone()
+        if not t or self.thunder.transfer_active():return
+        h=t['h']
+        self.db.execute('UPDATE pending_artwork SET tries=tries+1,due=? WHERE h=?',
+                        (now+min(86400,1800*2**min(t['tries'],6)),h))
+        try:
+            dest=self.target(t)
+            def owned():
+                marker=dest/'.bridge'
+                return (dest.resolve()==dest and not marker.is_symlink() and marker.is_file()
+                        and marker.read_text()==h and self.valid_text(t,dest))
+            if not owned():return
+            missing=[name for name in ART[1:] if not os.path.lexists(dest/name)]
+            if missing:
+                with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
+                    child={k:env[k] for k in ('PATH','LANG','VIRTUAL_ENV') if k in env}
+                    child.update(TMPDIR=tmp,HOME=tmp,BRIDGE_BADGE=t['src'],
+                                 PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
+                    page=self.load_page(h,t['code'])
+                    proc=subprocess.run([sys.executable,str(HOME/'bridge.py'),'--render-page'],
+                        input=json.dumps([t['code'],page]).encode(),cwd=tmp,env=child,timeout=22,
+                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    if proc.returncode or not owned():
+                        self.note(t,'封面仍不可用，稍后自动重试',level='warn')
+                        return
+                    with self.thunder.library_write():
+                        for name in missing:
+                            src=Path(tmp)/name
+                            if not owned() or not src.is_file() or not src.stat().st_size:return
+                            part=dest/('.art-'+secrets.token_hex(12))
+                            try:
+                                with src.open('rb') as a,part.open('xb') as b:
+                                    shutil.copyfileobj(a,b)
+                                    b.flush()
+                                    os.fsync(b.fileno())
+                                if not owned():return
+                                exchange(part,dest/name,1)
+                            finally:part.unlink(missing_ok=True)
+                        syncdir(dest)
+            if not owned():return
+            self.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
+                'Path':env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,'UpdateType':'Modified'}]}),
+                headers={'Content-Type':'application/json'})
+            self.db.execute('DELETE FROM pending_artwork WHERE h=?',(h,))
+            self.note(t,'封面补齐，已通知 Emby')
+        except (OSError,Stop,WriterBusy,subprocess.TimeoutExpired,requests.RequestException):
+            self.note(t,'补图暂未完成，稍后自动重试',level='warn')
+
+    def pending_art(self,t):
+        return 'mode' in t.keys() and t['mode']=='new' and self.db.execute('SELECT 1 FROM pending_artwork WHERE h=?',(t['h'],)).fetchone()
+
+    @staticmethod
+    def valid_text(t,folder):
+        try:
+            path=folder/'movie.nfo'
+            if path.resolve()!=path or not path.is_file():return False
+            tree=ElementTree.parse(path)
+            return tree.findtext('id')==t['code'] and bool((tree.findtext('title') or '').strip())
+        except (OSError,ElementTree.ParseError):return False
+
     def scrape(self,t):
         d=self.state/t['h']
         d.mkdir(exist_ok=True)
@@ -1282,6 +1350,7 @@ class Bridge:
                 return (not path.is_symlink() and all((path/n).is_file() and (path/n).stat().st_size for n in ART)
                         and ElementTree.parse(path/'movie.nfo').findtext('id','').upper()==code)
             except (OSError,ElementTree.ParseError):return False
+        if self.pending_art(t) and self.valid_text(t,d):return d
         if (d/'ready').is_file() and (d/'ready').read_bytes()==t['src'].encode() and valid(d):
             self.note(t,'复用已完成的刮削结果')
             return d
@@ -1309,11 +1378,18 @@ class Bridge:
                 if key in fields:sources.append(label+'来自'+(' LTX' if key in page.get('ltx',{}) else ' JavDB'))
             self.note(t,'使用网页资料，'+'、'.join(sources)+'，正在获取封面')
             cover_detail=''
+            text_ok='mode' in t.keys() and t['mode']=='new' and not self.replacement(t['h'])
+            if text_ok:child['BRIDGE_TEXT_FALLBACK']='yes'
             try:
                 proc=subprocess.run([sys.executable,str(HOME/'bridge.py'),'--render-page'],
                     input=json.dumps([code,page]).encode(),cwd=d,env=child,timeout=22,
                     stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
                 rendered=proc.returncode==0 and valid(d)
+                if text_ok and proc.returncode==3 and self.valid_text(t,d):
+                    self.db.execute('INSERT OR IGNORE INTO pending_artwork VALUES(?,?,0)',(t['h'],int(time.time())+900))
+                    self.note(t,'网页资料已生成，封面暂不可用，入库后后台补图',level='warn')
+                    return d
+                if rendered:self.db.execute('DELETE FROM pending_artwork WHERE h=?',(t['h'],))
                 attempts=[line[6:] for line in (proc.stdout or b'').splitlines()
                           if line in (b'cover:LTX',b'cover:JavDB')]
                 if attempts:
@@ -1796,7 +1872,11 @@ class Bridge:
         if segments and (plan or segments.get(main,[None])[0]!=video.name):raise Stop('分段主文件不匹配')
         if (split_hint(video.stem) and not series_title and not segments) or video.name in grouped_parts(siblings):
             raise Stop('疑似分卷影片，需人工确认完整性')
-        files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
+        artwork=ART
+        if self.pending_art(t):
+            if plan or not self.valid_text(t,meta):raise Stop('待补图任务资料异常')
+            artwork=('movie.nfo',)
+        files.update({name:meta/name for name in artwork})
         if plan:
             entries=dict(json.loads(plan['signature'])[2])
             subs=self.subtitle_map(entries,stem)
@@ -2486,6 +2566,7 @@ class Bridge:
                 try:
                     self.thunder.copy_local(seconds=20)
                     self.cycle()
+                    self.retry_artwork()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
                 finally:
                     if self.thunder.publication_turn:
@@ -2694,9 +2775,10 @@ if __name__=='__main__':
     if sys.argv[1:]==['--render-page']:
         code,page=json.load(sys.stdin)
         attempts=[]
-        result=render_page(Path.cwd(),code_of(code),page,attempts)
+        allow_text=env.get('BRIDGE_TEXT_FALLBACK')=='yes'
+        result=render_page(Path.cwd(),code_of(code),page,attempts,allow_text)
         for source in attempts:print('cover:'+source)
-        sys.exit(0 if result else 1)
+        sys.exit(0 if result else (3 if result is None else 1))
     if len(env['TOKEN'])<32 or not all(env[k] for k in ('EMBY','EMBY_KEY','EMBY_LIBRARY')):
         sys.exit('请填写独立密钥和配置')
     BUILD=hashlib.sha256(b''.join((HOME/n).read_bytes() for n in ('bridge.py','panel.py','panel.html','preview_mode.py','thunder.py'))).hexdigest()

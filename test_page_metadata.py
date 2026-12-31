@@ -255,6 +255,50 @@ requests.sessions.Session.request=fixture
             self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
             self.assertEqual(self.b.cache_hits,1)
 
+    def test_delayed_art_preserves_existing_files(self):
+        task=self.submit()
+        h=task['h']
+        task['mode']='new'
+        dest=self.b.target(task)
+        dest.mkdir()
+        with patch('bridge.requests.get',return_value=Response(403)):
+            self.assertIsNone(bridge.render_page(dest,CODE,PAGE,allow_text=True))
+        self.assertTrue(self.b.valid_text(task,dest))
+        nfo=(dest/'movie.nfo').read_bytes()
+        (dest/'poster.jpg').write_bytes(b'user poster')
+        (dest/'.bridge').write_text('foreign')
+        self.b.db.execute("UPDATE tasks SET mode='new',phase='done' WHERE h=?",(h,))
+        self.b.db.execute("INSERT INTO pending_artwork VALUES(?,0,0)",(h,))
+        def render(cmd,**kw):
+            for name in bridge.ART[1:]:(Path(kw['cwd'])/name).write_bytes(b'image')
+            return subprocess.CompletedProcess(cmd,0)
+        with patch('bridge.subprocess.run',side_effect=render) as run,patch.object(self.b,'emby') as notify:
+            self.b.retry_artwork()
+            run.assert_not_called()
+            (dest/'.bridge').write_text(h)
+            self.b.db.execute('UPDATE pending_artwork SET due=0')
+            self.b.retry_artwork()
+            notify.assert_called_once()
+        self.assertFalse(self.b.pending_art(task))
+        self.assertEqual((dest/'movie.nfo').read_bytes(),nfo)
+        self.assertEqual((dest/'poster.jpg').read_bytes(),b'user poster')
+        self.assertEqual((dest/'thumb.jpg').read_bytes(),b'image')
+
+    def test_live_progress_during_publication_turn(self):
+        import panel
+        h=self.submit()['h']
+        db=self.b.db
+        db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(h,))
+        self.b.progress[h]=dict(detail='NAS 正在从共享 SSD 顺序写入',pct=49)
+        self.b.thunder.last=__import__('time').monotonic()
+        def live():return panel.live(self.b,bridge.env)['tasks'][0]['progress']
+        db.execute("UPDATE thunder_jobs SET pct=78,detail='NAS 正在从共享 SSD 顺序写入' WHERE h=?",(h,))
+        self.assertEqual(live()['pct'],78)
+        db.execute("UPDATE thunder_jobs SET pct=100,ready=1 WHERE h=?",(h,))
+        self.assertEqual(live()['pct'],100)
+        self.b.progress[h]=dict(detail='刮削中')
+        self.assertEqual(live()['detail'],'刮削中')
+
     def test_segment_cleanup_uses_pinned_receipt(self):
         import json
         task=dict(self.submit(),phase='waiting',mode='new')

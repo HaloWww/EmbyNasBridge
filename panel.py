@@ -121,9 +121,11 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
             if task['phase']=='waiting' and app.thunder.online():
                 # The worker may still be copying another video. Do not show
                 # stale percentages or overwrite a live scraper stage.
-                job=app.db.execute('SELECT detail,pct FROM thunder_jobs WHERE h=? AND ready=0',(task['h'],)).fetchone()
-                if job and job[0] and not job[0].startswith('错误'):
-                    previous=task['progress'] or {}
+                job=app.db.execute('SELECT detail,pct,ready FROM thunder_jobs WHERE h=?',(task['h'],)).fetchone()
+                previous=task['progress'] or {}
+                if job and job[2] and previous.get('detail','') in ('','迅雷下载中','NAS 正在从共享 SSD 顺序写入','下载完成，等待 NAS 顺序写入'):
+                    task['progress']=dict(detail='写入完成，等待刮削入库',pct=100,level='info',extra='',since=None)
+                elif job and not job[2] and job[0] and not job[0].startswith('错误'):
                     task['progress']=dict(detail=job[0],pct=job[1],level='info',extra='',
                         since=previous.get('since') if previous.get('detail')==job[0] else None)
         tasks.append(task)
