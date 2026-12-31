@@ -36,7 +36,8 @@ def series(files):
     for index,f in enumerate(files,1):
         m=re.fullmatch(r'([a-z0-9@_. -]*\d{2,9})([._ -])(?:0?([1-9])|(1[0-2]))([-_. ]C)?\.(mp4|wmv)',f['name'],re.I)
         if not m or int(m[3] or m[4])!=index:return None
-        current=(m[1],m[2],m[5],m[6].lower())
+        base=re.sub(r'^489155\.com@(?=FC2PPV-\d+$)','',m[1],flags=re.I)
+        current=(base,m[2],m[5],m[6].lower())
         if key and key!=current:return None
         key=current
     return key[0]
@@ -775,6 +776,30 @@ class Thunder:
         db.execute("DELETE FROM thunder_merge_pending WHERE h=?",(h,))
         return duration
 
+    def separate_mp4(self,t,paths,entries,stop):
+        import subprocess
+        if t['mode']!='new' or self.app.replacement(t['h']):
+            raise stop('分段影片不允许自动覆盖已有版本')
+        stem=t['code']+('-LTX' if t['src']=='LTX' else '')
+        segments={}
+        for i,path in enumerate(paths,1):
+            raw=subprocess.check_output(['ffprobe','-v','error','-show_entries',
+                'stream=codec_type,codec_name,width,height,duration:format=duration',
+                '-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL)
+            info=json.loads(raw)
+            tracks=info['streams']
+            videos=[v for v in tracks if v['codec_type']=='video']
+            if (len(videos)!=1 or not any(v['codec_type']=='audio' for v in tracks)
+                or videos[0]['codec_name'] not in ('h264','hevc') or min(videos[0]['width'],videos[0]['height'])<=0):
+                raise stop('第 %d 段音视频轨道不完整，保留原件'%i)
+            seconds=float(info['format']['duration'])
+            require(0<seconds<86400 and abs(float(videos[0]['duration'])-seconds)<1)
+            name=stem+('' if i==1 else ' - Segment %02d'%i)+'.mp4'
+            segments[name]=[path.name,seconds]
+        self.app.download_bundle=dict(h=t['h'],video=str(paths[0]),entries=entries,
+            subs={},extras=False,segments=segments)
+        return paths[0]
+
     def assembled(self,t,folder,files,stop):
         import subprocess
         h=t['h']
@@ -797,6 +822,16 @@ class Thunder:
         try:
             entries=inputs()
             pending=db.execute('SELECT temp,inputs,sig,duration FROM thunder_merge_pending WHERE h=?',(h,)).fetchone()
+            if not pending and not saved and not wmv:
+                if set(os.listdir(folder))!=set(entries):raise stop('分卷目录有未登记文件，保留原件')
+                try:
+                    configs=[[{k:v for k,v in s.items() if k not in ('duration','start_time','nb_frames')}
+                              for s in streams(path)] for path in paths]
+                    split=any(c!=configs[0] for c in configs[1:])
+                except (ValueError,KeyError):
+                    split=True
+                if split:
+                    return self.separate_mp4(t,paths,entries,stop)
             if pending:
                 with self.library_write():
                     duration=self.commit_merge(h,folder,dest,entries,pending)

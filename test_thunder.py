@@ -308,6 +308,8 @@ for code,name in [('112726-01','4k688.com@112726_01-10MU.mp4'),('052015-881','Ca
 try:bridge.Bridge.check_title({'code':'032715-001'},Path('1pondo-032715_004.mp4'))
 except bridge.Stop:pass
 else:raise AssertionError('mismatched date')
+assert series([dict(name='489155.com@FC2PPV-5030655-1.mp4'),dict(name='FC2PPV-5030655-2.mp4')])=='FC2PPV-5030655'
+assert not series([dict(name='489155.com@FC2PPV-5030655-1.mp4'),dict(name='FC2PPV-5030656-2.mp4')])
 for base in ['heydouga4030-1635-{}.wmv','489155.com@FC2PPV-4949097-{}-C.mp4','FC2-PPV-4856696_{}.mp4']:
     seq=[dict(name=base.format(i)) for i in range(1,4)]
     assert series(seq) and series(seq[:2])

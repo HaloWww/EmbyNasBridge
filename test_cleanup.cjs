@@ -18,6 +18,9 @@ for(const name of ['免費註冊即可觀賞影片,還等什麼,快加入吧!.mp
   assert(!sandbox.discardableClip({name,size:44000000}));
   assert(!sandbox.discardableClip({name:'ABC-123-'+name,size:37447885}));
 }
+const prefixParts=['489155.com@FC2PPV-5030655-1.mp4','FC2PPV-5030655-2.mp4'].map(name=>({name,size:123456789}));
+assert.equal(sandbox.numberedParts(prefixParts).length,2);
+assert.equal(sandbox.numberedParts([prefixParts[0],{name:'FC2PPV-5030656-2.mp4'}]),null);
 let files;
 sandbox.api=async p=>{
  if(p.op==='plan')files=p.files;

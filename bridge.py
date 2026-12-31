@@ -410,6 +410,7 @@ class Bridge:
         self.db.execute('CREATE TABLE IF NOT EXISTS coexist(h TEXT PRIMARY KEY)')
         self.db.execute('CREATE TABLE IF NOT EXISTS moves(h TEXT PRIMARY KEY,stage TEXT,restored TEXT)')
         # Historical receipt table names are shared with existing Thunder jobs.
+        self.db.execute('CREATE TABLE IF NOT EXISTS segment_copies(h TEXT,name TEXT,source TEXT,identity TEXT,PRIMARY KEY(h,name))')
         self.db.execute('CREATE TABLE IF NOT EXISTS qb_copies(h TEXT PRIMARY KEY,name TEXT,identity TEXT,source TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS checkpoints(h TEXT PRIMARY KEY,source TEXT,part TEXT,n INTEGER,sha TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS index_wait(h TEXT PRIMARY KEY,started INTEGER,due INTEGER,tries INTEGER)')
@@ -563,6 +564,24 @@ class Bridge:
                 raise Stop('旧任务缺少写入记录，保留下载副本，请手动核对')
         if plan and task['phase']=='indexing' and not copy:raise Stop('缺少新版写入凭据，拒绝清理原片')
         expected=Path(plan['alias']) if plan else Path(getattr(self,'read_env',env)['EMBY_LIBRARY'])/dest.name
+        manifest=self.db.execute('SELECT files FROM qb_manifest WHERE h=?',(h,)).fetchone()
+        bundle=json.loads(manifest[0]) if manifest else {}
+        segments=bundle.get('segments',{})
+        if segments:
+            main=self.db.execute('SELECT name,identity FROM qb_copies WHERE h=?',(h,)).fetchone()
+            if not main or main[0] not in segments:raise Stop('分段主文件凭据缺失')
+            self.check_segments(h,dest,bundle,main[0])
+            if self.identity(dest/main[0])!=main[1]:raise Stop('首段已变化')
+            found={}
+            for row in self.search_items(task['code'],'Path,MediaSources',primary_only):
+                for src in row.get('MediaSources') or []:
+                    path=Path(src.get('Path') or '')
+                    if path.name not in segments or path.parent!=expected:continue
+                    if (src.get('Size')==(dest/path.name).stat().st_size and
+                        abs((src.get('RunTimeTicks') or 0)/10000000-segments[path.name][1])<=1):
+                        found[path.name]=row['Id']
+                if len(found)==len(segments):return dict(indexed=True,id=found[main[0]])
+            return dict(indexed=False,present=bool(found),verified=len(found),total=len(segments))
         present=False
         for row in self.search_items(task['code'],'Path,MediaSources',primary_only):
             for src in row.get('MediaSources') or []:
@@ -1710,6 +1729,32 @@ class Bridge:
                 or (not existing and st.st_size!=0)):
             raise Stop('暂存文件已变化')
 
+    def check_segments(self,h,dest,bundle,main,create=False):
+        segments=bundle['segments']
+        if (len(segments)<2 or main not in segments or len(segments)!=len(bundle['entries'])
+            or {s[0] for s in segments.values()}!=set(bundle['entries'])):
+            raise Stop('分段清单不完整')
+        for name,(original,_) in segments.items():
+            out=dest/name
+            if out.parent!=dest or out.is_symlink():raise Stop('分段路径异常')
+            if name==main:continue
+            sig=bundle['entries'][original]
+            if create and not out.exists():
+                src=Path(bundle['video']).parent/original
+                if src.parent!=Path(bundle['video']).parent or src.is_symlink():raise Stop('分段来源异常')
+                with src.open('rb') as a,out.open('xb') as b:
+                    if self.stat_identity(os.fstat(a.fileno()))!=sig:raise Stop('分段来源发生变化')
+                    fcntl.ioctl(b.fileno(),0x40049409,a.fileno())
+                    os.fsync(b.fileno())
+                    st=os.fstat(b.fileno())
+                    if st.st_size!=src.stat().st_size or st.st_nlink!=1 or self.identity(src)!=sig:
+                        raise Stop('分段克隆失败')
+                    self.db.execute('INSERT OR REPLACE INTO segment_copies VALUES(?,?,?,?)',
+                                    (h,name,sig,self.stat_identity(st)))
+            if not out.is_file() or not self.db.execute(
+                'SELECT 1 FROM segment_copies WHERE h=? AND name=? AND source=? AND identity=?',
+                (h,name,sig,self.identity(out))).fetchone():raise Stop('分段文件已变化，保留下载副本')
+
     def publish(self,t,video,meta):
         dest=self.target(t)
         plan=self.replacement(t['h'])
@@ -1746,7 +1791,9 @@ class Bridge:
         if t['mode']=='inbox' and self.local_file(t)!=video:raise Stop('导入路径不匹配')
         siblings=os.listdir(video.parent) if t['mode']=='inbox' else []
         series_title=t['mode']!='inbox' and kirari_code(video.stem)==t['code']
-        if (split_hint(video.stem) and not series_title) or video.name in grouped_parts(siblings):
+        segments=self.download_bundle.get('segments') if t['mode']!='inbox' else None
+        if segments and (plan or segments.get(main,[None])[0]!=video.name):raise Stop('分段主文件不匹配')
+        if (split_hint(video.stem) and not series_title and not segments) or video.name in grouped_parts(siblings):
             raise Stop('疑似分卷影片，需人工确认完整性')
         files.update({name:meta/name for name in ['movie.nfo','poster.jpg','thumb.jpg','fanart.jpg']})
         if plan:
@@ -1778,7 +1825,8 @@ class Bridge:
                     raise Stop('下载字幕和原版冲突，保留两边待核对')
                 files[name]=video.parent/orig
             self.add_subtitle(t,stem,files)
-        self.check_stage(temp,files,t['h'])
+        extra={name:video.parent/v[0] for name,v in (segments or {}).items() if name!=main}
+        self.check_stage(temp,{**files,**extra},t['h'])
         if (temp/main).exists() and not self.staged_video(t,temp/main,original):
             raise Stop('已有同名暂存视频但写入记录不匹配，保留文件待核对')
         (temp/'.meta').unlink(missing_ok=True)
@@ -1886,7 +1934,15 @@ class Bridge:
                                 (t['h'],name,receipt))
         if (temp/'.part').exists():raise Stop('暂存目录有未处理断点')
         self.clear_checkpoint(t['h'])
-        with self.guard_publish(t,[temp/main] if moved else [temp/main,video]):
+        watched=[temp/main] if moved else [temp/main,video]
+        if segments:
+            self.note(t,'分卷参数不同，按 %d 段独立保留，逐段核对 Emby'%len(segments))
+            self.check_segments(t['h'],temp,self.download_bundle,main,True)
+            watched.extend(extra.values())
+            watched.extend(temp/name for name in extra)
+            files.update(extra)
+        with self.guard_publish(t,watched):
+            if segments:self.check_segments(t['h'],temp,self.download_bundle,main)
             if size_px:mark_quality(temp/'movie.nfo',size_px)
             if t['src']=='LTX':mark_ltx(temp/'movie.nfo')
             if not moved and self.identity(video)!=original:
@@ -1988,6 +2044,9 @@ class Bridge:
             try:self.notify_library(t,dest)
             except (requests.RequestException,Stop):
                 self.note(t,'重新通知失败，将继续核对',level='warn')
+        if result.get('total'):
+            self.note(t,'Emby 已核对 %d/%d 段，等待剩余分段'%(result['verified'],result['total']))
+            return None
         self.note(t,'Emby 已发现文件，等待媒体信息和大小' if present else '等待 Emby 发现影片路径',extra=f'已等 {now-started} 秒 · 重新通知 {tries} 次')
         return None
 

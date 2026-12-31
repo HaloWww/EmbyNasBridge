@@ -125,7 +125,7 @@ function numberedParts(list){
       if(!discardableClip(f))return null;
       continue;
     }
-    const id=JSON.stringify([m[1],m[2],m[4],m[5].toLowerCase()]);
+    const id=JSON.stringify([m[1].replace(/^489155\.com@(?=FC2PPV-\d+$)/i,''),m[2],m[4],m[5].toLowerCase()]);
     if(key&&key!==id)return null;
     key=id;
     parts.push({f,n:Number(m[3])});

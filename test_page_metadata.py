@@ -248,6 +248,33 @@ requests.sessions.Session.request=fixture
             self.assertEqual(ElementTree.parse(d/'movie.nfo').findtext('title'),CODE+' New title')
             self.assertEqual(self.b.cache_hits,1)
 
+    def test_all_segments_required(self):
+        import json
+        task=self.submit()
+        h=task['h']
+        dest=self.b.target(task)
+        dest.mkdir()
+        (dest/'.bridge').write_text(h)
+        main=CODE+'-LTX.mp4'
+        other=CODE+'-LTX - Segment 02.mp4'
+        files={main:['a.mp4',100],other:['b.mp4',20]}
+        for name in files:(dest/name).write_bytes(b'123')
+        db=self.b.db
+        db.execute("UPDATE tasks SET phase='indexing' WHERE h=?",(h,))
+        db.execute('INSERT INTO qb_manifest VALUES(?,?)',(h,json.dumps(dict(segments=files,entries={'a.mp4':'a','b.mp4':'b'}))))
+        db.execute('INSERT INTO qb_copies VALUES(?,?,?,?)',(h,main,self.b.identity(dest/main),'a'))
+        db.execute('INSERT INTO segment_copies VALUES(?,?,?,?)',(h,other,'b',self.b.identity(dest/other)))
+        sources=[dict(Path='/movies/'+dest.name+'/'+k,Size=3,RunTimeTicks=v[1]*10000000) for k,v in files.items()]
+        rows=[dict(Id='1',MediaSources=sources[:1])]
+        self.b.search_items=lambda *args:rows
+        self.assertFalse(self.b.verify_item(h)['indexed'])
+        rows.append(dict(Id='2',MediaSources=[dict(sources[1],Size=0)]))
+        self.assertFalse(self.b.verify_item(h)['indexed'])
+        rows[1]['MediaSources']=[sources[1]]
+        self.assertTrue(self.b.verify_item(h)['indexed'])
+        (dest/other).unlink()
+        with self.assertRaises(bridge.Stop):self.b.verify_item(h)
+
     def test_late_index_needs_verification_and_backs_off(self):
         h=self.submit()['h']
         db=self.b.db
