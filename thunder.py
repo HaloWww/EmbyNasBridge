@@ -185,6 +185,8 @@ class Thunder:
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_merge_pending(
             h TEXT PRIMARY KEY,temp TEXT,inputs TEXT,sig TEXT,duration REAL)""")
         self.share=env.get('THUNDER_SMB_ROOT','')
+        # Thunder allocates .xltd itself. Only old non-preallocating clients need holds.
+        self.native_allocation=bool(self.share) and env.get('THUNDER_LEGACY_HOLDS')!='yes'
         self.local_dirty=True
         app.db.execute('CREATE TABLE IF NOT EXISTS thunder_local(h TEXT PRIMARY KEY,manifest TEXT)')
         self.offer=None
@@ -424,7 +426,7 @@ class Thunder:
             WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND b.finished=0
             AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
             ORDER BY t.rowid""").fetchall()
-        if self.share:
+        if self.share and not self.native_allocation:
             remaining=sum(self.outstanding(r['h'],r['estimate'] or 8*2**30,r['received']) for r in rows)
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
             except (OSError,RuntimeError,ValueError):return
@@ -529,7 +531,7 @@ class Thunder:
                     db.execute("UPDATE thunder_pauses SET state='resume',stamp=? WHERE h=? AND state='paused'",
                                (int(time.time()),parked['h']))
                     active+=1
-            if active==limit and not parked and self.online():
+            if active==limit and not parked and not self.native_allocation and self.online():
                 first=self.space_backfill(time.monotonic())
                 if first:return active-1,first,True
             if active<limit and self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes':
@@ -674,7 +676,7 @@ class Thunder:
             AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0
             AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)""").fetchall()
         if len(active)!=limit or not any(x['h']==h and x['received']==0 for x in active):return False
-        if self.share:
+        if self.share and not self.native_allocation:
             # Do not count bytes that might be released by the pending deletion.
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
             except (ValueError,OSError,RuntimeError):return False
@@ -1700,13 +1702,14 @@ class Thunder:
             self.samples={h:v for h,v in self.samples.items() if now-v['seen']<=25}
             if self.share:
                 require(many)
-                try:self.local_reservations(now)
-                except (ValueError,OSError):
-                    self.holds.clear()
-                    self.local_dirty=True
-                    db.execute("""UPDATE thunder_jobs SET detail='NAS 共享目录或预留空间不可用，暂停派发'
-                        WHERE tid='' AND detail NOT LIKE '错误%' AND h IN
-                        (SELECT h FROM tasks WHERE phase='waiting' AND error='')""")
+                if not self.native_allocation:
+                    try:self.local_reservations(now)
+                    except (ValueError,OSError):
+                        self.holds.clear()
+                        self.local_dirty=True
+                        db.execute("""UPDATE thunder_jobs SET detail='NAS 共享目录或预留空间不可用，暂停派发'
+                            WHERE tid='' AND detail NOT LIKE '错误%' AND h IN
+                            (SELECT h FROM tasks WHERE phase='waiting' AND error='')""")
             jobs=[]
             stamp=int(time.time())
             pending=db.execute('''SELECT j.*,s.authorized,l.h AS shared FROM thunder_jobs j JOIN tasks t USING(h)
@@ -1750,24 +1753,33 @@ class Thunder:
                     if lease and now<lease[1]:continue
                     if row['finished'] and head and row['h']!=head:continue
                 if row['files'] and json.loads(row['files'])[0].get('recovery'):continue
-                if not row['tid'] and many:
+                if not row['tid'] and many and not self.native_allocation:
                     if self.hold_time is None or now-self.hold_time>12:
                         if row['detail']!='等待迅雷磁盘预留程序上线':
                             db.execute("UPDATE thunder_jobs SET detail='等待迅雷磁盘预留程序上线' WHERE h=?",(row['h'],))
                         continue
                     if row['h'] not in self.holds:continue
                 if self.share and not row['tid']:
-                    # Hand the physical reservation to Thunder BEFORE create().
-                    # Keeping .hold until its next poll would require twice the
-                    # quota when Thunder preallocates the .xltd immediately.
-                    root=self.local_root()
-                    folder=root/row['h']
-                    if not folder.is_dir() or folder.resolve()!=folder:continue
-                    hold=root/'.bridge-space'/(row['h']+'.hold')
-                    if not db.execute('SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(row['h'],row['nonce'])).fetchone():
-                        if not hold.is_file() or hold.is_symlink():continue
-                        hold.unlink()
-                        db.execute('INSERT INTO thunder_offers VALUES(?,?)',(row['h'],row['nonce']))
+                    h=row['h']
+                    require(re.fullmatch('[0-9a-f]{40}',h))
+                    try:
+                        root=self.local_root()
+                        folder=root/h
+                        if self.native_allocation and not folder.exists():
+                            folder.mkdir(mode=0o770)
+                            os.chmod(folder,0o770,follow_symlinks=False)
+                        require(folder.is_dir() and folder.resolve()==folder)
+                        if not db.execute('SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(h,row['nonce'])).fetchone():
+                            if not self.native_allocation:
+                                hold=root/'.bridge-space'/(h+'.hold')
+                                if not hold.is_file() or hold.is_symlink():continue
+                                hold.unlink()
+                            db.execute('INSERT INTO thunder_offers VALUES(?,?)',(h,row['nonce']))
+                            db.execute("UPDATE thunder_jobs SET detail='等待迅雷接单' WHERE h=?",(h,))
+                    except (ValueError,OSError,RuntimeError):
+                        if row['detail']!='下载目录不可用，请检查共享路径和权限':
+                            db.execute("UPDATE thunder_jobs SET detail='下载目录不可用，请检查共享路径和权限' WHERE h=?",(h,))
+                        continue
                 job=dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri'])
                 if self.share and not row['uri']:job['probeClips']=True
                 jobs.append(job)

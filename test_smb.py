@@ -19,7 +19,7 @@ class SharedDiskTests(unittest.TestCase):
         self.addCleanup(self.app.db.close)
         self.app.db.row_factory=sqlite3.Row
         self.app.db.execute('CREATE TABLE tasks(h TEXT PRIMARY KEY,phase TEXT,error TEXT)')
-        self.cfg=dict(THUNDER_SMB_ROOT=str(self.share),RESERVE_GIB='0',SSD_RESERVE_GIB='0')
+        self.cfg=dict(THUNDER_LEGACY_HOLDS='yes',THUNDER_SMB_ROOT=str(self.share),RESERVE_GIB='0',SSD_RESERVE_GIB='0')
         self.t=thunder.Thunder(self.app,self.cfg)
         self.h='a'*40
         (root/'thunder.key').write_text('0'*64)
@@ -164,7 +164,27 @@ class SharedDiskTests(unittest.TestCase):
         self.assertEqual(again['nonce'],first['nonce'])
         self.assertFalse(hold.exists())
 
+    def test_native_allocation_no_holds_or_size_gate(self):
+        self.cfg.pop('THUNDER_LEGACY_HOLDS')
+        self.t=thunder.Thunder(self.app,self.cfg)
+        self.assertTrue(self.t.native_allocation)
+        self.t.local_free=lambda:self.fail('unexpected space check')
+        self.t.local_reservations=lambda now:self.fail('unexpected reservation')
+        self.app.db.execute("UPDATE thunder_jobs SET detail='迅雷下载盘可用空间不足，等待释放'")
+        bad='b'*40
+        self.add(bad)
+        (self.share/bad).symlink_to(self.dest)
+        job,=self.poll()
+        self.assertEqual(job['h'],self.h)
+        self.assertTrue((self.share/self.h).is_dir())
+        self.assertFalse((self.share/'.bridge-space').exists())
+        self.assertEqual(self.poll()[0]['nonce'],job['nonce'])
+        self.assertEqual(self.app.db.execute('SELECT count(*) FROM thunder_offers').fetchone()[0],1)
+        self.assertEqual(self.app.db.execute('SELECT detail FROM thunder_jobs WHERE h=?',(self.h,)).fetchone()[0],'等待迅雷接单')
+
     def test_five_jobs_completion_order_and_no_http(self):
+        self.cfg.pop('THUNDER_LEGACY_HOLDS')
+        self.t=thunder.Thunder(self.app,self.cfg)
         for c in 'bcde':self.add(c*40)
         jobs=self.poll()
         self.assertEqual(len(jobs),5)
@@ -182,7 +202,7 @@ class SharedDiskTests(unittest.TestCase):
             self.assertEqual((self.t.folder(p['h'])/'clip.mp4').read_bytes(),self.data)
             self.assertTrue((self.share/p['h']/'clip.mp4').exists())
         self.poll()
-        self.assertEqual(list((self.share/'.bridge-space').iterdir()),[])
+        self.assertFalse((self.share/'.bridge-space').exists())
 
     def test_unrecorded_batch(self):
         p=self.finish(self.poll()[0])
