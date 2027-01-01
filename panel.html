@@ -52,7 +52,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','仅在下载名额已满、有候补且明确为 0 字节时允许低速让位。已下载任何字节均保留原任务，不因低速删除。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务到达时自动暂停最慢一路',SLOW_REQUEUE:'低速时删除下载文件并排到队尾',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低速阈值（KiB/s）',HIGH_PROGRESS_PCT:'高进度保护阈值（%）',HIGH_PROGRESS_MINUTES:'高进度低速等待（分钟）',POLL:'后台调度间隔（秒）'}],
+['下载器','自动让位会暂停低速任务，保留进度，空出名额时自动续传。也可在下载任务旁点「手动让位」。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务排队时自动让位（保留进度）',SLOW_REQUEUE:'低速时删除下载文件并排到队尾',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低速阈值（KiB/s）',HIGH_PROGRESS_PCT:'高进度保护阈值（%）',HIGH_PROGRESS_MINUTES:'高进度低速等待（分钟）',POLL:'后台调度间隔（秒）'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -72,11 +72,11 @@ const tips={
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
  MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。先预留空间，先下完的先入库。低速保护不减少正常下载名额。',
  SLOW_REQUEUE:'默认建议关闭。开启后仅允许明确无下载字节、未开始回传的候选低速让位，并保留原 Bridge 任务记录、链接和刮削资料。任何已下载字节或进度读取不确定时均保留原迅雷任务。',
- AUTO_PAUSE:'需要虚拟机上的暂停控制器。一次只暂停一条，保留文件和迅雷任务。控制器离线时等下载自然完成，手动暂停的任务由你恢复。',
- SLOW_MINUTES:'仅对已确认 0 字节的低速任务应用此等待时间，填 1–1440 分钟。修改后重新计时。有下载进度时不删除。',
- HIGH_PROGRESS_PCT:'兼容历史保护设置，填 1–99。新版低速让位无论比例，任何已下载字节均受硬保护。',
- HIGH_PROGRESS_MINUTES:'兼容历史保护设置，填 1–10080 分钟。新版不因低速或等待超时删除有下载字节的任务。',
- SLOW_KIB:'约每 10 秒算一次均速，达到阈值就重新计时。关闭低速删除后只提醒；开启也不允许低速删除任何已有下载字节的任务。',
+ AUTO_PAUSE:'名额满时优先给未尝试过的新任务，先暂停低于阈值的最慢一路。连续让位至少间隔 1 分钟，保留已下载文件，空位时自动续传。开启低速删除时不自动暂停。',
+ SLOW_MINUTES:'首次自动让位在测得低速后即可触发。继续让位或清理 0 字节任务前，需要连续低速这么久。有下载进度时不删除。',
+ HIGH_PROGRESS_PCT:'达到这个百分比的任务，连续低速更久才自动暂停。手动让位不受此限制。',
+ HIGH_PROGRESS_MINUTES:'达到高进度阈值后，至少连续低速这么多分钟才自动让位，文件和进度保留。',
+ SLOW_KIB:'约每 10 秒计算一次速度。达到阈值的任务不会自动暂停，连续低速的计时也会重置。不允许低速删除任何已有下载字节。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
@@ -341,7 +341,7 @@ function taskView(root){
    extra.className='task-extra';
    if(/^[0-9a-f]{40,64}$/i.test(t.h))extra.append(make('small',(/^[0-9]{1,24}$/.test(t.workerTid)?'迅雷 ID '+t.workerTid+' · ':'')+'Bridge '+t.h.slice(0,12)));
    const summary=make('span','');summary.className='task-summary';
-   const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
+   const phase={indexing:t.error?'入库待处理':'已写入，等待 Emby 核对',deferred:'等待刮削',local:t.progress?'正在处理':'等待后台调度',skipped:t.src==='LTX'?'已跳过：已有 LTX 或覆盖未开启':'已跳过：已有同番号，普通版未覆盖，可选独立并存',done:t.mode==='inbox'?'导入完成':'文件已写入',cancelled:'已取消',waiting:t.error?'等待处理':t.progress?.detail==='迅雷等待中'?'迅雷排队中':'下载中',queued:'排队中',notify:'通知 Emby',cleanup:'复核收录并清理下载副本'}[t.phase]||t.phase;
    const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'正在核对任务',armed:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'零字节失败 · 原因待核对':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    const historicalError=['done','cancelled','skipped'].includes(t.phase);
@@ -409,6 +409,17 @@ function taskView(root){
     line.append(redo);
    }
    if(t.subs)extra.append(make('p',t.subs));
+   if(t.phase==='waiting'&&!t.error&&t.workerTid&&!pauseLabel&&t.speedKiB!=null&&t.progress?.detail==='迅雷下载中'){
+     const lend=make('button','手动让位');
+     lend.title='暂停这条迅雷任务，保留文件和进度，让排队任务先下载。有空位时自动恢复。';
+     lend.onclick=async()=>{
+       if(!confirm(t.code+' 暂停并让下一条任务先下载？保留进度，有空位时自动恢复。'))return;
+       lend.disabled=true;
+       try{await api('yield',{h:t.h,tid:t.workerTid});msg('已申请让位，等迅雷确认暂停');row.snapshot=null;refresh()}
+       catch(e){msg(e.message,true);lend.disabled=false}
+     };
+     line.append(lend);
+   }
    function offer(action,title,warning){
      const button=make('button',title);
      button.onclick=async()=>{

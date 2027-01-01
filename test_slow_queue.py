@@ -583,6 +583,67 @@ class SlowQueue(unittest.TestCase):
         self.assertTrue(self.ctrl(cmd,'refused'))
         self.assertEqual(self.t.slot_count(),5)
 
+    def test_manual_lend_preserves_claim_when_auto_off(self):
+        self.cfg.update(AUTO_PAUSE='no')
+        self.measure()
+        self.assertFalse(self.ctrl())
+        h=self.keys[1]
+        with self.assertRaises(bridge.Stop):self.t.manual_yield(h,'wrong',bridge.Stop)
+        self.assertTrue(self.t.manual_yield(h,'2',bridge.Stop)['requested'])
+        cmd=self.ctrl()
+        self.assertEqual(cmd['h'],h)
+        with self.assertRaises(bridge.Stop):self.t.manual_yield(h,'2',bridge.Stop)
+        self.assertTrue(self.ctrl(cmd,'check')['proceed'])
+        self.assertTrue(self.ctrl(cmd,'paused'))
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[5]),'waiting')
+        self.db.execute('UPDATE thunder_space SET finished=1 WHERE h=?',(self.keys[5],))
+        self.cycle()
+        resume=self.ctrl()
+        self.assertEqual((resume['action'],resume['token']),('resume',cmd['token']))
+        self.assertTrue(self.ctrl(resume,'running'))
+        self.assertEqual(self.t.row(h)['tid'],'2')
+
+    def test_native_wait_does_not_block_slow_lane(self):
+        self.measure()
+        h=self.keys[0]
+        self.t.samples.pop(h)
+        self.assertFalse(self.ctrl())
+        self.db.execute("""INSERT INTO thunder_failure_observations(h,nonce,tid,scope,status,received,observed)
+            SELECT h,nonce,tid,'active','wait',0,unixepoch() FROM thunder_jobs WHERE h=?""",(h,))
+        cmd=self.ctrl()
+        self.assertEqual(cmd['h'],self.keys[2])
+        self.db.execute("UPDATE thunder_pauses SET stamp=1")
+        self.assertFalse(self.ctrl())
+        self.assertNotEqual(self.ctrl()['h'],cmd['h'])
+
+    def test_two_lent_slots_have_independent_receipts(self):
+        self.add()
+        def multi(cmd=None,result=None):
+            return self.t.dispatch(dict(cmd or {},op='control',multiPause=True,result=result),None)
+        self.measure()
+        first=multi()
+        self.assertTrue(multi(first,'check')['proceed'])
+        multi(first,'paused')
+        self.cycle()
+        self.db.execute("UPDATE thunder_jobs SET tid='6' WHERE h=?",(self.keys[5],))
+        for i in range(62):
+            self.clock+=10
+            for h,n in zip(self.keys[:6],[400000,80000,9000,445000,40000,900000]):
+                if h!=first['h']:self.report(h,n)
+        second=multi()
+        self.assertNotEqual(second['h'],first['h'])
+        self.assertTrue(multi(second,'check')['proceed'])
+        multi(second,'paused')
+        self.cycle()
+        self.assertEqual(self.phase(self.keys[6]),'waiting')
+        for h,old in zip(self.keys[5:7],[first,second]):
+            self.db.execute("UPDATE thunder_space SET finished=1 WHERE h=?",(h,))
+            self.cycle()
+            cmd=multi()
+            self.assertEqual((cmd['action'],cmd['token']),('resume',old['token']))
+            self.assertTrue(multi(cmd,'running'))
+
     def test_multi_arrival_no_double_pause(self):
         for _ in range(20):self.add()
         self.measure()

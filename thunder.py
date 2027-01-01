@@ -228,6 +228,10 @@ class Thunder:
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_pauses(
             h TEXT PRIMARY KEY,nonce TEXT NOT NULL,tid TEXT NOT NULL,state TEXT NOT NULL,
             stamp INTEGER NOT NULL,replacement TEXT,token TEXT)""")
+        self.multi_pause=False
+        self.pause_retry={}
+        if 'requested' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_pauses)')}:
+            app.db.execute('ALTER TABLE thunder_pauses ADD COLUMN requested INTEGER NOT NULL DEFAULT 0')
         # Manual pauses must be reconfirmed by the client after a restart.
         app.db.execute("DELETE FROM thunder_pauses WHERE state='manual'")
         self.recheck_at={}
@@ -395,10 +399,13 @@ class Thunder:
             AND (coalesce(p.state,'') NOT IN ('manual','paused')
             OR (p.state='manual' AND p.replacement='link-switch' AND p.stamp>unixepoch()-40))""").fetchone()[0]
 
-    def pause_choice(self,now,checking=None):
+    def pause_choice(self,now,checking=None,manual=None):
         db=self.app.db
         limit=int(self.env.get('MAX_DOWNLOADS','1'))
-        if self.env.get('SLOW_REQUEUE')=='yes' or self.env.get('AUTO_PAUSE')!='yes' or not self.online() or now<self.next_pause:return
+        if not self.online():return
+        if not manual and (self.env.get('SLOW_REQUEUE')=='yes' or self.env.get('AUTO_PAUSE')!='yes' or now<self.next_pause):return
+        parked=db.execute("SELECT count(*) FROM thunder_pauses WHERE state='paused'").fetchone()[0]
+        if parked and (not self.multi_pause or parked>=limit):return
         if db.execute("SELECT 1 FROM thunder_yields WHERE state='issued' AND confirmed=0").fetchone():return
         # Never preempt for a recycled task. Keep all lanes busy if there
         # are only old items, and service new arrivals in submission order.
@@ -406,10 +413,12 @@ class Thunder:
             JOIN thunder_source s USING(h) JOIN thunder_space b USING(h)
             WHERE t.phase='queued' AND t.error='' AND j.tid='' AND j.ready=0 AND j.files=''
             AND j.detail NOT LIKE '错误%' AND b.finished=0 AND b.received=0 AND s.ack=0 AND s.authorized=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h)
-            ORDER BY t.rowid LIMIT 1""").fetchone()
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND (?=0 OR y.state!='moved'))
+            ORDER BY EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h),t.rowid LIMIT 1""",(int(bool(manual)),)).fetchone()
         if not new or not new['estimate'] or self.slot_count()!=limit:return
-        rows=db.execute("""SELECT t.h,t.code,j.nonce,j.tid,b.received,b.estimate,j.pct,p.state
+        rows=db.execute("""SELECT t.h,t.code,j.nonce,j.tid,b.received,b.estimate,j.pct,p.state,
+            EXISTS(SELECT 1 FROM thunder_failure_observations f WHERE f.h=j.h AND f.nonce=j.nonce
+                   AND f.tid=j.tid AND f.status='wait' AND f.observed BETWEEN unixepoch()-240 AND unixepoch()) AS waiting
             FROM tasks t JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h)
             LEFT JOIN thunder_pauses p ON p.h=j.h
             WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND b.finished=0
@@ -421,18 +430,43 @@ class Thunder:
             except (OSError,RuntimeError,ValueError):return
             if remaining+self.hold_size(new['estimate'])>budget:return
         ranked=[]
+        policy=self.slow_policy()
         for r in rows:
-            if r['state']=='manual':continue
+            if r['state'] in ('manual','paused'):continue
+            if manual and r['h']!=manual:continue
             v=self.samples.get(r['h'])
+            if not v and r['waiting']:continue
             checking_request=r['state']=='request' and r['h']==checking
             if ((r['state'] and not checking_request) or not r['tid'] or r['pct']>=100 or not v or v['rate'] is None
                     or v['identity'][:2]!=(r['nonce'],r['tid']) or v['last']<r['received']
                     or not 0<=now-v['seen']<=20 or now-v['at']>20):return
+            if not manual:
+                if self.pause_retry.get(r['h'],0)>now or v['rate']>=policy[1]:continue
+                if r['pct']>=policy[4] and now-v['start']<policy[5]:continue
+                # Give each newcomer time to connect before lending another slot.
+                if parked and now-v['start']<policy[0]:continue
             ranked.append((v['rate'],r))
-        if len(ranked)!=limit:return
+        if not ranked:return
         # Prefer lower completion ratios for tied speeds.
         _,slow=min(ranked,key=lambda x:(x[0],x[1]['pct']))
         return slow,new['h']
+
+    def manual_yield(self,h,tid,stop):
+        with self.lock:
+            now=time.monotonic()
+            if self.control_seen is None or now-self.control_seen>=30 or not self.online():
+                raise stop('迅雷或暂停控制器离线')
+            db=self.app.db
+            if db.execute("SELECT 1 FROM thunder_pauses WHERE state NOT IN ('manual','paused')").fetchone():
+                raise stop('正在核对另一条任务，请稍后再试')
+            choice=self.pause_choice(now,manual=h)
+            if not choice or choice[0]['h']!=h or choice[0]['tid']!=tid:
+                raise stop('无法让位，请检查任务是否正在下载、名额是否已满、是否有候补及剩余空间')
+            row,replacement=choice
+            db.execute("""INSERT INTO thunder_pauses(h,nonce,tid,state,stamp,replacement,token,requested)
+                VALUES(?,?,?,'request',?,?,?,1)""",(h,row['nonce'],tid,int(time.time()),replacement,secrets.token_hex(16)))
+            self.app.note(row,'已申请手动让位，正在核对迅雷任务')
+            return dict(requested=True)
 
     def space_backfill(self,now):
         """Lend one never-started slot; no download or file is cancelled or moved."""
@@ -489,11 +523,13 @@ class Thunder:
                     self.switch_priority=None
                 elif active<limit:return active,h,False
             parked=db.execute("""SELECT p.*,t.phase,t.error FROM thunder_pauses p
-                LEFT JOIN tasks t ON t.h=p.replacement WHERE p.state!='manual' LIMIT 1""").fetchone()
+                LEFT JOIN tasks t ON t.h=p.replacement WHERE p.state!='manual'
+                ORDER BY p.state!='paused' DESC,(t.phase='queued' AND t.error='') DESC,p.stamp,p.rowid LIMIT 1""").fetchone()
             if parked and parked['state']=='paused':
                 if active<limit:
                     if (parked['phase']=='queued' and not parked['error'] and limit-active==1
-                            and self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes' and time.time()-parked['stamp']<90):
+                            and (parked['requested'] or (self.env.get('AUTO_PAUSE')=='yes' and self.env.get('SLOW_REQUEUE')!='yes'))
+                            and time.time()-parked['stamp']<90):
                         return active,parked['replacement'],True
                     db.execute("UPDATE thunder_pauses SET state='resume',stamp=? WHERE h=? AND state='paused'",
                                (int(time.time()),parked['h']))
@@ -513,11 +549,13 @@ class Thunder:
     def control(self,p,now,*,observed=False):
         # Separate authenticated controller. It never receives a URL or a
         # delete command and cannot mark the agent online by polling.
-        if not observed:self.control_seen=now
+        if not observed:
+            self.control_seen=now
+            self.multi_pause=p.get('multiPause') is True
         db=self.app.db
         item=db.execute("""SELECT p.*,t.code FROM thunder_pauses p JOIN tasks t USING(h)
             JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h)
-            WHERE p.state!='manual' AND p.tid=j.tid AND p.nonce=j.nonce AND t.error=''
+            WHERE p.state NOT IN ('manual','paused') AND p.tid=j.tid AND p.nonce=j.nonce AND t.error=''
             AND t.phase='waiting' AND j.ready=0 AND j.files='' AND b.finished=0 LIMIT 1""").fetchone()
         if p.get('result'):
             if not item or any(p.get(k)!=item[k] for k in ('h','token','tid','nonce')):return {}
@@ -525,7 +563,7 @@ class Thunder:
                 if item['state']=='resume':return dict(proceed=True)
                 if item['state']!='request' or not 0<=time.time()-item['stamp']<15:return {}
                 if item['replacement']!='link-switch':
-                    choice=self.pause_choice(now,checking=item['h'])
+                    choice=self.pause_choice(now,checking=item['h'],manual=item['h'] if item['requested'] else None)
                     if not choice or choice[0]['h']!=item['h'] or choice[1]!=item['replacement']:return dict(proceed=False)
                 db.execute("UPDATE thunder_pauses SET state='armed' WHERE h=? AND state='request'",(item['h'],))
                 return dict(proceed=True)
@@ -533,6 +571,7 @@ class Thunder:
                 state='manual' if item['replacement']=='link-switch' else 'paused'
                 db.execute("UPDATE thunder_pauses SET state=?,stamp=? WHERE h=?",(state,int(time.time()),item['h']))
                 self.samples.pop(item['h'],None)
+                self.next_pause=now+60
                 self.app.note(item,'已确认迅雷暂停，保留原任务和断点')
             elif p['result']=='running' and item['state']=='resume':
                 db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
@@ -541,17 +580,23 @@ class Thunder:
             elif p['result']=='refused' and item['state'] in ('request','armed'):
                 db.execute("DELETE FROM thunder_pauses WHERE h=?",(item['h'],))
                 self.next_pause=now+60
+                self.pause_retry[item['h']]=now+300
                 self.app.note(item,'无法唯一核对迅雷任务，保持下载',level='warn')
             else:return {}
             self.app.wake.set()
             return dict(accepted=True)
         if not self.online():return {}
+        if item and item['state']=='request' and item['replacement']!='link-switch' and time.time()-item['stamp']>=15:
+            db.execute("DELETE FROM thunder_pauses WHERE h=? AND state='request'",(item['h'],))
+            self.pause_retry[item['h']]=now+300
+            self.app.note(item,'未能定位迅雷暂停按钮，保留原下载，稍后尝试其他任务',level='warn')
+            return {}
         if item and item['replacement']=='link-switch' and item['state'] in ('request','armed') and time.time()-item['stamp']>30:
             db.execute('DELETE FROM thunder_pauses WHERE h=?',(item['h'],))
             self.app.note(item,'换链暂停超时，请核对迅雷窗口及任务状态',level='warn')
             return {}
         if not item:
-            if db.execute("SELECT 1 FROM thunder_pauses WHERE state!='manual'").fetchone():return {}
+            if db.execute("SELECT 1 FROM thunder_pauses WHERE state NOT IN ('manual','paused')").fetchone():return {}
             choice=self.pause_choice(now)
             if not choice:return {}
             slow,replacement=choice
@@ -567,7 +612,7 @@ class Thunder:
                 return {}
             db.execute("UPDATE thunder_pauses SET state='request' WHERE h=?",(item['h'],))
             return dict(action='pause',**{k:item[k] for k in ('h','tid','nonce','code','token')})
-        if item['replacement']=='link-switch' and item['state']=='request' and time.time()-item['stamp']<15:
+        if item['state']=='request' and time.time()-item['stamp']<15:
             # The controller did not arm an action. Retry finding the row,
             # never issue a second pause after an invocation was authorized.
             return dict(action='pause',**{k:item[k] for k in ('h','tid','nonce','code','token')})

@@ -21,7 +21,9 @@ function Get-BridgeTaskNames($Folder,$Code) {
  foreach($f in Get-ChildItem -Force -LiteralPath $Folder){
    if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){return}
    $name=$f.Name -replace '(?i)\.(?:(?:emule|bt)\.)?(xltd|td)$',''
-   if($name -match $pattern -and ($f.PSIsContainer -or $name -match '(?i)\.(mp4|mkv|avi|wmv|ts|m4v|mov|webm)$')){$name}
+   # The Agent may shorten ED2K names to the exact 40-digit task hash.
+   $hashName=$d.Name -cmatch '^[a-f0-9]{40}$' -and !$f.PSIsContainer -and [IO.Path]::GetFileNameWithoutExtension($name) -ceq $d.Name
+   if(($name -match $pattern -or $hashName) -and ($f.PSIsContainer -or $name -match '(?i)\.(mp4|mkv|avi|wmv|ts|m4v|mov|webm)$')){$name}
  }
 }
 function Test-BridgeDownloadMenu([string]$Label) {
@@ -43,6 +45,17 @@ if($SelfTest){
    foreach($name in 'TEST-123.mp4.emule.xltd','TEST-123.mp4.xltd.cfg','TEST-1234.mp4','TEST-123.srt'){
      [IO.File]::WriteAllText((Join-Path $dir $name),'test')
    }
+   $key='a'*40
+   $sub=Join-Path $dir $key
+   [void][IO.Directory]::CreateDirectory($sub)
+   $good=Join-Path $sub ($key+'.mp4.emule.xltd')
+   $bad=Join-Path $sub (('b'*40)+'.mp4.emule.xltd')
+   try{
+     [IO.File]::WriteAllText($good,'test')
+     [IO.File]::WriteAllText($bad,'test')
+     $names=@(Get-BridgeTaskNames $sub 'TEST-123')
+     if($names.Count -ne 1 -or $names[0] -cne ($key+'.mp4')){throw 'Wrong short name'}
+   }finally{[IO.File]::Delete($good);[IO.File]::Delete($bad);[IO.Directory]::Delete($sub)}
    $matchesFound=@(Get-BridgeTaskNames $dir 'TEST-123')
    if($matchesFound.Count -ne 1 -or $matchesFound[0] -ne 'TEST-123.mp4'){throw 'Ambiguous identity'}
  }finally{
@@ -57,6 +70,7 @@ if($SelfTest){
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class BridgeWindowFocus{[DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();[DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr w);}'
 $el=[System.Windows.Automation.AutomationElement]
 $scope=[System.Windows.Automation.TreeScope]
 $type=[System.Windows.Automation.ControlType]
@@ -107,7 +121,54 @@ function Select-BridgeDownloads($Window){
    }
  }
 }
-function Get-BridgeBinding($Name,[switch]$Navigate) {
+function Get-BridgeMenuItems($Window){
+ $filter=[Windows.Automation.PropertyCondition]::new($el::ClassNameProperty,'common-contextmenu__item')
+ $Window.FindAll($scope::Descendants,$filter)|Where-Object{!$_.Current.IsOffscreen}
+}
+function Close-BridgeMenu($Window){
+ if([BridgeWindowFocus]::GetForegroundWindow() -eq [intptr]$Window.Current.NativeWindowHandle -and @(Get-BridgeMenuItems $Window).Count){
+   [Windows.Forms.SendKeys]::SendWait('{ESC}')
+   Start-Sleep -Milliseconds 200
+ }
+}
+function Get-BridgeMenuBinding($Window,$Name){
+ $target=[intptr]$Window.Current.NativeWindowHandle
+ if(!$target -or @(Get-BridgeMenuItems $Window).Count){return}
+ if([BridgeWindowFocus]::GetForegroundWindow() -ne $target){
+   if(![BridgeWindowFocus]::SetForegroundWindow($target)){return}
+   Start-Sleep -Milliseconds 200
+ }
+ $row=Find-BridgeRow $Window $Name -Scroll
+ if(!$row){return}
+ $buttons=[Windows.Automation.PropertyCondition]::new($el::ControlTypeProperty,$type::Button)
+ $button=$row.FindAll($scope::Descendants,$buttons)|Where-Object{
+   !$_.Current.IsOffscreen -and $_.Current.IsKeyboardFocusable -and $_.Current.ClassName -match 'button--icon-sm' -and
+   $row.Current.BoundingRectangle.Contains($_.Current.BoundingRectangle)
+ }|Select-Object -First 1
+ if(!$button){return}
+ $button.SetFocus()
+ Start-Sleep -Milliseconds 120
+ if(!$el::FocusedElement.Equals($button) -or [BridgeWindowFocus]::GetForegroundWindow() -ne $target){return}
+ [Windows.Forms.SendKeys]::SendWait('+{F10}')
+ $keep=$false
+ try{
+   Start-Sleep -Milliseconds 500
+   $items=@(Get-BridgeMenuItems $Window)
+   $actions=@($items|Where-Object{$_.Current.Name -in @('暂停下载CtrlP','开始下载CtrlS')})
+   $details=@($items|Where-Object{$_.Current.Name -eq '文件详情CtrlI'})
+   $same=Find-BridgeRow $Window $Name
+   if($actions.Count -ne 1 -or $details.Count -ne 1 -or !$same -or !$same.Equals($row) -or
+      [BridgeWindowFocus]::GetForegroundWindow() -ne $target -or !$actions[0].Current.IsEnabled){return}
+   $paused=$row.FindFirst($scope::Descendants,[Windows.Automation.PropertyCondition]::new($el::NameProperty,'已暂停'))
+   $state=if($actions[0].Current.Name -eq '暂停下载CtrlP'){'running'}else{'paused'}
+   if(($state -eq 'paused') -ne [bool]$paused){return}
+   $invoke=$null
+   if(!$actions[0].TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)){return}
+   $keep=$true
+   return [pscustomobject]@{State=$state;Pattern=$invoke;Title=$actions[0].Current.Name;Menu=$Window}
+ }finally{if(!$keep){Close-BridgeMenu $Window}}
+}
+function Get-BridgeBinding($Name,[switch]$Navigate,[switch]$Menu) {
  $window=Get-BridgeWindow
  if(!$window){return}
  $row=Find-BridgeRow $window $Name -Scroll
@@ -117,6 +178,7 @@ function Get-BridgeBinding($Name,[switch]$Navigate) {
    if(!$row){Select-BridgeDownloads $window; $row=Find-BridgeRow $window $Name -Scroll}
  }
  if(!$row){return}
+ if($Menu){return Get-BridgeMenuBinding $window $Name}
  $buttons=[Windows.Automation.PropertyCondition]::new($el::ControlTypeProperty,$type::Button)
  $visible=@($row.FindAll($scope::Descendants,$buttons)|Where-Object{$_.Current.IsEnabled -and !$_.Current.IsOffscreen})
  $named=@($visible|Where-Object{$_.Current.Name -in ($script:pauseNames+$script:resumeNames)})
@@ -176,6 +238,7 @@ function Get-BridgeBinding($Name,[switch]$Navigate) {
  }finally{
    if($hover -and [Windows.Forms.Cursor]::Position -eq $hover){[Windows.Forms.Cursor]::Position=$original}
  }
+ if($Navigate){return Get-BridgeMenuBinding $window $Name}
 }
 if($Probe){
  $window=Get-BridgeWindow
@@ -192,7 +255,7 @@ $url=[regex]::Match($agent,"(?m)^const endpoint='(https?://[a-zA-Z0-9.-]+(?::[0-
 if(!$key -or !$url){throw 'Check Agent configuration'}
 $journal=Join-Path $env:LOCALAPPDATA 'NasBridgeSlot.json'
 function Send-BridgeStatus($Data){
- $body=[Text.Encoding]::UTF8.GetBytes(((@{op='control';key=$key}+$Data)|ConvertTo-Json -Compress)+"`n")
+ $body=[Text.Encoding]::UTF8.GetBytes(((@{op='control';key=$key;multiPause=$true}+$Data)|ConvertTo-Json -Compress)+"`n")
  Invoke-RestMethod -Uri $url -Method Post -Body $body -ContentType 'application/octet-stream' -TimeoutSec 6 -MaximumRedirection 0
 }
 function Invoke-BridgeCommand($q){
@@ -200,6 +263,9 @@ function Invoke-BridgeCommand($q){
     $q.token -cnotmatch '^[0-9a-f]{32}$' -or $q.tid -notmatch '^[0-9]{1,24}$'){return 'refused'}
  $id=$q.h+':'+$q.nonce+':'+$q.tid+':'+$q.token
  $owned=$false
+ $legacy=$journal
+ $journal=Join-Path $env:LOCALAPPDATA ('NasBridgeSlot-'+$q.token+'.json')
+ if($q.action -ne 'pause' -and !(Test-Path -LiteralPath $journal)){$journal=$legacy}
  if(Test-Path -LiteralPath $journal){
    $saved=[IO.File]::ReadAllText($journal)|ConvertFrom-Json
    $owned=$saved.id -ceq $id
@@ -209,21 +275,28 @@ function Invoke-BridgeCommand($q){
  if($names.Count -ne 1 -or ($owned -and $saved.name -cne $names[0])){return 'unknown'}
  $binding=Get-BridgeBinding $names[0] -Navigate
  if(!$binding){return 'unknown'}
+ $menu=$binding.Menu
+ if($menu){Close-BridgeMenu $menu}
  $action=Resolve-BridgeAction $q.action $binding.State $owned
  if($action -notin @('invokePause','invokeResume')){return $action}
  $check=Send-BridgeStatus @{h=$q.h;tid=$q.tid;nonce=$q.nonce;token=$q.token;result='check'}
  if($check.proceed -ne $true){return 'refused'}
- $binding=Get-BridgeBinding $names[0]
- if(!$binding -or (Resolve-BridgeAction $q.action $binding.State $owned) -ne $action){return 'refused'}
+ $binding=Get-BridgeBinding $names[0] -Menu:([bool]$menu)
+ if(!$binding -or (Resolve-BridgeAction $q.action $binding.State $owned) -ne $action){
+   if($binding.Menu){Close-BridgeMenu $binding.Menu}
+   return 'refused'
+ }
  if($action -eq 'invokePause'){
    if((Test-Path -LiteralPath $journal) -and ((Get-Item -LiteralPath $journal).Attributes -band [IO.FileAttributes]::ReparsePoint)){return 'refused'}
    [IO.File]::WriteAllText($journal,(@{id=$id;name=$names[0]}|ConvertTo-Json -Compress))
  }
  $target=if($action -eq 'invokePause'){'paused'}else{'running'}
+ if($menu -and [BridgeWindowFocus]::GetForegroundWindow() -ne [intptr]$menu.Current.NativeWindowHandle){return 'refused'}
  $binding.Pattern.Invoke()
  for($i=0;$i -lt 6;$i++){
    Start-Sleep -Milliseconds 500
-   $again=Get-BridgeBinding $names[0]
+   $again=Get-BridgeBinding $names[0] -Menu:([bool]$menu)
+   if($again.Menu){Close-BridgeMenu $again.Menu}
    if($again -and $again.State -eq $target){return $target}
  }
  return 'unknown'
@@ -237,7 +310,10 @@ try{
      if($q.action -in @('pause','verify','resume')){
        $result=Invoke-BridgeCommand $q
        if($result -in @('paused','running','refused')){
-         $null=Send-BridgeStatus @{h=$q.h;tid=$q.tid;nonce=$q.nonce;token=$q.token;result=$result}
+         $ack=Send-BridgeStatus @{h=$q.h;tid=$q.tid;nonce=$q.nonce;token=$q.token;result=$result}
+         if($ack.accepted -and $result -eq 'running' -and $q.token -cmatch '^[0-9a-f]{32}$'){
+           Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA ('NasBridgeSlot-'+$q.token+'.json')) -ErrorAction SilentlyContinue
+         }
        }
      }
    }catch{Start-Sleep -Seconds 5}

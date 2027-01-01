@@ -2771,7 +2771,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/yield','/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2829,6 +2829,11 @@ class API(BaseHTTPRequestHandler):
                 finally:app.apply_lock.release()
             elif self.path=='/settings/check-cookie':
                 result=app.check_cookie(p.get('value',env.get('JAVDB_COOKIE','')),p.get('manual') is True)
+            elif self.path=='/settings/yield':
+                if not isinstance(p.get('h'),str) or not isinstance(p.get('tid'),str):raise Stop('任务标识无效')
+                if not app.apply_lock.acquire(False):raise Stop('任务处理中，请稍后再试')
+                try:result=app.thunder.manual_yield(p['h'],p['tid'],Stop)
+                finally:app.apply_lock.release()
             elif self.path=='/settings/import-ltx':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
                 try:
