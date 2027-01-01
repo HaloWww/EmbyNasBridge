@@ -1877,7 +1877,9 @@ class Thunder:
                 db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
             pct=max(0,min(100,int(p['pct'])))
             self.record_pause(p)
-            detail='迅雷已暂停，保留下载进度' if p.get('paused') is True else '迅雷下载中'
+            if p.get('paused') is True:detail='迅雷已暂停，保留下载进度'
+            elif pct==0 and not received and p.get('active') is not True:detail='迅雷已接单，等待开始下载'
+            else:detail='迅雷下载中'
             if row['tid']!=tid or row['pct']!=pct or row['detail']!=detail:
                 db.execute("UPDATE thunder_jobs SET tid=?,detail=?,pct=? WHERE h=?",(tid,detail,pct,h))
                 if not row['tid']:self.worker_signal.set()

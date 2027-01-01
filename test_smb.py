@@ -164,6 +164,13 @@ class SharedDiskTests(unittest.TestCase):
         self.assertEqual(again['nonce'],first['nonce'])
         self.assertFalse(hold.exists())
 
+    def test_accepted_is_not_running(self):
+        job,=self.poll()
+        for active,paused,msg in [(False,False,'迅雷已接单，等待开始下载'),
+                                  (True,False,'迅雷下载中'),(False,True,'迅雷已暂停，保留下载进度')]:
+            self.t.dispatch(dict(job,op='progress',tid='44',pct=0,received=0,active=active,paused=paused),None)
+            self.assertEqual(self.t.row(self.h)['detail'],msg)
+
     def test_native_allocation_no_holds_or_size_gate(self):
         self.cfg.pop('THUNDER_LEGACY_HOLDS')
         self.t=thunder.Thunder(self.app,self.cfg)
