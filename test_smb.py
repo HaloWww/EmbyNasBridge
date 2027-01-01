@@ -202,6 +202,32 @@ class SharedDiskTests(unittest.TestCase):
         self.t.copy_local()
         self.assertTrue(self.t.row(self.h)['ready'])
 
+    def test_smb_plan_owns_transfer(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        self.assertEqual(self.poll(),[])
+        self.t.dispatch(dict(p,op='error',reason='missing'),None)
+        self.assertFalse(self.t.dispatch(dict(p,op='finish'),None)['turn'])
+        self.assertEqual(self.t.transfer_head(),self.h)
+        self.t.copy_local()
+        self.assertTrue(self.t.row(self.h)['ready'])
+
+    def test_short_clips_pinned_and_checked_once(self):
+        folder=self.share/self.h
+        folder.mkdir(exist_ok=True)
+        files=[dict(name='TEST-123.mp4',size=8,companions=[
+            dict(name='TEST-123-Food.mp4',size=2),dict(name='TEST-123-HD.mp4',size=3)])]
+        for item in files+files[0]['companions']:(folder/item['name']).write_bytes(b'x'*item['size'])
+        def probe(n):return '{"format":{"duration":%d},"streams":[{"duration":%d}]}'%(n,n)
+        with patch('subprocess.check_output',side_effect=[probe(9500),probe(26),probe(61)]):
+            with self.assertRaisesRegex(ValueError,'unverified'):self.t.local_sources(self.h,files)
+        with patch('subprocess.check_output',side_effect=[probe(9500),probe(26),probe(39)]) as run:
+            self.t.local_sources(self.h,files)
+            self.t.local_sources(self.h,files)
+            self.assertEqual(run.call_count,3)
+            (folder/'TEST-123-HD.mp4').unlink()
+            with self.assertRaises(ValueError):self.t.local_sources(self.h,files)
+
     def test_scheduler_slice(self):
         with patch.object(thunder,'BATCH',4096):
             p=self.finish(self.poll()[0])
@@ -222,6 +248,20 @@ class SharedDiskTests(unittest.TestCase):
             self.t.publication_turn=False
             self.assertTrue(self.t.transfer_turn('next'))
             self.assertEqual((part.parent/'clip.mp4').read_bytes(),self.data)
+
+    def test_interrupted_first_write(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        with patch.object(thunder,'BATCH',4096),patch('thunder.os.fsync',side_effect=InterruptedError):
+            self.t.copy_local()
+        part=self.t.folder(self.h)/'.part-0'
+        sig=self.app.db.execute('SELECT sig FROM thunder_parts').fetchone()[0]
+        self.assertEqual(int(sig.split(':')[2]),0)
+        self.assertEqual(part.stat().st_size,4096)
+        with part.open('r+b') as stream:stream.truncate(3000)
+        self.app.db.execute("UPDATE thunder_jobs SET detail=''")
+        self.t.copy_local()
+        self.assertEqual((part.parent/'clip.mp4').read_bytes(),self.data)
 
     def test_resume(self):
         with patch.object(thunder,'BATCH',4096):

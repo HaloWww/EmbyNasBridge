@@ -21,6 +21,28 @@ for(const name of ['免費註冊即可觀賞影片,還等什麼,快加入吧!.mp
 const prefixParts=['489155.com@FC2PPV-5030655-1.mp4','FC2PPV-5030655-2.mp4'].map(name=>({name,size:123456789}));
 assert.equal(sandbox.numberedParts(prefixParts).length,2);
 assert.equal(sandbox.numberedParts([prefixParts[0],{name:'FC2PPV-5030656-2.mp4'}]),null);
+{
+const feature={name:'TEST-123.mp4',size:5265457001,status:'done'};
+const short=[{name:'TEST-123-Food.mp4',size:19790105,status:'done'},
+  {name:'TEST-123-HD.mp4',size:76391254,status:'done'}];
+const set=[...short,feature];
+assert.equal(sandbox.chooseFiles(set,null).length,0);
+const approved=sandbox.chooseFiles(set,null,true);
+assert.equal(approved.length,1);
+assert.equal(approved[0].name,feature.name);
+assert(sandbox.completeSeries(set,approved));
+assert(!sandbox.completeSeries(set,[feature]));
+for(const change of [{name:'TEST-123-CD2.mp4'},{size:150000000},{download:false},{status:'waiting'}]){
+  const changed=[feature,short[0],{...short[1],...change}];
+  assert(!sandbox.chooseFiles(changed,null,true).length);
+  assert(!sandbox.completeSeries(changed,approved));
+}
+for(const suffix of ['.mp4.001','.part01.rar','.ogm','.unknown']){
+  const part={name:'TEST-123'+suffix,size:2**31};
+  assert(sandbox.unhandledMedia(part));
+  assert(!sandbox.completeSeries([feature,part],[feature]));
+}
+}
 let files;
 sandbox.api=async p=>{
  if(p.op==='plan')files=p.files;

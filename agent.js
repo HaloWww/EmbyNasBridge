@@ -134,9 +134,31 @@ function numberedParts(list){
   if(parts.length<2||parts.some(({n},i)=>n!==i+1))return null;
   return parts.map(({f})=>f);
 }
+// A renamed archive or unsupported container must not be lost when a task
+// and its entire download directory are removed.
+function unhandledMedia(f){
+  if(f.download===false||video.test(f.name)||subtitle.test(f.name))return false;
+  return /\.(?:ogm|ogv|f4v|rm|3g2|m2p|m4s|bdmv|mpls|m3u8|tsv|mod|tod|dvr-ms|wtv|h26[45]|hevc|rar|r\d\d|zip|z\d\d|7z|\d{3,4}|part\d+|xltd)$/i.test(f.name)||
+    (f.size>=128*1024**2&&!/\.(?:apk|exe)$/i.test(f.name));
+}
+// Only propose these companions to a NAS that will verify their durations
+// against the actual pinned files before accepting the main video.
+function companionPair(main,others){
+  if(!main||!validSize(main.size)||main.size<1024**3||others.length!==2||
+     !/^[a-z]{2,12}-\d{2,9}\.mp4$/i.test(main.name))return false;
+  const base=main.name.slice(0,-4).toLowerCase();
+  return ['food','hd'].every(s=>others.some(f=>f.name.toLowerCase()===base+'-'+s+'.mp4'&&
+    validSize(f.size)&&f.size<=96*1024**2&&f.size*32<main.size&&f.status==='done'&&f.download!==false));
+}
 function completeSeries(list,files){
+  if(list.some(unhandledMedia))return false;
   if(!splitVideo(list)){
     const remaining=list.filter(f=>video.test(f.name)&&!files.some(r=>(r.original||r.name)===f.name&&r.size===f.size));
+    if(files.length===1&&files[0].companions){
+      const clips=files[0].companions;
+      return Array.isArray(clips)&&clips.length===2&&companionPair(files[0],remaining)&&
+        remaining.every(f=>clips.some(c=>c.name===f.name&&c.size===f.size));
+    }
     return remaining.every(discardableClip);
   }
   const parts=numberedParts(list);
@@ -152,14 +174,18 @@ function discardableClip(f){
   return !/\.(iso|m2ts|mts|vob|flv|rmvb|mpg|mpeg|3gp|asf|m2v|divx|ogv|mxf)$/i.test(f.name)&&validSize(f.size)&&f.size<=32*1024**2&&!splitVideo([f])&&
     !/(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|[a-z]{2,12}[-_ ]*\d{2,9})(?![a-z0-9])/i.test(f.name);
 }
-function chooseFiles(list,expected){
+function chooseFiles(list,expected,probeClips=false){
   const videos=list.filter(f=>video.test(f.name));
   if(expected||videos.length<2)return list;
   // Keep the original Thunder index. Never substitute a completed trailer
   // for an unfinished main file or guess between equal-sized candidates.
   if(videos.some(f=>!Number.isSafeInteger(f.size)||f.size<=0))return [];
   videos.sort((a,b)=>b.size-a.size);
-  if(!videos.slice(1).every(discardableClip))return [];
+  const extra=videos.slice(1);
+  if(!extra.every(discardableClip)){
+    if(!probeClips||list.length!==3||!companionPair(videos[0],extra))return [];
+    videos[0]={...videos[0],companions:extra.map(({name,size})=>({name,size}))};
+  }
   if(videos[0].size===videos[1].size||videos[0].download===false)return [];
   const subs=list.filter(f=>subtitle.test(f.name));
   const stem=videos[0].name.replace(video,'').toLowerCase();
@@ -347,13 +373,13 @@ async function job(p){
      (p.ed2k&&(!expected||list.length!==1||list[0].size!==expected.size||
         !matchesEd2kName(expected,p.h,list[0].name))))
     return api({...p,op:'error',reason:'files'});
-  if(list.some(f=>!video.test(f.name)&&ambiguousVideo(f)))return api({...p,op:'error',reason:'multipart'});
+  if(list.some(unhandledMedia))return api({...p,op:'error',reason:'multipart'});
   const candidates=list.map((f,i)=>({
     name:expected?expected.name:f.name.replace(/^\.(?=[a-z]{2,12}-\d{2,6}[_-]4k\.(?:mp4|ass|ssa|srt|vtt|idx|sub)$)/i,''),original:f.name,size:f.size,i,status:f.status,download:f.download
   })).filter(f=>video.test(f.name)||(subtitle.test(f.name)&&f.download!==false));
   const parts=!expected&&splitVideo(candidates)?numberedParts(candidates):null;
   if(!parts&&splitVideo(candidates))return api({...p,op:'error',reason:'multipart'});
-  const files=parts||chooseFiles(candidates,expected);
+  const files=parts||chooseFiles(candidates,expected,p.probeClips===true);
   if((!parts&&files.filter(f=>video.test(f.name)).length!==1)||files.length>32||
      files.some(f=>f.status!=='done'||f.download===false||!validSize(f.size)||!validName(f.name))||
      new Set(files.map(f=>f.name.toLowerCase())).size!==files.length){

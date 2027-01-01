@@ -526,7 +526,13 @@ class Thunder:
             # Do not count bytes that might be released by the pending deletion.
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
             except (ValueError,OSError,RuntimeError):return False
-            if self.hold_size(candidate[0])+sum(self.outstanding(x['h'],x['estimate'] or 8*2**30,x['received']) for x in active if x['h']!=h)>budget:return False
+            # A manual pause frees a slot, not its pending allocation. Charge
+            # the same set of claims as admission, including outstanding offers.
+            for x in self.reservation_rows():
+                if x['h']==h or x['detail'].startswith('错误'):continue
+                if x['tid']:budget-=self.outstanding(x['h'],x['size'],x['received'])
+                elif x['offered']:budget-=self.hold_size(x['size'])
+            if self.hold_size(candidate[0])>budget:return False
         return not db.execute(
             'SELECT 1 FROM thunder_parts WHERE h=? UNION ALL SELECT 1 FROM thunder_local WHERE h=?',(h,h)).fetchone()
 
@@ -1050,6 +1056,15 @@ class Thunder:
                 THEN 1 ELSE 0 END WHERE h=? AND ack IN (-1,0)
                 AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND phase='cleanup' AND error!='')""",(h,h))
 
+    def reservation_rows(self):
+        return self.app.db.execute('''SELECT j.h,j.tid,j.detail,coalesce(s.estimate,8589934592) size,
+            EXISTS(SELECT 1 FROM thunder_offers o WHERE o.h=j.h AND o.nonce=j.nonce) offered,
+            coalesce(s.received,0) received FROM thunder_jobs j JOIN tasks t USING(h)
+            LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
+            AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
+            ORDER BY j.tid!='' DESC,t.rowid''').fetchall()
+
     def reservations(self,p,now):
         db=self.app.db
         held=p.get('held',{})
@@ -1058,13 +1073,7 @@ class Thunder:
         require(all(type(v)==int and v>=0 for v in held.values()))
         floor=int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
         budget=free+sum(held.values())-floor
-        rows=db.execute('''SELECT j.h,j.tid,j.detail,coalesce(s.estimate,8589934592) size,
-            EXISTS(SELECT 1 FROM thunder_offers o WHERE o.h=j.h AND o.nonce=j.nonce) offered,
-            coalesce(s.received,0) received FROM thunder_jobs j JOIN tasks t USING(h)
-            LEFT JOIN thunder_space s USING(h) WHERE t.phase='waiting' AND t.error=''
-            AND j.ready=0 AND j.files='' AND coalesce(s.finished,0)=0
-            AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)
-            ORDER BY j.tid!='' DESC,t.rowid''').fetchall()
+        rows=self.reservation_rows()
         wanted={}
         previous=self.holds
         self.holds=set()
@@ -1149,6 +1158,24 @@ class Thunder:
             db.execute("UPDATE thunder_jobs SET detail='NAS SSD 已预留空间，等待迅雷接单' WHERE h=?",(h,))
         self.local_dirty=bool(plan)
 
+    def verify_companions(self,folder,entries):
+        import subprocess
+        # Probe open descriptors only. Never follow paths from a container.
+        require(len(entries)==3 and len({Path(e[0]).parent for e in entries})==1)
+        for i,entry in enumerate(entries):
+            with self.local_open(folder,entry) as stream:
+                fd=stream.fileno()
+                try:
+                    data=subprocess.check_output(['ffprobe','-v','error','-protocol_whitelist','file',
+                        '-f','mov','-select_streams','v:0','-show_entries','stream=duration:format=duration',
+                        '-of','json','/proc/self/fd/'+str(fd)],pass_fds=(fd,),timeout=15,stderr=subprocess.DEVNULL)
+                    info=json.loads(data)
+                    seconds=float(info['format']['duration'])
+                    video=float(info['streams'][0]['duration'])
+                    require(abs(seconds-video)<2 and (1800<=seconds<=86400 if i==0 else 0<seconds<=60))
+                except (subprocess.SubprocessError,ValueError,KeyError,IndexError,TypeError) as exc:
+                    raise ValueError('unverified short clips') from exc
+
     def local_sources(self,h,files):
         # Search only this task's tree. Pin the full manifest before the first
         # byte is copied. Never join a previous prefix to a replacement file.
@@ -1168,14 +1195,16 @@ class Thunder:
                 sig=self.stat_signature(st)
                 key=name.casefold(),st.st_size
                 found[key]=None if key in found else [str(item.relative_to(folder)),sig,st.st_ctime_ns]
-        entries=[found.get((f.get('original',f['name']).casefold(),f['size'])) for f in files]
-        require(all(entries) and len({e[0] for e in entries})==len(files))
+        companions=files[0].get('companions',[]) if files else []
+        entries=[found.get((f.get('original',f['name']).casefold(),f['size'])) for f in files+companions]
+        require(all(entries) and len({e[0] for e in entries})==len(entries))
         raw=json.dumps(entries)
         db=self.app.db
         old=db.execute('SELECT manifest FROM thunder_local WHERE h=?',(h,)).fetchone()
         if old:require(raw==old[0])
         else:
             require(not db.execute('SELECT 1 FROM thunder_parts WHERE h=?',(h,)).fetchone())
+            if companions:self.verify_companions(folder,entries)
             db.execute('INSERT INTO thunder_local VALUES(?,?)',(h,raw))
         return folder,entries
 
@@ -1210,7 +1239,7 @@ class Thunder:
             sig=self.stat_signature(st)
             if not record or record[0]==sig:continue
             dev,ino,size,_=map(int,record[0].split(':'))
-            require((dev,ino)==(st.st_dev,st.st_ino) and 0<size<st.st_size==min(size+BATCH,f['size']))
+            require((dev,ino)==(st.st_dev,st.st_ino) and 0<=size<st.st_size<=min(size+BATCH,f['size']))
             with self.local_open(folder,entries[i]) as source,open(path,'rb',opener=lambda p,flags:os.open(p,flags|os.O_NOFOLLOW)) as part:
                 require(self.stat_signature(os.fstat(part.fileno()))==sig)
                 left=st.st_size
@@ -1264,7 +1293,8 @@ class Thunder:
         except (OSError,ValueError,KeyError,IndexError,TypeError) as exc:
             reason='共享文件发生变化或与清单不符'
             if isinstance(exc,OSError):reason='共享或目标盘读写失败 (errno %s)'%exc.errno
-            self.app.db.execute("UPDATE thunder_jobs SET detail=?,ready=0 WHERE h=?",
+            elif str(exc)=='unverified short clips':reason='短片时长或主视频未通过核对'
+            self.app.db.execute("UPDATE thunder_jobs SET detail=?,ready=0 WHERE h=? AND detail NOT LIKE '错误%'",
                 ('错误：'+reason+'，已保留下载文件',h))
             self.app.wake.set()
         finally:
@@ -1368,6 +1398,7 @@ class Thunder:
                     elif capable:
                         jobs.append(dict(action='yieldReceipt',h=item['h'],nonce=item['nonce'],tid=item['tid'],permit=item['permit']))
                     continue
+                if self.share and row['files']:continue
                 if many and row['tid']:
                     lease=self.leases.get(row['h'])
                     if lease and now<lease[1]:continue
@@ -1391,7 +1422,9 @@ class Thunder:
                         if not hold.is_file() or hold.is_symlink():continue
                         hold.unlink()
                         db.execute('INSERT INTO thunder_offers VALUES(?,?)',(row['h'],row['nonce']))
-                jobs.append(dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri']))
+                job=dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri'])
+                if self.share and not row['uri']:job['probeClips']=True
+                jobs.append(job)
             if many:return dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']
@@ -1421,6 +1454,8 @@ class Thunder:
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
         require(not db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone())
+        if self.share and row['files'] and p['op'] in ('progress','error','finish'):
+            return dict(turn=False)
         if p['op']=='yieldPermit':return self.authorize_yield(p,now)
         if p['op']!='progress':
             self.samples.pop(h,None)
@@ -1549,6 +1584,19 @@ class Thunder:
             if p.get('mainOnly') is True:
                 require(len(clean)==1 and not (src and src[0]))
                 clean[0]['mainOnly']=True
+            if any('companions' in f for f in files):
+                require(self.share and clean[0].get('mainOnly') and files[0]['original']==clean[0]['name'])
+                main=clean[0]
+                base=Path(main['name']).stem.lower()
+                require(main['size']>=2**30 and re.fullmatch(r'[a-z]{2,12}-[0-9]{2,9}',base)
+                        and main['name'].lower()==base+'.mp4')
+                clips=files[0]['companions']
+                require(isinstance(clips,list) and len(clips)==2)
+                for clip in clips:
+                    require(isinstance(clip,dict) and set(clip)=={'name','size'} and isinstance(clip['name'],str)
+                            and type(clip['size'])==int and 0<clip['size']<=96*2**20 and clip['size']*32<main['size'])
+                require({f['name'].lower() for f in clips}=={base+'-food.mp4',base+'-hd.mp4'})
+                main['companions']=clips
             raw=json.dumps(clean,sort_keys=True)
             require(not row['files'] or raw==row['files'])
             if not row['files']:
@@ -1606,10 +1654,13 @@ class Thunder:
                     raise ValueError('space')
                 def safe_open(path,flags):
                     return os.open(path,flags|getattr(os,'O_NOFOLLOW',0),0o600)
-                with open(temp,'ab' if offset else 'xb',opener=safe_open) as w:
+                with open(temp,'ab' if prior else 'xb',opener=safe_open) as w:
                     st=os.fstat(w.fileno())
                     require(st.st_size==offset and os.path.samestat(st,temp.lstat()))
-                    require(self.stat_signature(st)==prior if offset else st.st_nlink==1)
+                    require(self.stat_signature(st)==prior if prior else st.st_nlink==1)
+                    if local and not prior:
+                        # Pin the new inode before writing the first byte.
+                        db.execute('INSERT INTO thunder_parts VALUES(?,?,?)',(h,i,self.stat_signature(st)))
                     require(w.write(data)==len(data))
                     w.flush()
                     os.fsync(w.fileno())

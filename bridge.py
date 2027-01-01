@@ -2411,29 +2411,31 @@ class Bridge:
                     owned=source!='LTX' and self.upgradable(self.lib/code,code)
                     # Prefer a stable ordinary local file over an unclaimed ordinary
                     # download. Preserve the original source and all retry metadata.
-                    self.db.execute('SAVEPOINT admit_local')
-                    try:
-                        if conflicts:
-                            old=conflicts[0][0]
-                            changed=self.db.execute("""UPDATE tasks SET phase='skipped'
-                                WHERE h=? AND phase='queued' AND error='' AND src='JavDB' AND mode='new'
-                                AND h IN (SELECT j.h FROM thunder_jobs j JOIN thunder_space b USING(h)
-                                    JOIN thunder_source s USING(h) WHERE j.h=? AND j.tid='' AND j.ready=0
-                                    AND j.files='' AND j.detail='' AND b.received=0 AND b.finished=0
-                                    AND s.authorized=0 AND s.ack=0)
-                                AND h NOT IN (SELECT h FROM thunder_yields WHERE state!='moved' OR confirmed!=0)
-                                AND h NOT IN (SELECT h FROM thunder_parts)
-                                AND h NOT IN (SELECT replacement FROM thunder_pauses WHERE replacement IS NOT NULL)
-                                """,(old,old)).rowcount
-                            if not changed:
-                                blocked+=1
-                                continue
-                        self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
-                        self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox',?,'')",(h,code,source,'skipped' if owned else 'local'))
-                    except BaseException:
-                        self.db.execute('ROLLBACK TO admit_local')
-                        raise
-                    finally:self.db.execute('RELEASE admit_local')
+                    # Do not include an Agent receipt in the scan's rollback.
+                    with self.thunder.lock:
+                        self.db.execute('SAVEPOINT admit_local')
+                        try:
+                            if conflicts:
+                                old=conflicts[0][0]
+                                changed=self.db.execute("""UPDATE tasks SET phase='skipped'
+                                    WHERE h=? AND phase='queued' AND error='' AND src='JavDB' AND mode='new'
+                                    AND h IN (SELECT j.h FROM thunder_jobs j JOIN thunder_space b USING(h)
+                                        JOIN thunder_source s USING(h) WHERE j.h=? AND j.tid='' AND j.ready=0
+                                        AND j.files='' AND j.detail='' AND b.received=0 AND b.finished=0
+                                        AND s.authorized=0 AND s.ack=0)
+                                    AND h NOT IN (SELECT h FROM thunder_yields WHERE state!='moved' OR confirmed!=0)
+                                    AND h NOT IN (SELECT h FROM thunder_parts)
+                                    AND h NOT IN (SELECT replacement FROM thunder_pauses WHERE replacement IS NOT NULL)
+                                    """,(old,old)).rowcount
+                                if not changed:
+                                    blocked+=1
+                                    continue
+                            self.db.execute('INSERT OR IGNORE INTO imports VALUES(?,?,?)',(h,str(path),signature))
+                            self.db.execute("INSERT INTO tasks VALUES(?,?,?,'inbox',?,'')",(h,code,source,'skipped' if owned else 'local'))
+                        except BaseException:
+                            self.db.execute('ROLLBACK TO admit_local')
+                            raise
+                        finally:self.db.execute('RELEASE admit_local')
                     if conflicts:
                         self.note(dict(h=old,code=code),'普通版目录已有稳定文件，跳过未接单下载，保留链接',level='skip')
                     known.add(h)
@@ -2540,6 +2542,7 @@ class Bridge:
                 if phase=='waiting' and t['phase']=='queued':
                     active+=1
                     self.thunder.worker_signal.set()
+                    self.thunder.agent_signal.set()
                 if phase in ('done','skipped'):self.progress.pop(t['h'],None)
                 if t['phase']=='deferred':self.db.execute('DELETE FROM deferred WHERE h=?',(t['h'],))
             except WriterBusy:

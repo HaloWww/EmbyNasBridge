@@ -282,6 +282,19 @@ class SlowQueue(unittest.TestCase):
         self.t.dispatch(dict(p,paused=False,active=True),None)
         self.assertFalse(self.db.execute('SELECT 1 FROM thunder_pauses').fetchone())
 
+    def test_yield_cannot_spend_a_paused_download_reservation(self):
+        self.cfg.update(SLOW_REQUEUE='yes',AUTO_PAUSE='no',SSD_RESERVE_GIB='0')
+        paused=self.add(True)
+        self.report(paused,0)
+        self.db.execute("INSERT INTO thunder_pauses(h,nonce,tid,state,stamp) SELECT h,nonce,tid,'manual',1 FROM thunder_jobs WHERE h=?",(paused,))
+        self.t.share=str(self.root)
+        cost=self.t.hold_size(8*2**30)
+        with patch.object(self.t,'local_free',return_value=cost) as free,patch.object(
+            self.t,'outstanding',side_effect=lambda key,size,n:size if key==paused else 0):
+            self.assertFalse(self.t.can_yield(self.keys[0],5,0))
+            free.return_value+=9000000000
+            self.assertTrue(self.t.can_yield(self.keys[0],5,0))
+
     def test_disk_budget_keeps_paused_bytes_reserved(self):
         self.measure()
         self.t.share=str(self.root)
