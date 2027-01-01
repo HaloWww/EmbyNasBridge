@@ -2,12 +2,12 @@ const vm=require('node:vm'),assert=require('node:assert/strict');
 const source=require('node:fs').readFileSync('nas.user.js','utf8');
 const id='7'.repeat(36);
 const row=(name,hash)=>({dataset:{},href:'magnet:?xt=urn:btih:'+hash.repeat(40)+'&dn='+name,innerText:name,closest:()=>null});
-async function run(type){
+async function run(type,ene){
   const fc=type.startsWith('fcrow'),jq=type.startsWith('jqrow');
   const sample=type==='padded'?['CWPBD-99','CWPBD-099-C-4K.60帧.mp4']:
     type==='iso'?['MKBD-S77','av4ch.com@MKBD-S77.iso']:null;
   const negative=!!sample||fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
-  const code=type==='mismatch'?'LEGSJAPAN-1147':sample?sample[0]:fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const code=ene?ene:type==='mismatch'?'LEGSJAPAN-1147':sample?sample[0]:fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative,watch;
@@ -45,8 +45,9 @@ async function run(type){
   }
   let direct=0;
   let bar,sync,opened=0,closed=0,launched='',reads=0;
-  const ed='ed2k://|file|'+code+'-LTX.mp4|123456|'+ '1'.repeat(32)+'|/';
-  const rawEd=ed.replace('-LTX.mp4','.mp4%20LTX');
+  const remote=ene?'550'+ene:code;
+  const ed='ed2k://|file|'+remote+'-LTX.mp4|123456|'+ '1'.repeat(32)+'|/';
+  const rawEd=ene?ed:ed.replace('-LTX.mp4','.mp4%20LTX');
   const choice=(uri,label=code+'-LTX.mp4')=>({isConnected:true,innerText:label,getAttribute:()=>uri,getClientRects:()=>[{}]});
   const local=[choice(ed),choice(ed),choice(ed.replace(code,code+'0')),choice(ed.replace('-LTX','')),
     choice(ed,code+'0-LTX'),choice(ed.replace('-LTX','-LTX-4K').replace('1'.repeat(32),'2'.repeat(32)))];
@@ -62,7 +63,7 @@ async function run(type){
     GM_registerMenuCommand(){},GM_xmlhttpRequest:r=>{
       if(r.method==='GET'){
         direct++;
-        assert.equal(r.url,'https://ltxlib.dpdns.org/movie/'+code);
+        assert.equal(r.url,'https://ltxlib.dpdns.org/movie/'+remote);
         assert(!r.headers?.Authorization&&!r.data);
         assert.equal(r.redirect,'error');
         // Marker removal starts a status GET while the old click is still checking for an open tab.
@@ -113,14 +114,14 @@ async function run(type){
           q.includes('magnet:')&&['hit','wrong','different','changed'].includes(type)?[row(type==='wrong'?code+'0':code,'c')]:[]
       }}:el(tag)}};
   ctx.GM_openInTab=(url,opts)=>{
-    opened++;assert.equal(url,'https://ltxlib.dpdns.org/movie/'+code+'#bridge='+id);assert.equal(opts.active,false);
+    opened++;assert.equal(url,'https://ltxlib.dpdns.org/movie/'+remote+'#bridge='+id);assert.equal(opts.active,false);
     if(type==='unavailable')throw Error('cannot open tab');
-    if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+code,hash:'#bridge='+id},
+    if(type!=='timeout')vm.runInNewContext(source,{...ctx,location:{hostname:'ltxlib.dpdns.org',pathname:'/movie/'+remote,hash:'#bridge='+id},
       document:{addEventListener(kind,f){copyListener=f},removeEventListener(){copyListener=null},
-        activeElement:{tagName:'TEXTAREA',value:rawEd},body:{innerText:type==='503'?'Error 503 Backend.max_conn reached':type==='missing'?'x'.repeat(400)+'未找到与「'+code+'」匹配的作品':type==='different'?'未找到与「YMDD-5040」匹配的作品':''},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':code,querySelector:()=>({querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:encodeURIComponent(rawEd)}}]:[]):q.includes('copy-btn')?type.startsWith('copy')?[
+        activeElement:{tagName:'TEXTAREA',value:rawEd},body:{innerText:type==='503'?'Error 503 Backend.max_conn reached':type==='missing'?'x'.repeat(400)+'未找到与「'+code+'」匹配的作品':type==='different'?'未找到与「YMDD-5040」匹配的作品':''},title:type==='blocked'?'403 Forbidden':type==='404'?'404 NOT FOUND':remote,querySelector:()=>({querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:encodeURIComponent(rawEd)}}]:[]):q.includes('copy-btn')?type.startsWith('copy')?[
         {title:code+'.mp4 LTX',innerText:'复制 ED2K 并打开迅雷',click(){unsafeClicks++}},
         {title:code+'0.mp4 LTX',innerText:'复制 ED2K',click(){unsafeClicks++}},
-        {title:type==='copygeneric'?'':type==='copyed'?code+'.mp4 LTX':code+'-LTX',innerText:type==='copyed'?'复制':type.endsWith('ed')?'复制 ED2K':'复制 磁力',
+        {title:type==='copygeneric'?'':type==='copyed'?remote+'-LTX.mp4':code+'-LTX',innerText:type==='copyed'?'复制':type.endsWith('ed')?'复制 ED2K':'复制 磁力',
         click:()=>type==='copyfallbacked'?copyListener({preventDefault(){prevented=true}}):clipboard.writeText(type==='copyed'?rawEd:row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'||type==='ed'||type.startsWith('copy')?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){closed++}};
   };
@@ -326,6 +327,7 @@ async function run(type){
     assert.match(ltx.textContent,/ED2K/);
     assert.equal(active().length,1);
     assert.equal(calls.at(-1).body.ed2k,ed);
+    if(ene)assert.equal(calls.at(-1).body.code,ene);
     assert.equal(calls.at(-1).body.src,'LTX');
     assert.equal(launched,'');assert.equal(prompts.length,0);
     assert.equal(calls.length,beforeLookup+1);
@@ -508,6 +510,7 @@ async function testLinkHelpers(){
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
   for(const name of ['label','truncated','suffix','wrong'])await probe(name,'SNOS-334');
   await probe('escaped','HMN-707');for(const k of ['keyword','real200','header'])await probe(k,'HMN-707');
+  await run('ed','ENE-015');await run('copyed','ENE-022');
   for(const k of ['under','page','pageempty','pagestale','wish','wishOnly','wishAndTag','absent','late','changed','503','ed','copyed','copyfallbacked','hit','missing','different','404','blocked','wrong','timeout','unavailable','copyauto','copygeneric','copywrong','existing'])await run(k);
 })();
 

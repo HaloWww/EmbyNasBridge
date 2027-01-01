@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.28
+// @version      0.7.29
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -44,12 +44,17 @@ function ed2k(raw,match){
   }catch{return}
 }
 function codeMatch(code){
+  // Only this catalog uses 550ENE for JavDB's ENE series.
+  if(/^(?:550)?ENE-\d{3}$/.test(code))
+    return new RegExp('(^|[^A-Z0-9])(?:550)?ENE[-_. ]*0*'+code.slice(-3).replace(/^0+(?=\d)/,'')+'(?![A-Z0-9])','i');
   const fc2=/^FC2-(?:PPV-)?(\d{5,9})$/.exec(code);
   const serial=/^([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})$/.exec(code);
   const pattern=fc2?'FC2[-_. ]*(?:PPV[-_. ]*)?'+fc2[1]:
     serial?serial[1]+'[-_. ]*0*'+serial[2].replace(/^0+(?=\d)/,''):code.replace(/-/g,'[-_. ]*');
   return new RegExp('(^|[^A-Z0-9])'+pattern+'(?![A-Z0-9])','i');
 }
+function ltxCode(code){return String(code).replace(/^ENE-(\d{3})$/,'550ENE-$1')}
+function bridgeCode(code){return String(code).replace(/^550ENE-(\d{3})$/,'ENE-$1')}
 function magnetId(raw,match,label){
   if(!/^magnet:\?/i.test(raw))return;
   const params=new URL(raw).searchParams;
@@ -386,7 +391,7 @@ function ltxSubtitle(root,code,item){
     if(!/^[a-z0-9_.@~() \[\]-]+$/i.test(stem)||stem.includes('..'))continue;
     stem=stem.replace(/^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)/i,'')
       .replace(/(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$/i,'');
-    if(id(stem)===id(code))return value;
+    if(id(stem)===id(code)||(/^550ENE-[0-9]{3}$/.test(code)&&id(stem)===id(bridgeCode(code))))return value;
   }
 }
 function pageInfo(root,code,source,record=null,linkedData){
@@ -493,7 +498,8 @@ function withPageInfo(p,ltxMeta,code){
       verified?.expires>Date.now()?verified.hit:null,{metadata:ltxMeta},
       onLtx&&pageCode()===code?{metadata:pageInfo(document,code,'ltx')}:null];
     let ltx;
-    for(const hit of sources)if(hit?.metadata?.code===code)ltx={...ltx,...hit.metadata};
+    for(const hit of sources)if(hit?.metadata?.code===code||hit?.metadata?.code===ltxCode(code))
+      ltx={...ltx,...hit.metadata,code:bridgeCode(code)};
     if(ltx?.subtitle){p.subtitle=ltx.subtitle;delete ltx.subtitle}
     if(!ltx&&!javdb)return;
     const info={ltx,javdb};
@@ -622,6 +628,7 @@ function moviePage(code,probe=false){
 }
 let discovery;
 async function directLookup(code,probe=false){
+  code=ltxCode(code);
   // A recent status GET can also supply the first step of a user-initiated lookup.
   const recent=!probe&&discovery?.code===code&&discovery.state==='available'&&discovery.expires>Date.now();
   const hit=recent?discovery.hit:await moviePage(code,probe);
@@ -659,6 +666,7 @@ async function probeOnly(value){
 // A request is scoped to a single code, one fresh id and a short lifetime.
 // Never navigate or close a tab the user already had open.
 async function pageLookup(code,open){
+  code=ltxCode(code);
   if(!open&&typeof GM_addValueChangeListener!=='function')return null;
   const id=crypto.randomUUID(),key='lookup:'+id;
   const expires=Date.now()+(open?18000:12000);
@@ -773,9 +781,9 @@ function availability(){
 function checkUnmarked(){
   // One GET per page check. No tab, clipboard, follow-up API or download here.
   if(discovery)return discovery.ready;
-  const entry={code,state:'checking'};
+  const entry={code:ltxCode(code),state:'checking'};
   discovery=entry;
-  entry.ready=moviePage(code).catch(()=>({error:'LTXLib 直连失败'})).then(hit=>{
+  entry.ready=moviePage(entry.code).catch(()=>({error:'LTXLib 直连失败'})).then(hit=>{
     entry.hit=hit;
     entry.state=hit.rows?.length||hit.listed?'available':hit.missing?'unavailable':'unknown';
     entry.expires=Date.now()+(entry.state==='unknown'?15000:60000);
@@ -904,10 +912,10 @@ async function trackSubmission(button,h,server,prefix='',restored=false){
     if(t.error||t.detail?.startsWith('错误'))return;
   }
 }
-const taskCode=s=>String(s||'').replace(/_/g,'-').replace(/^FC2-PPV-(\d{5,9})$/,'FC2-$1');
+const taskCode=s=>bridgeCode(s||'').replace(/_/g,'-').replace(/^FC2-PPV-(\d{5,9})$/,'FC2-$1');
 async function activeTask(server){
   // Earlier bridges ignore the code filter and return their latest 100 rows.
-  const rows=await api('/tasks',{code},server);
+  const rows=await api('/tasks',{code:bridgeCode(code)},server);
   if(!Array.isArray(rows))throw Error('NAS 任务列表无效');
   const t=rows.find(t=>taskCode(t.code)===taskCode(code)&&t.h&&t.phase&&
     !['done','cancelled','skipped'].includes(t.phase));
@@ -999,6 +1007,7 @@ async function send(event,button,src,item){
     if(!p.ed2k&&!p.magnet)throw Error('链接未通过核对，请重新检查');
     if(p.ed2k)p.sizeBytes=Number(p.ed2k.split('|')[3]);
     else if(item.row)p.sizeBytes=rowSize(item.row);
+    p.code=bridgeCode(code);
     p.origin=location.origin+location.pathname;
     const swap=switching;
     if(swap){
@@ -1163,7 +1172,7 @@ async function inspect(force=false){
     watch=new MutationObserver(render);
     watch.observe(panel,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['href','class']});
   }
-  const status=api('/status',{code,refresh:force},server).then(r=>{
+  const status=api('/status',{code:bridgeCode(code),refresh:force},server).then(r=>{
     if(current())library.textContent='Emby：'+(r.count?r.versions.join(' + '):r.ltx?'LTX 已写入，待索引':'未入库');
     return r;
   }).catch(e=>{if(current())library.textContent='Emby：'+e.message;return null});

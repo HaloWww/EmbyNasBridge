@@ -108,6 +108,17 @@ class PageTest(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
             bridge.Bridge.check_previous(b.db,CODE,old)
 
+    def test_ene_alias_scope(self):
+        for code in ['ENE-015','ENE-022']:
+            name='550'+code+'-LTX.mp4'
+            item=dict(code=code,src='LTX',ed2k='ed2k://|file|'+name+'|12345|'+'b'*32+'|/')
+            self.assertEqual(bridge.Bridge.download_link(item)[0],code)
+            self.b.check_title(item,bridge.Path(name))
+            self.assertTrue(bridge.ltx_subtitle('https://subtitlecat.com/subs/123/550'+code+'-zh-CN.srt',code))
+            for wrong in ['551'+code+'.mp4','550ENE-019.mp4','550'+code+'0.mp4']:
+                with self.assertRaises(bridge.Stop):bridge.Bridge.download_link(dict(item,ed2k=item['ed2k'].replace(name,wrong)))
+                with self.assertRaises(bridge.Stop):self.b.check_title(item,bridge.Path(wrong))
+
     def test_manual_version_change_without_origin(self):
         b=self.b
         old=b.enqueue(dict(self.payload,src='JavDB'))['h']

@@ -150,6 +150,7 @@ def resource_pattern(code):
     # Keep calendar IDs, FC2 and compound identifiers exact.
     if re.fullmatch(r'FC2-\d{5,9}',code):return r'FC2[-_. ]*(?:PPV[-_. ]*)?'+code[4:]
     m=re.fullmatch(r'([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})',code)
+    if re.fullmatch(r'ENE-\d{3}',code):return r'(?:550)?ENE[-_. ]*0*'+(code[4:].lstrip('0') or '0')
     if m:return m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
     return r'[-_. ]*'.join(code.split('-'))
 
@@ -162,7 +163,7 @@ def ltx_subtitle(url,code):
     if not re.fullmatch(r'[a-z0-9_.@~() \[\]-]+',stem) or '..' in stem:return None
     stem=re.sub(r'^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)','',stem)
     stem=re.sub(r'(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$','',stem)
-    if key(stem)!=key(code):return None
+    if key(stem)!=key(code) and not (re.fullmatch(r'ENE-\d{3}',code) and key(stem)=='550'+key(code)):return None
     return {'zh-cn':'zh-Hans','zh-tw':'zh-Hant','zh-hans':'zh-Hans','zh-hant':'zh-Hant'}.get(m[2].lower(),m[2].lower())
 
 def fetch_srt(url,code):
@@ -211,7 +212,7 @@ def clean_page(raw,code):
         title=text(item.get('title'),480)
         prefix=re.match(r'^([A-Za-z0-9]{2,18}-(?:PPV-)?\d{2,9})\b',title,re.I)
         if prefix:
-            if code_of(prefix[1].upper())!=code:continue
+            if code_of(prefix[1].upper())!=code and not (src=='ltx' and re.fullmatch(r'ENE-\d{3}',code) and prefix[1].upper()=='550'+code):continue
             title=title[prefix.end():].lstrip(' -:|')
         if title and not re.fullmatch(r'JavDB|LTX(?:Lib)?|加载中|影片详情|资源详情|破解版',title,re.I):info['title']=title
         for k in ('plot','director','maker','label','series'):
