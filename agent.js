@@ -375,6 +375,20 @@ async function deleteClaim(p,slot,path){
   localStorage.setItem(slot,'removed:'+p.token);
   return ack('deleted');
 }
+async function previousDownload(p,path){
+  for(const nonce of p.previousClaims||[]){
+    const id=localStorage.getItem('claim-'+nonce);
+    if(id==='pending')return true;
+    if(!id||!/^\d{1,24}$/.test(id))continue;
+    let d;
+    try{d=await xunlei.tasks.detail({id})}
+    catch(e){if(errorIs(e,/\b(?:task_)?not_found\b/i))continue;throw e}
+    if(!d||String(d.id)!==id||!d.meta?.opts?.path)throw Error('Cannot verify previous claim');
+    if(inTaskFolder(d.meta.opts.path,path,!p.ed2k)&&
+       !(d.status==='error'&&d.progress?.downloaded===0))return true;
+  }
+  return false;
+}
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
   const slot='claim-'+p.nonce;
@@ -416,6 +430,13 @@ async function job(p){
     if(!id){
       const expected=p.ed2k&&ed2kFile(p.ed2k);
       if(p.ed2k&&!expected)return api({...p,op:'error',reason:'files'});
+      if(p.createOnce){
+        if(await previousDownload(p,path))return api({...p,op:'error',reason:'duplicate'});
+        if(localStorage.getItem(slot))return;
+        const permit=await api({op:'createCheck',h:p.h,nonce:p.nonce});
+        if(permit.residue)return api({...p,op:'error',reason:'duplicate'});
+        if(!permit.allowed||localStorage.getItem(slot))return;
+      }
       localStorage.setItem(slot,'pending');
       let t;
       try{
@@ -433,6 +454,10 @@ async function job(p){
       id=String(t?.id);
       if(!/^[0-9]{1,24}$/.test(id))return api({...p,op:'error',reason:'pending'});
       localStorage.setItem(slot,id);
+    }
+    if(id==='pending'&&p.createOnce){
+      await api({op:'createCheck',h:p.h,nonce:p.nonce});
+      return;
     }
     if(!/^[0-9]{1,24}$/.test(id))return api({...p,op:'error',reason:'pending'});
     p.tid=String(id);
@@ -618,7 +643,7 @@ function maybeAuditFailures(jobs){
 const running=new Map();
 let stablePolls=0,lastQueue='';
 async function tick(){
-  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true,deleteV1:true,switchDelete:true});
+  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true,deleteV1:true,switchDelete:true,createV1:true});
   const jobs=p.jobs||(p.h?[p]:[]);
   if(p.failureAudit===true)maybeAuditFailures(jobs);
   if(progressAck.size){

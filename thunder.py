@@ -174,6 +174,7 @@ class Thunder:
         # A poll response may be lost after Thunder creates the download. Never
         # lend a slot that this server has already offered, even after restart.
         app.db.execute("CREATE TABLE IF NOT EXISTS thunder_offers(h TEXT,nonce TEXT,PRIMARY KEY(h,nonce))")
+        app.db.execute('CREATE TABLE IF NOT EXISTS thunder_creations(h TEXT PRIMARY KEY,nonce TEXT,stamp INTEGER)')
         self.hold_time=None
         self.worker_signal=threading.Event()
         self.agent_signal=threading.Event()
@@ -767,6 +768,29 @@ class Thunder:
             return dict(checkSlow='requeue-v2')
         return {}
 
+    def creation_clear(self,h):
+        # Only a failed magnet retry may reuse its torrent metadata.
+        db=self.app.db
+        if self.cleared_folder(h):return True
+        if not db.execute("SELECT 1 FROM thunder_retired_claims WHERE h=? AND reason='requeue-magnet'",(h,)).fetchone():return False
+        return self.magnet_metadata_only(h)
+
+    def create_once(self,h,row):
+        db=self.app.db
+        nonce=row['nonce']
+        require(self.share and not row['tid'] and not row['files'] and
+                db.execute('SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(h,nonce)).fetchone())
+        old=db.execute('SELECT nonce,stamp FROM thunder_creations WHERE h=?',(h,)).fetchone()
+        if old and old[0]==nonce:
+            # Another window may still be creating. Never retry an ambiguous create.
+            if time.time()-old[1]>60 and not row['detail'].startswith('创建结果未确认'):
+                db.execute("UPDATE thunder_jobs SET detail='创建结果未确认，请核对迅雷任务，已阻止重复下载' WHERE h=?",(h,))
+            return {}
+        if not self.creation_clear(h):
+            return dict(residue=True)
+        db.execute("INSERT OR REPLACE INTO thunder_creations VALUES(?,?,?)",(h,nonce,int(time.time())))
+        return dict(allowed=True)
+
     def cleared_folder(self,h):
         # Only look at directory entries. An unavailable share, unexpected file
         # or symlink must never be interpreted as permission to reuse the path.
@@ -1334,6 +1358,24 @@ class Thunder:
             folder.rmdir()
         return 'done'
 
+    def magnet_metadata_only(self,h):
+        def fail(exc):raise exc
+        try:
+            folder=self.local_root()/h
+            if not folder.is_dir() or folder.resolve()!=folder:return False
+            torrent=False
+            for parent,dirs,files in os.walk(folder,onerror=fail):
+                if any((Path(parent)/d).is_symlink() for d in dirs):return False
+                for name in files:
+                    path=Path(parent)/name
+                    st=path.lstat()
+                    if not stat.S_ISREG(st.st_mode):return False
+                    if name.lower()==h+'.torrent':torrent=True
+                    elif path.suffix.lower()!='.txt' or st.st_size>4096:return False
+            if not torrent:return False
+        except (OSError,ValueError,RuntimeError):return False
+        return True
+
     def requeue_empty_magnet(self,h):
         # An ordinary retry just polls the same failed Thunder ID. Reissue
         # only when both the receipt and the dedicated SMB folder are empty
@@ -1351,21 +1393,7 @@ class Thunder:
             (h,'错误：迅雷报告磁力下载失败，请检查迅雷中的任务详情',
              '错误：未找到唯一可回传的完整主视频，请检查文件列表')).fetchone()
         if not failed:return False
-        def fail(exc):raise exc
-        try:
-            folder=self.local_root()/h
-            if not folder.is_dir() or folder.resolve()!=folder:return False
-            torrent=False
-            for parent,dirs,files in os.walk(folder,onerror=fail):
-                if any((Path(parent)/d).is_symlink() for d in dirs):return False
-                for name in files:
-                    path=Path(parent)/name
-                    st=path.lstat()
-                    if not stat.S_ISREG(st.st_mode):return False
-                    if name.lower()==h+'.torrent':torrent=True
-                    elif path.suffix.lower()!='.txt' or st.st_size>4096:return False
-            if not torrent:return False
-        except (OSError,ValueError,RuntimeError):return False
+        if not self.magnet_metadata_only(h):return False
         db.execute('SAVEPOINT empty_magnet')
         try:
             self.remember_retired(db,h,'requeue-magnet')
@@ -1760,6 +1788,10 @@ class Thunder:
                         continue
                     if row['h'] not in self.holds:continue
                 if self.share and not row['tid']:
+                    if p.get('createV1') is not True:
+                        if row['detail']!='等待支持防重复创建的迅雷助手上线':
+                            db.execute("UPDATE thunder_jobs SET detail='等待支持防重复创建的迅雷助手上线' WHERE h=?",(row['h'],))
+                        continue
                     h=row['h']
                     require(re.fullmatch('[0-9a-f]{40}',h))
                     try:
@@ -1781,6 +1813,10 @@ class Thunder:
                             db.execute("UPDATE thunder_jobs SET detail='下载目录不可用，请检查共享路径和权限' WHERE h=?",(h,))
                         continue
                 job=dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri'])
+                if self.share and not row['tid']:
+                    job['createOnce']=True
+                    job['previousClaims']=[x[0] for x in db.execute(
+                        'SELECT nonce FROM thunder_offers WHERE h=? AND nonce<>? ORDER BY rowid DESC',(h,row['nonce']))]
                 if self.share and not row['uri']:job['probeClips']=True
                 jobs.append(job)
             if many and p.get('deleteV1') is True:
@@ -1819,6 +1855,7 @@ class Thunder:
         require(not db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone())
         if self.share and row['files'] and p['op'] in ('progress','error','finish'):
             return dict(turn=False)
+        if p['op']=='createCheck':return self.create_once(h,row)
         if p['op']=='yieldPermit':return self.authorize_yield(p,now)
         if p['op']!='progress':
             self.samples.pop(h,None)
@@ -1831,7 +1868,11 @@ class Thunder:
             known=type(received)==int and 0<=received<2**50
             if known and received:
                 db.execute('UPDATE thunder_space SET received=? WHERE h=? AND received<?',(received,h,received))
-            messages={'ed2k':'迅雷报告 ED2K 下载失败，请检查迅雷中的任务详情',
+            if reason=='storage' and not row['tid']:
+                # Explicit SDK rejection only. A timeout does not release the permit.
+                db.execute('DELETE FROM thunder_creations WHERE h=? AND nonce=?',(h,row['nonce']))
+            messages={'duplicate':'同一下载目录已有任务或文件，已阻止重复创建，请核对迅雷',
+                      'ed2k':'迅雷报告 ED2K 下载失败，请检查迅雷中的任务详情',
                       'multipart':'检测到分卷正片，不能只传最大文件，已保留全部下载',
                       'torrent':'迅雷报告磁力下载失败，请检查迅雷中的任务详情',
                       'missing':'迅雷任务已不存在或编号已变化，请核对原任务',

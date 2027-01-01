@@ -58,7 +58,7 @@ class SlowQueue(unittest.TestCase):
         small=self.keys[-1]
         self.db.execute("UPDATE thunder_space SET estimate=4096 WHERE h=?",(small,))
         self.t.local_free=lambda:self.t.hold_size(4096)
-        poll=lambda:self.t.dispatch(dict(op='poll',many=True),None)['jobs']
+        poll=lambda:self.t.dispatch(dict(op='poll',many=True,createV1=True),None)['jobs']
         self.assertEqual(poll(),[])
         self.cycle()
         self.assertEqual(self.t.slot_count(),5)

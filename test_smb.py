@@ -55,7 +55,7 @@ class SharedDiskTests(unittest.TestCase):
         self.assertTrue((folder/(self.h+'.torrent')).exists())
 
     def poll(self):
-        return self.t.dispatch(dict(op='poll',many=True),None)['jobs']
+        return self.t.dispatch(dict(op='poll',many=True,createV1=True),None)['jobs']
 
     def finish(self,job):
         job=dict(job,tid=str(int(job['h'][0],16)+1))
@@ -163,6 +163,34 @@ class SharedDiskTests(unittest.TestCase):
         again,=self.poll()
         self.assertEqual(again['nonce'],first['nonce'])
         self.assertFalse(hold.exists())
+
+    def test_creation_guard_survives_restart_and_rejects_old_agent(self):
+        self.assertFalse(self.t.dispatch(dict(op='poll',many=True),None)['jobs'])
+        job,=self.poll()
+        self.assertTrue(job['createOnce'])
+        check=dict(job,op='createCheck')
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+        self.assertFalse(self.t.dispatch(check,None))
+        self.t=thunder.Thunder(self.app,self.cfg)
+        self.assertFalse(self.t.dispatch(check,None))
+        self.t.dispatch(dict(job,op='progress',tid='77',pct=0),None)
+        with self.assertRaises(ValueError):self.t.dispatch(check,None)
+        self.assertEqual(self.poll()[0]['tid'],'77')
+
+    def test_prior_claim_and_download_residue(self):
+        db=self.app.db
+        db.execute('INSERT INTO thunder_offers VALUES(?,?)',(self.h,'c'*32))
+        job,=self.poll()
+        self.assertEqual(job['previousClaims'],['c'*32])
+        file=self.share/self.h/'sample.mp4.emule.xltd'
+        file.write_bytes(b'keep')
+        check=dict(job,op='createCheck')
+        self.assertTrue(self.t.dispatch(check,None)['residue'])
+        self.assertEqual(file.read_bytes(),b'keep')
+        file.unlink()
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+        self.t.dispatch(dict(job,op='error',reason='storage'),None)
+        self.assertFalse(db.execute('SELECT 1 FROM thunder_creations').fetchone())
 
     def test_accepted_is_not_running(self):
         job,=self.poll()
