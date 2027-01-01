@@ -1054,6 +1054,8 @@ class Bridge:
                     db.execute('ROLLBACK TO switch_link')
                     db.execute('RELEASE switch_link')
                     raise
+                if t['phase']=='waiting' and not t['error']:
+                    self.thunder.switch_priority=(h,time.monotonic()+90)
                 self.thunder.samples.pop(old,None)
                 self.progress.pop(old,None)
                 self.thunder.local_dirty=True
@@ -2851,7 +2853,7 @@ class API(BaseHTTPRequestHandler):
                 if result.get('phase')=='queued':
                     result['replaceTid']=''
                     app.wake.set()
-                print('bridge /add', 'ed2k' if p.get('ed2k') else 'magnet',
+                if not result.get('pausing'):print('bridge /add', 'ed2k' if p.get('ed2k') else 'magnet',
                       str(result.get('h',''))[:10],result.get('phase','conflict'),flush=True)
             elif self.path in ('/cancel','/settings/cancel'):
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后取消')

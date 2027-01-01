@@ -24,7 +24,12 @@ function Get-BridgeTaskNames($Folder,$Code) {
    if($name -match $pattern -and ($f.PSIsContainer -or $name -match '(?i)\.(mp4|mkv|avi|wmv|ts|m4v|mov|webm)$')){$name}
  }
 }
+function Test-BridgeDownloadMenu([string]$Label) {
+ return $Label -match '^下载(?:\s*[0-9]+\+?)?$'
+}
 if($SelfTest){
+ foreach($label in '下载','下载17','下载 99+'){if(!(Test-BridgeDownloadMenu $label)){throw 'Missing download counter'}}
+ foreach($label in '下载中','下载管理','下载17其他','任务下载'){if(Test-BridgeDownloadMenu $label){throw 'Ambiguous download label'}}
  $cases=@(
    @('pause','running',$false,'invokePause'),@('pause','paused',$false,'refused'),
    @('pause','unknown',$false,'refused'),@('pause','running',$true,'refused'),
@@ -90,8 +95,8 @@ function Find-BridgeRow($Window,$Name,[switch]$Scroll) {
  }
 }
 function Select-BridgeDownloads($Window){
- $filter=[System.Windows.Automation.PropertyCondition]::new($el::NameProperty,'下载')
- $menus=@($Window.FindAll($scope::Descendants,$filter)|Where-Object{$_.Current.ClassName -eq 'app-menu-body-item'})
+ $filter=[System.Windows.Automation.PropertyCondition]::new($el::ClassNameProperty,'app-menu-body-item')
+ $menus=@($Window.FindAll($scope::Descendants,$filter)|Where-Object{Test-BridgeDownloadMenu $_.Current.Name})
  if($menus.Count -ne 1){return}
  foreach($n in $menus[0].FindAll($scope::Descendants,[Windows.Automation.Condition]::TrueCondition)){
    $invoke=$null
@@ -133,7 +138,12 @@ function Get-BridgeBinding($Name,[switch]$Navigate) {
      if(!$title){
        # Hover only. Geometry can associate a tooltip with a UIA button,
        # but can never authorize a click or substitute for a named action.
-       $point=$b.GetClickablePoint()
+       # Chromium's accessibility provider can expose InvokePattern and
+       # bounds but no clickable point. Hover only within this exact row.
+       $bounds=$row.Current.BoundingRectangle
+       if($rect.IsEmpty -or $rect.Width -lt 8 -or $rect.Height -lt 8 -or
+          !$bounds.Contains($rect) -or !$window.Current.BoundingRectangle.Contains($rect)){continue}
+       $point=[Drawing.Point]::new([int]($rect.Left+$rect.Width/2),[int]($rect.Top+$rect.Height/2))
        $hover=[Drawing.Point]::new([int]$point.X,[int]$point.Y)
        [Windows.Forms.Cursor]::Position=$hover
        for($i=0;$i -lt 10;$i++){

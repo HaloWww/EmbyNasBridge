@@ -89,7 +89,10 @@ class PageTest(unittest.TestCase):
         self.assertEqual(cmd['action'],'pause')
         self.assertTrue(t.control(dict(cmd,result='check'),now)['proceed'])
         self.assertTrue(t.control(dict(cmd,result='paused'),now)['accepted'])
+        self.assertEqual(t.slot_count(),1)
+        self.assertEqual(t.admissions(1),(1,None,False))
         new=b.enqueue(dict(request,checking=True))['h']
+        self.assertEqual(t.admissions(1),(0,new,False))
         self.assertEqual(b.db.execute("SELECT received FROM thunder_space WHERE h=?",(old,)).fetchone()[0],12345)
         self.assertEqual(b.db.execute("SELECT phase FROM tasks WHERE h=?",(old,)).fetchone()[0],'cancelled')
         self.assertEqual(b.load_page(old,CODE),b.load_page(new,CODE))
