@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.27
+// @version      0.7.28
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -1003,24 +1003,23 @@ async function send(event,button,src,item){
     const swap=switching;
     if(swap){
       if(swap.server!==server||src!==swap.src)throw Error('请选择和原任务相同的版本');
-      if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+resourceTotal(swap.size,swap.kind)+' · '+swap.h.slice(0,10)+'\n新资源 '+resourceTotal(p.sizeBytes,p.ed2k?'exact':'page')+'\n原任务会暂停并保留文件，新链接需重新下载。')||!current())return;
-      p.replace=swap.h;p.replaceTid=swap.tid;
+      if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+resourceTotal(swap.size,swap.kind)+' · '+swap.h.slice(0,10)+'\n新资源 '+resourceTotal(p.sizeBytes,p.ed2k?'exact':'page')+(swap.tid?'\n确认后删除旧迅雷任务和已下载的文件，新链接从头下载。':'\n直接替换排队链接，保留原排队位置。'))||!current())return;
+      p.replace=swap.h;p.replaceTid=swap.tid;p.discardOld=!!swap.tid;
     }
     withPageInfo(p,item.metadata,code);
     let submitted=Date.now();
     attempted=true;
-    let r,checking=false;
+    let r;
     for(let tries=0;;tries++){
       try{
-        r=await api('/add',checking?{...p,checking:true}:p,server);
-        if(!swap||!r.pausing)break;
-        checking=true;
-        button.textContent='等待迅雷确认暂停…';
+        r=await api('/add',p,server);
+        if(r.pausing)throw Error('NAS 版本过旧，请先更新中转服务');
+        break;
       }catch(err){
         if(!swap||!err.switchBusy)throw err;
         button.textContent='NAS 正忙，等待换链…';
       }
-      if(tries>=59||Date.now()-submitted>90000)throw Error('换链等待超时，请核对原任务');
+      if(tries>=3||Date.now()-submitted>8000)throw Error('换链等待超时，请核对原任务');
       await new Promise(resolve=>setTimeout(resolve,1000));
       if(!current()||server!==target||switching!==swap)return;
     }
@@ -1059,7 +1058,7 @@ async function send(event,button,src,item){
         const accepted=await activeTask(server);
         if(accepted&&bar.isConnected&&pageCode()===code&&server===target){
           if(switching&&accepted.h===switching.h){
-            alert(e.message+'。未确认换链，请核对旧任务是否已暂停。');
+            alert(e.message+'。换链未完成，原链接仍在任务列表中。');
           }
           showTask(accepted,server,button,true);return;
         }

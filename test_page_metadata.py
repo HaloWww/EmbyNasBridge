@@ -83,16 +83,23 @@ class PageTest(unittest.TestCase):
         request=dict(self.payload,replace=old,replaceTid='42',magnet='magnet:?xt=urn:btih:'+'2'*40,page=None)
         for patch in (dict(src='JavDB'),dict(replaceTid='41'),dict(magnet=self.payload['magnet'])):
             with self.assertRaises(bridge.Stop):b.enqueue(dict(request,**patch))
-        self.assertTrue(b.enqueue(request)['pausing'])
-        self.assertTrue(b.enqueue(dict(request,checking=True))['pausing'])
-        cmd=t.control({},now)
-        self.assertEqual(cmd['action'],'pause')
-        self.assertTrue(t.control(dict(cmd,result='check'),now)['proceed'])
-        self.assertTrue(t.control(dict(cmd,result='paused'),now)['accepted'])
+        with self.assertRaises(bridge.Stop):b.enqueue(request)
+        t.switch_agent=now
+        with self.assertRaises(bridge.Stop):b.enqueue(request)
+        request.update(discardOld=True)
+        with b.apply_lock:
+            new=b.enqueue(request)['h']
         self.assertEqual(t.slot_count(),1)
-        self.assertEqual(t.admissions(1),(1,None,False))
-        new=b.enqueue(dict(request,checking=True))['h']
-        self.assertEqual(t.admissions(1),(0,new,False))
+        self.assertFalse(b.db.execute('SELECT 1 FROM thunder_pauses').fetchone())
+        self.assertEqual(t.row(new)['tid'],'')
+        self.assertFalse(any(j.get('action')=='deleteV1' for j in t.dispatch(dict(op='poll',many=True,deleteV1=True),None)['jobs']))
+        jobs=t.dispatch(dict(op='poll',many=True,deleteV1=True,switchDelete=True),None)['jobs']
+        claim=next(j for j in jobs if j.get('action')=='deleteV1')
+        self.assertEqual((claim['historical'],claim['tid'],claim['h']),(2,'42',old))
+        self.assertFalse(t.dispatch(dict(claim,op='deleteCheck'),None))
+        self.assertTrue(t.dispatch(dict(claim,op='deleteCheck',switchDelete=True),None)['allowed'])
+        b.db.execute("UPDATE thunder_jobs SET ready=1 WHERE h=?",(old,))
+        self.assertFalse(t.dispatch(dict(claim,op='deleteCheck',switchDelete=True),None))
         self.assertEqual(b.db.execute("SELECT received FROM thunder_space WHERE h=?",(old,)).fetchone()[0],12345)
         self.assertEqual(b.db.execute("SELECT phase FROM tasks WHERE h=?",(old,)).fetchone()[0],'cancelled')
         self.assertEqual(b.load_page(old,CODE),b.load_page(new,CODE))
@@ -101,23 +108,32 @@ class PageTest(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
             bridge.Bridge.check_previous(b.db,CODE,old)
 
-    def test_link_switch_with_other_parked_download(self):
-        import time
+    def test_switch_queued_or_not_yet_offered(self):
+        b=self.b
+        old=self.submit()['h']
+        position=b.db.execute('SELECT rowid FROM tasks WHERE h=?',(old,)).fetchone()[0]
+        req=dict(self.payload,replace=old,replaceTid='',magnet='magnet:?xt=urn:btih:'+'2'*40,
+                 origin='https://javdb.com/v/Ab_123')
+        with b.apply_lock:result=b.enqueue(req)
+        self.assertEqual(result['phase'],'queued')
+        self.assertEqual(b.db.execute('SELECT rowid FROM tasks WHERE h=?',(result['h'],)).fetchone()[0],position)
+        b.db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(result['h'],))
+        req.update(replace=result['h'],magnet='magnet:?xt=urn:btih:'+'3'*40)
+        self.assertEqual(b.enqueue(req)['phase'],'waiting')
+        self.assertFalse(b.db.execute('SELECT 1 FROM thunder_deletions').fetchone())
+
+    def test_switch_refuses_unconfirmed_offer_or_completed(self):
         b=self.b
         old=self.submit()['h']
         b.db.execute("UPDATE tasks SET phase='waiting'")
-        b.db.execute("UPDATE thunder_jobs SET tid='42'")
-        b.thunder.last=b.thunder.control_seen=time.monotonic()
-        request=dict(self.payload,replace=old,replaceTid='42',magnet='magnet:?xt=urn:btih:'+'2'*40,
-                     origin='https://javdb.com/v/Ab_123')
-        b.db.execute("INSERT INTO thunder_pauses(h,nonce,tid,state,stamp) VALUES('other','n','43','paused',1)")
-        with self.assertRaisesRegex(bridge.Stop,'正在核对其他暂停操作'):b.enqueue(request)
-        b.thunder.multi_pause=True
-        b.db.execute("UPDATE thunder_pauses SET state='resume'")
-        with self.assertRaisesRegex(bridge.Stop,'正在核对其他暂停操作'):b.enqueue(request)
-        b.db.execute("UPDATE thunder_pauses SET state='paused'")
-        self.assertTrue(b.enqueue(request)['pausing'])
-        self.assertEqual(b.db.execute("SELECT state FROM thunder_pauses WHERE h='other'").fetchone()[0],'paused')
+        b.db.execute('INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs')
+        req=dict(self.payload,replace=old,replaceTid='',magnet='magnet:?xt=urn:btih:'+'2'*40,
+                 origin='https://javdb.com/v/Ab_123',discardOld=True)
+        with self.assertRaises(bridge.Stop):b.enqueue(req)
+        b.db.execute('DELETE FROM thunder_offers')
+        b.db.execute('UPDATE thunder_jobs SET ready=1')
+        with self.assertRaises(bridge.Stop):b.enqueue(req)
+        self.assertFalse(b.db.execute('SELECT 1 FROM thunder_deletions').fetchone())
 
     def test_delete_is_bound_to_failed_claim(self):
         b=self.b

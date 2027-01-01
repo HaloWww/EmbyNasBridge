@@ -217,7 +217,7 @@ class Thunder:
         self.next_rank=0
         self.slow_client=None
         self.control_seen=None
-        self.switch_priority=None
+        self.switch_agent=None
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_deletions(
             h TEXT,nonce TEXT,tid TEXT,code TEXT,ed2k INTEGER,historical INTEGER,token TEXT UNIQUE,
             state TEXT,stamp INTEGER,PRIMARY KEY(h,nonce,tid))""")
@@ -517,11 +517,6 @@ class Thunder:
         with self.lock:
             db=self.app.db
             active=self.slot_count()
-            if self.switch_priority:
-                h,deadline=self.switch_priority
-                if time.monotonic()>=deadline or not db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='queued' AND error=''",(h,)).fetchone():
-                    self.switch_priority=None
-                elif active<limit:return active,h,False
             parked=db.execute("""SELECT p.*,t.phase,t.error FROM thunder_pauses p
                 LEFT JOIN tasks t ON t.h=p.replacement WHERE p.state!='manual'
                 ORDER BY p.state!='paused' DESC,(t.phase='queued' AND t.error='') DESC,p.stamp,p.rowid LIMIT 1""").fetchone()
@@ -894,6 +889,17 @@ class Thunder:
         require(r)
         if p['op']=='deleteCheck':
             if r['state']!='pending':return {}
+            if r['historical']==2:
+                # A switch only authorizes the exact retired download.
+                if p.get('switchDelete') is not True:return {}
+                if not db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+                    JOIN thunder_link_history l ON l.h=t.h AND l.code=t.code
+                    JOIN thunder_space b ON b.h=t.h JOIN thunder_source s ON s.h=t.h
+                    WHERE j.h=? AND j.nonce=? AND j.tid=? AND t.phase='cancelled'
+                    AND j.files='' AND j.ready=0 AND b.finished=0 AND s.authorized=0 AND s.ack=0
+                    AND NOT EXISTS(SELECT 1 FROM thunder_parts WHERE h=t.h)
+                    AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=t.h)""",
+                    (r['h'],r['nonce'],r['tid'])).fetchone():return {}
             conflict=db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
                 WHERE (j.h=? OR j.tid=?) AND (t.phase!='cancelled' OR j.h!=? OR ?=0)""",
                 (r['h'],r['tid'],r['h'],r['historical'])).fetchone()
@@ -901,7 +907,7 @@ class Thunder:
             if self.share:
                 folder=self.local_root()/r['h']
                 if folder.is_symlink() or folder.resolve()!=folder:return {}
-                if r['historical'] and not self.cleared_folder(r['h']):return {}
+                if r['historical']==1 and not self.cleared_folder(r['h']):return {}
                 if folder.exists():
                     def fail(exc):raise exc
                     for root,dirs,files in os.walk(folder,onerror=fail):
@@ -1021,15 +1027,19 @@ class Thunder:
     def row(self,h):
         return self.app.db.execute('SELECT * FROM thunder_jobs WHERE h=?',(h,)).fetchone()
 
-    def assign(self,h,ed=None,estimate=0):
+    def switch_agent_online(self):
+        return self.switch_agent is not None and time.monotonic()-self.switch_agent<30
+
+    def assign(self,h,ed=None,estimate=0,*,db=None):
+        if db is None:db=self.app.db
         # Called only for freshly enqueued magnets, never during retries or recovery.
         require(bool(self.key))
         if ed:estimate=int(ed.split('|')[3])
-        if estimate: self.app.db.execute('INSERT OR REPLACE INTO thunder_sizes VALUES(?,?,?)',(h,estimate,'exact' if ed else 'page'))
-        self.app.db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
+        if estimate: db.execute('INSERT OR REPLACE INTO thunder_sizes VALUES(?,?,?)',(h,estimate,'exact' if ed else 'page'))
+        db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
                             (h,estimate or 8*2**30))
-        self.app.db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
-        self.app.db.execute('INSERT OR IGNORE INTO thunder_jobs(h,nonce) VALUES(?,?)',(h,secrets.token_hex(16)))
+        db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
+        db.execute('INSERT OR IGNORE INTO thunder_jobs(h,nonce) VALUES(?,?)',(h,secrets.token_hex(16)))
 
     def folder(self,h):
         require(re.fullmatch('[0-9a-f]{40}',h))
@@ -1685,6 +1695,7 @@ class Thunder:
         if p['op']=='poll':
             many=p.get('many') is True
             capable=many and p.get('slowQueue') is True
+            if many:self.switch_agent=now if p.get('switchDelete') is True and p.get('deleteV1') is True else None
             if many and p.get('pauseStatus') is True:self.slow_client=now
             self.samples={h:v for h,v in self.samples.items() if now-v['seen']<=25}
             if self.share:
@@ -1762,8 +1773,9 @@ class Thunder:
                 jobs.append(job)
             if many and p.get('deleteV1') is True:
                 request=db.execute("""SELECT h,nonce,tid,ed2k,token,historical FROM thunder_deletions
-                    WHERE state='pending' ORDER BY stamp,rowid LIMIT 1""").fetchone()
-                if request:jobs.append(dict(request,action='deleteV1'))
+                    WHERE state='pending' AND (historical!=2 OR ?)
+                    ORDER BY stamp,rowid LIMIT 1""",(int(p.get('switchDelete') is True),)).fetchone()
+                if request:jobs.insert(0,dict(request,action='deleteV1'))
             if many:return dict(jobs=jobs,failureAudit=True) if p.get('failureAudit') is True else dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']

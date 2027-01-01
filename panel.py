@@ -214,7 +214,8 @@ def view(app,env):
     import time
     seen=getattr(getattr(app,'thunder',None),'slow_client',None)
     controller=getattr(getattr(app,'thunder',None),'control_seen',None)
-    return dict(pauseController=controller is not None and time.monotonic()-controller<30,slowAgent=seen is not None and time.monotonic()-seen<30,
+    return dict(switchAgent=getattr(getattr(app,'thunder',None),'switch_agent_online',lambda:False)(),
+                pauseController=controller is not None and time.monotonic()-controller<30,slowAgent=seen is not None and time.monotonic()-seen<30,
                 thunderOnline=hasattr(app,'thunder') and app.thunder.online(),scrape=metrics,pathWarning='Emby 入库目录与实际输出位置不一致，请核对两个目录是否指向同一处。' if mismatch else getattr(app,'library_warning',''),watch=app.watch_info if data['WATCH_DIR'] or data['WATCH_NORMAL_DIR'] else '未启用',values={k:v for k,v in data.items() if k not in hidden},
                 configured=[k for k in hidden if data[k]],revision=app.revision,
                 tasks=live(app,env,opened=[])['tasks'])

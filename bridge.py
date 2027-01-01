@@ -994,11 +994,17 @@ class Bridge:
         if not isinstance(old,str) or not re.fullmatch('[a-f0-9]{40}',old) or not url:
             raise Stop('换链参数无效，请刷新原网页')
         if old==h:raise Stop('选择的是同一个下载资源，请选另一条链接')
-        if not self.apply_lock.acquire(timeout=3):raise Stop('正在处理文件，请稍后重试')
-        try:
-            with gate,self.thunder.lock:
-                db=self.db
-                t=db.execute("""SELECT t.*,j.tid,j.nonce,p.state AS parked FROM tasks t
+        # Do not serialize a link change behind scanning, scraping or media IO.
+        # Use a private writer so a rollback cannot undo the worker's updates.
+        with gate,self.thunder.lock:
+            if getattr(self,'running_h',None)==old:raise Stop('正在处理文件，请稍后重试')
+            db=sqlite3.connect((self.state/'tasks.db').as_uri()+'?mode=rw',uri=True,timeout=3)
+            db.row_factory=sqlite3.Row
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                writer=copy.copy(self)
+                writer.db=db
+                t=db.execute("""SELECT t.*,t.rowid AS position,j.tid,j.nonce,p.state AS parked,s.uri AS old_uri FROM tasks t
                     JOIN thunder_jobs j USING(h) JOIN thunder_space b USING(h) JOIN thunder_source s USING(h)
                     LEFT JOIN thunder_pauses p ON p.h=j.h AND p.nonce=j.nonce AND p.tid=j.tid
                     WHERE t.h=? AND t.code=? AND t.src=? AND t.phase IN ('waiting','queued')
@@ -1011,60 +1017,49 @@ class Bridge:
                     raise Stop('此链接已在任务列表中')
                 self.check_previous(db,c,h)
                 if self.thunder.share and os.path.lexists(self.thunder.local_root()/h):raise Stop('新链接已有下载目录，请核对')
-                if t['phase']=='queued':
-                    if t['tid'] or t['error']:raise Stop('任务状态已变化')
-                elif not t['tid']:raise Stop('迅雷正在接单，请稍后重试')
-                elif t['error']:
-                    if old not in self.thunder.empty_downloads(db):raise Stop('请先核对下载错误和现有进度')
-                    if not db.execute("""SELECT 1 FROM thunder_failure_observations WHERE h=? AND nonce=? AND tid=?
-                        AND observed>=? AND (status='missing' OR (status IN ('error','pause') AND received=0))""",
-                        (old,t['nonce'],t['tid'],time.time()-900)).fetchone():
-                        raise Stop('迅雷尚未确认失败或暂停，旧任务已保留')
-                elif t['parked'] not in ('manual','paused'):
-                    if p.get('checking'):
-                        if t['parked'] in ('switch','request','armed'):return dict(pausing=True)
-                        raise Stop('未确认暂停，旧任务已保留')
-                    ctl=self.thunder.control_seen
-                    if not self.thunder.online() or ctl is None or time.monotonic()-ctl>30:
-                        raise Stop('暂停控制器离线，请先在迅雷暂停旧任务')
-                    # A confirmed loan has its own controller journal. Only an
-                    # in-flight action (or a legacy single journal) conflicts.
-                    if db.execute("""SELECT 1 FROM thunder_pauses WHERE state!='manual'
-                            AND (state!='paused' OR ?=0)""",(int(self.thunder.multi_pause),)).fetchone():
-                        raise Stop('正在核对其他暂停操作')
-                    db.execute("""INSERT INTO thunder_pauses(h,nonce,tid,state,stamp,replacement,token)
-                        VALUES(?,?,?,'switch',?,'link-switch',?)""",(old,t['nonce'],t['tid'],int(time.time()),secrets.token_hex(16)))
-                    return dict(pausing=True)
+                if t['parked'] not in (None,'manual','paused'):raise Stop('正在核对其他暂停操作')
+                if t['error'] and old not in self.thunder.empty_downloads(db):raise Stop('请先核对下载错误和现有进度')
+                if not t['tid'] and db.execute("SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?",(old,t['nonce'])).fetchone():
+                    raise Stop('迅雷正在创建原任务，请刷新后核对任务编号')
+                if t['tid'] and p.get('discardOld') is not True:
+                    raise Stop('请更新油猴脚本，确认换链清理旧下载')
+                if t['tid'] and not self.thunder.switch_agent_online():
+                    raise Stop('迅雷助手未上线或需要更新，原任务已保留')
                 if any(db.execute('SELECT 1 FROM '+table+' WHERE h=?',(old,)).fetchone()
                        for table in ('checkpoints','partials','moves','retirement','thunder_merges','thunder_merge_pending','imports')):
                     raise Stop('已有文件处理记录，不能换链')
-                db.execute('SAVEPOINT switch_link')
-                try:
-                    self.remember_link(db,c,old)
-                    db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(old,))
-                    db.execute('DELETE FROM thunder_pauses WHERE h=?',(old,))
-                    self.thunder.assign(h,ed,estimate)
-                    db.execute("INSERT INTO tasks VALUES(?,?,?,?,'queued','')",(h,c,t['src'],t['mode']))
-                    db.execute("INSERT INTO task_origins VALUES(?,?)",(h,url))
-                    self.store_page(h,c,self.load_page(old,c))
-                    self.store_page(h,c,p.get('page'))
-                    db.execute('INSERT INTO ltx_subtitles SELECT ?,url FROM ltx_subtitles WHERE h=?',(h,old))
-                    if ltx_subtitle(p.get('subtitle'),c):
-                        db.execute('INSERT OR REPLACE INTO ltx_subtitles VALUES(?,?)',(h,p['subtitle']))
-                    for key,text in [(old,'已换链接，保留旧任务及已有下载文件'),(h,'已换链接，沿用原版本和刮削资料')]:
-                        db.execute("INSERT INTO events VALUES(NULL,?,?,?,'info',?)",(key,c,int(time.time()),text))
-                    db.execute('RELEASE switch_link')
-                except BaseException:
-                    db.execute('ROLLBACK TO switch_link')
-                    db.execute('RELEASE switch_link')
-                    raise
-                if t['phase']=='waiting' and not t['error']:
-                    self.thunder.switch_priority=(h,time.monotonic()+90)
-                self.thunder.samples.pop(old,None)
-                self.progress.pop(old,None)
-                self.thunder.local_dirty=True
-                return dict(h=h,phase='queued')
-        finally:self.apply_lock.release()
+                self.remember_link(db,c,old)
+                # Retain the slot of an admitted task, but never steal a lent slot.
+                direct=t['phase']=='waiting' and not t['error'] and not t['parked']
+                phase='waiting' if direct else 'queued'
+                db.execute("UPDATE tasks SET phase='cancelled',rowid=(SELECT max(rowid)+1 FROM tasks) WHERE h=?",(old,))
+                db.execute('DELETE FROM thunder_pauses WHERE h=?',(old,))
+                if t['tid']:
+                    Thunder.queue_delete(db,old,t['nonce'],t['tid'],c,bool(t['old_uri']),historical=2)
+                self.thunder.assign(h,ed,estimate,db=db)
+                db.execute("INSERT INTO tasks(rowid,h,code,src,mode,phase,error) VALUES(?,?,?,?,?,?,'')",
+                           (t['position'],h,c,t['src'],t['mode'],phase))
+                db.execute("INSERT INTO task_origins VALUES(?,?)",(h,url))
+                for table in ('replacements','clips','coexist','keep_both','thunder_targets'):
+                    db.execute('UPDATE '+table+' SET h=? WHERE h=?',(h,old))
+                writer.store_page(h,c,writer.load_page(old,c))
+                writer.store_page(h,c,p.get('page'))
+                db.execute('INSERT INTO ltx_subtitles SELECT ?,url FROM ltx_subtitles WHERE h=?',(h,old))
+                if ltx_subtitle(p.get('subtitle'),c):
+                    db.execute('INSERT OR REPLACE INTO ltx_subtitles VALUES(?,?)',(h,p['subtitle']))
+                text='已换链接，后台清理旧迅雷下载' if t['tid'] else '未接单，已直接换链接'
+                for key,msg in [(old,text),(h,'已换链接，沿用原版本和刮削资料')]:
+                    db.execute("INSERT INTO events VALUES(NULL,?,?,?,'info',?)",(key,c,int(time.time()),msg))
+                db.commit()
+            finally:db.close()
+            self.thunder.holds.discard(old)
+            self.thunder.samples.pop(old,None)
+            self.progress.pop(old,None)
+            self.thunder.local_dirty=True
+            self.thunder.agent_signal.set()
+            self.wake.set()
+            return dict(h=h,phase=phase,replaceTid='',sizeBytes=int(ed.split('|')[3]) if ed else estimate,
+                        sizeKind='exact' if ed else 'page')
 
     def enqueue(self,p):
         c,h,ed=Bridge.download_link(p)
@@ -2703,12 +2698,14 @@ class Bridge:
                     self.note(t,'低速已让位，排队等待重新下载' if t['rotation']=='moved' else '等待下载名额')
                     continue
             try:
-                self.running_h=t['h']
+                with gate:
+                    # A switch can invalidate an earlier scheduler snapshot.
+                    if not self.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase=? AND error=''",(t['h'],t['phase'])).fetchone():continue
+                    self.running_h=t['h']
                 self.step_probes={}
                 try:phase=self.step(t)
                 finally:
                     self.step_probes=None
-                    self.running_h=None
                 if phase=='skipped':
                     self.note(t,'已有同番号普通版，普通文件不自动覆盖' if t['src']!='LTX' else '已有 LTX 或未开启覆盖，已跳过',level='skip')
                 elif phase=='done':self.note(t,'处理完成',100)
@@ -2736,6 +2733,7 @@ class Bridge:
                 self.note(t,reason,level='error')
                 self.db.execute('UPDATE tasks SET error=? WHERE h=?',(reason,t['h']))
                 if t['phase']=='waiting':self.wake.set()
+            finally:self.running_h=None
         if borrowed and active<limit:
             self.thunder.admissions(limit)
 

@@ -346,7 +346,8 @@ async function reportProgress(p,bytes,pct){
 }
 async function deleteClaim(p,slot,path){
   if(!/^[0-9]{1,24}$/.test(p.tid)||!/^[0-9a-f]{32}$/.test(p.token))return;
-  const request={h:p.h,nonce:p.nonce,tid:p.tid,token:p.token};
+  const switching=p.historical===2;
+  const request={h:p.h,nonce:p.nonce,tid:p.tid,token:p.token,switchDelete:switching};
   async function ack(result){
     const reply=await api({...request,op:'deleteReceipt',result});
     if(reply.accepted&&['missing','deleted'].includes(result)&&
@@ -360,10 +361,15 @@ async function deleteClaim(p,slot,path){
   catch(e){if(errorIs(e,/\b(?:task_)?not_found\b/i))return ack('missing');throw e}
   if(!d||String(d.id)!==p.tid||localStorage.getItem(slot)!==p.tid||
      !inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return ack('identity');
-  if(d.progress?.downloaded!==0||!(p.historical?['error']:['error','wait','pause','paused']).includes(d.status))
+  if(switching){
+    const n=d.progress?.downloaded;
+    if(!['running','downloading','wait','pause','paused','error','ready'].includes(d.status)||
+       !Number.isSafeInteger(n)||n<0||(d.size>0&&n>=d.size)||attachmentsOnly(d))return ack('active');
+  }else if(d.progress?.downloaded!==0||!(p.historical?['error']:['error','wait','pause','paused']).includes(d.status))
     return ack('active');
   const list=d.meta?.res?.files;
   if(list!=null&&(!Array.isArray(list)||!list.every(safeFile)))return ack('files');
+  if(switching&&list?.some(f=>f.status==='done'&&video.test(f.name)&&f.download!==false))return ack('active');
   const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
   if(result?.deleted!==true)return ack('refused');
   localStorage.setItem(slot,'removed:'+p.token);
@@ -612,7 +618,7 @@ function maybeAuditFailures(jobs){
 const running=new Map();
 let stablePolls=0,lastQueue='';
 async function tick(){
-  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true,deleteV1:true});
+  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true,deleteV1:true,switchDelete:true});
   const jobs=p.jobs||(p.h?[p]:[]);
   if(p.failureAudit===true)maybeAuditFailures(jobs);
   if(progressAck.size){

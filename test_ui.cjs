@@ -82,10 +82,10 @@ async function run(type){
         return r.onload({status:200,responseText:'[]'});
       }
       calls.push({path:r.url,body:JSON.parse(r.data)});
-      if(type==='switchlinkBusy'&&r.url.endsWith('/add')&&[1,3].includes(calls.filter(c=>c.path.endsWith('/add')).length))
+      if(type==='switchlinkBusy'&&r.url.endsWith('/add')&&[1].includes(calls.filter(c=>c.path.endsWith('/add')).length))
         return r.onload({status:400,responseText:JSON.stringify({error:'正在处理文件，请稍后重试'})});
       if(type==='switchlinkTimeout'&&r.url.endsWith('/add'))return r.ontimeout();
-      if(type.startsWith('switchlink')&&r.url.endsWith('/add'))return r.onload({status:200,responseText:JSON.stringify(JSON.parse(r.data).checking?{phase:'queued'}:{pausing:true})});
+      if(type.startsWith('switchlink')&&r.url.endsWith('/add'))return r.onload({status:200,responseText:JSON.stringify({phase:'queued'})});
       if(r.url.endsWith('/add')&&calls.length===2){
         if(type==='submitabort')return r.onabort();
         if(type==='submittimeout')return r.ontimeout();
@@ -135,17 +135,18 @@ async function run(type){
     const a=calls.filter(c=>c.path.endsWith('/add'));
     if(type==='switchlinkTimeout'){assert.equal(a.length,1);return}
     if(type==='switchlinkBusy'){
-      assert.deepStrictEqual(a.map(x=>!!x.body.checking),[false,false,true,true]);
+      assert.deepStrictEqual(a.map(x=>!!x.body.checking),[false,false]);
       assert(a.every(x=>x.body.replaceTid==='123'&&x.body.replace==='1'.repeat(40)));
       return;
     }
-    assert.equal(a.length,2,JSON.stringify(alerts));
+    assert.equal(a.length,1,JSON.stringify(alerts));
+    assert(comparison.includes('删除旧迅雷任务'));
     assert(comparison.includes('原资源 总大小 18.231 GiB')&&comparison.includes('新资源 总大小'));
     assert(!comparison.includes('441.07'));
     assert.equal(a[0].body.replace,'1'.repeat(40));
     assert.equal(a[0].body.replaceTid,'123');
-    assert.equal(a[1].body.checking,true);
-    assert.equal(a[1].body.origin,'https://javdb.com/v/AbC12');
+    assert.equal(a[0].body.discardOld,true);
+    assert.equal(a[0].body.origin,'https://javdb.com/v/AbC12');
     return;
   }
   assert.equal(clipboard.writeText,write);
@@ -500,7 +501,7 @@ async function testLinkHelpers(){
   await run('switchlink');
   await run('switchlinkBusy');
   await run('switchlinkTimeout');
-  console.log('PASS link change: busy before and after pause, no replay on timeout');
+  console.log('PASS link change: single request, explicit busy retry, no replay on timeout');
   for(const k of ['mismatch','padded','iso','fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
     'jqrowcancel','jqrowduplicate','jqrowhidden','jqrowlate','jqrowpending','jqrowafter'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
