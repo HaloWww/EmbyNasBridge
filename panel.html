@@ -122,6 +122,14 @@ function addHelp(box,input,k,label){
 }
 const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE','SLOW_REQUEUE'];
 let key='',state,tab=0,changes={};
+function formatSize(bytes){
+ if(!Number.isFinite(bytes)||bytes<0)return '未知';
+ const units=['B','KiB','MiB','GiB','TiB','PiB'];
+ let i=0;
+ while(bytes>=1024&&i<units.length-1){bytes/=1024;i++}
+ return Number(bytes.toFixed(i?2:0))+' '+units[i];
+}
+const exactSize=bytes=>bytes.toLocaleString('zh-CN')+' 字节';
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
 function msg(text,bad=false){el('msg').textContent=text;el('msg').className=bad?'bad':''}
 async function api(action,data={}){
@@ -319,9 +327,10 @@ function taskView(root){
   const diskKey=JSON.stringify(data.disks||[]);
   if(space!==diskKey){
    space=diskKey;disks.replaceChildren();
-   const gib=n=>(n/1073741824).toFixed(2)+' GiB';
    for(const disk of data.disks||[]){
-    disks.append(make('p',(disk.low?'⚠ 空间不足 · ':'')+disk.path+' · 可用 '+gib(disk.free)+' · 断点占用 '+gib(disk.used)));
+    const line=make('p',(disk.low?'⚠ 空间不足 · ':'')+disk.path+' · 可用 '+formatSize(disk.free)+' · 断点占用 '+formatSize(disk.used));
+    line.title='可用 '+exactSize(disk.free)+' · 断点占用 '+exactSize(disk.used);
+    disks.append(line);
    }
   }
   // Keep each open log attached to the task hash, even when two versions share a code.
@@ -346,18 +355,20 @@ function taskView(root){
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'零字节失败 · 原因待核对':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    const historicalError=['done','cancelled','skipped'].includes(t.phase);
    if(t.resourceKind||t.sizeBytes){
-    const size=t.sizeBytes?(t.sizeKind==='exact'?'':'约 ')+(t.sizeBytes/2**30).toFixed(3)+' GiB':'大小待确认';
+    const size=t.sizeBytes?(t.sizeKind==='exact'?'':'约 ')+formatSize(t.sizeBytes):'大小待确认';
     const tag=make('small',(t.resourceKind?t.resourceKind+' · ':'')+size+(t.resourceKind?' · '+t.h.slice(0,10):''));
-    tag.title=(t.sizeBytes?t.sizeBytes.toLocaleString()+' 字节 · ':'')+(t.resourceKind?'资源标识 '+t.h+'，同一标识表示同一资源':'导入文件大小');
+    tag.title=(t.sizeBytes?exactSize(t.sizeBytes)+' · ':'')+(t.resourceKind?'资源标识 '+t.h+'，同一标识表示同一资源':'导入文件大小');
     summary.append(tag);
    }
    if(t.native){
     const n=t.native,label={error:'失败',ready:'就绪',pause:'暂停',done:'已完成',running:'下载中',wait:'等待',missing:'未找到',unverified:'未核实'}[n.status]||'未知';
-    extra.append(make('p',(n.stale?'迅雷上次记录（已过期）':'迅雷最近状态')+' · '+label+' · '+new Date(n.at*1000).toLocaleTimeString()+(n.received!=null?' · '+n.received+' 字节':'')));
+    const status=make('p',(n.stale?'迅雷上次记录（已过期）':'迅雷最近状态')+' · '+label+' · '+new Date(n.at*1000).toLocaleTimeString()+(n.received!=null?' · 已下载 '+formatSize(n.received):''));
+    if(n.received!=null)status.title='已下载 '+exactSize(n.received);
+    extra.append(status);
    }
    if(t.error){const error=make('p',(historicalError?'历史错误（非当前故障）：':t.native?'中转记录 · ':'当前错误：')+t.error);error.className=historicalError?'':'bad';extra.append(error)}
    if(t.emptyId)extra.append(make('small','迅雷公开接口未提供具体失败原因；请在迅雷原任务中核对是链接、磁盘空间还是文件创建错误。不要仅凭零字节删除或换链。'));
-   if(t.speedKiB!=null)extra.append(make('small',t.speedKiB+' KiB/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));
+   if(t.speedKiB!=null)extra.append(make('small',(t.speedKiB>=1024?formatSize(t.speedKiB*1024):t.speedKiB+' KiB')+'/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));
    if(['queued','waiting'].includes(t.phase)){
     const info=[];
     if(t.moves>0)info.push('已让位 '+t.moves+' 次');
@@ -435,7 +446,9 @@ function taskView(root){
    if(t.h===data.running)summary.append(make('b','　执行中'));
    if(t.error==='无归属记录的临时文件，保留待核对')offer('quarantine','隔离断点并重试','把无法认领的临时文件移到同盘隔离区，不删除。源文件将重新处理。');
    if(t.partial!=null){
-     extra.append(make('small','暂存 '+(t.partial/1073741824).toFixed(2)+' GiB '));
+     const partial=make('small','暂存 '+formatSize(t.partial));
+     partial.title=exactSize(t.partial);
+     extra.append(partial);
      if(t.phase==='cancelled')offer('discard','清理断点','核对源视频后只清理本任务的临时文件。');
      else if(t.error)offer('restart-copy','放弃断点重写','保留原视频，删除本任务的临时文件并从头写入。');
    }

@@ -51,6 +51,19 @@ assert.match(tips.MAX_DOWNLOADS,/不减少正常下载名额/);
  vm.runInNewContext(js+';state={tasks:[]};show()',dom);
  await new Promise(r=>setImmediate(r));
  function flat(n){return [n,...(n.children||[]).flatMap(flat)]}
+ for(const [size,expected] of [[0,'0 B'],[512,'512 B'],[1024,'1 KiB'],[462493107,'441.07 MiB'],[2**30,'1 GiB'],[2**40,'1 TiB']]){
+   assert.equal(vm.runInNewContext('formatSize('+size+')',dom),expected);
+ }
+ const sizeTest=data.tasks[1];
+ sizeTest.native={status:'running',at:99,received:462493107};
+ sizeTest.speedKiB=12800;
+ await timers.shift()();
+ const received=flat(nodes.log).find(n=>n.textContent?.includes('已下载 441.07 MiB'));
+ assert.equal(received.title,'已下载 462,493,107 字节');
+ assert(flat(nodes.log).some(n=>n.textContent?.startsWith('12.5 MiB/s')));
+ delete sizeTest.native;sizeTest.speedKiB=0;
+ await timers.shift()();
+ console.log('PASS readable sizes, speed and exact byte tooltip');
  const yieldButton=()=>flat(nodes.log).find(n=>n.textContent==='手动让位');
  assert(!yieldButton());
  Object.assign(data.tasks[1],{workerTid:'4123',progress:{detail:'迅雷下载中'}});
