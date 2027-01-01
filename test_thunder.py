@@ -117,6 +117,15 @@ with tempfile.TemporaryDirectory() as d:
     db.execute('insert into qb_copies values(?,?,?,?)',(h,sig,video.name,app.identity(video)))
     db.execute('insert into qb_manifest values(?,?)',(h,json.dumps(dict(entries={'one.mp4':sig},subs={}))))
     task=dict(h=h)
+    def reject_missing(*args):raise ValueError('missing segment')
+    app.check_segments=reject_missing
+    plain=db.execute('select files from qb_manifest where h=?',(h,)).fetchone()[0]
+    split=json.dumps(dict(json.loads(plain),segments={'other.mp4':['b.mp4',20]}))
+    db.execute('update qb_manifest set files=? where h=?',(split,h))
+    reject(lambda:t.cleanup(task,t.row(h),target,ValueError))
+    assert not db.execute('select authorized from thunder_source where h=?',(h,)).fetchone()[0]
+    db.execute('update qb_manifest set files=? where h=?',(plain,h))
+    checked.clear()
     assert t.cleanup(task,t.row(h),target,ValueError)=='cleanup'
     assert checked==[True] and t.folder(h).exists()
     clean=t.dispatch(dict(op='poll'),None)
@@ -136,6 +145,10 @@ with tempfile.TemporaryDirectory() as d:
     assert (t.folder(h)/'one.mp4').exists()
     video.unlink()
     (target/'old.mp4').rename(video)
+    db.execute('update qb_manifest set files=? where h=?',(split,h))
+    reject(lambda:t.cleanup(task,t.row(h),target,ValueError))
+    assert (t.folder(h)/'one.mp4').exists()
+    db.execute('update qb_manifest set files=? where h=?',(plain,h))
     assert t.cleanup(task,t.row(h),target,ValueError)=='done'
     assert not t.folder(h).exists()
     assert not t.dispatch(dict(op='poll'),None)

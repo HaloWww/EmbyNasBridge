@@ -284,6 +284,54 @@ requests.sessions.Session.request=fixture
         self.assertEqual((dest/'poster.jpg').read_bytes(),b'user poster')
         self.assertEqual((dest/'thumb.jpg').read_bytes(),b'image')
 
+    def test_background_art_does_not_lock_or_publish_after_replacement(self):
+        from threading import Event
+        task=self.submit()
+        h=task['h']
+        dest=self.b.target(task)
+        dest.mkdir()
+        (dest/'.bridge').write_text(h)
+        (dest/'movie.nfo').write_text('<movie><id>'+CODE+'</id><title>Movie</title></movie>')
+        db=self.b.db
+        db.execute("UPDATE tasks SET mode='new',phase='done' WHERE h=?",(h,))
+        db.execute("INSERT INTO pending_artwork VALUES(?,0,0)",(h,))
+        entered,release=Event(),Event()
+        def render(cmd,**kw):
+            entered.set()
+            release.wait(4)
+            for name in bridge.ART[1:]:(Path(kw['cwd'])/name).write_bytes(b'image')
+            return subprocess.CompletedProcess(cmd,0)
+        with patch('bridge.subprocess.run',side_effect=render) as run,patch.object(self.b,'emby') as notify:
+            with self.b.apply_lock:self.b.start_artwork()
+            worker=self.b.art_worker
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(self.b.apply_lock.acquire(timeout=0.5))
+                try:
+                    self.b.start_artwork()
+                    self.assertIs(self.b.art_worker,worker)
+                    db.execute("INSERT INTO tasks VALUES('other',?,'LTX','new','waiting','')",(CODE,))
+                    db.execute("INSERT INTO replacements VALUES('other',?,'','')",(str(dest),))
+                finally:self.b.apply_lock.release()
+            finally:
+                release.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            run.assert_called_once()
+            notify.assert_not_called()
+        self.assertFalse((dest/'poster.jpg').exists())
+        db.execute("DELETE FROM tasks WHERE h=?",(h,))
+        self.assertIsNone(db.execute('SELECT 1 FROM pending_artwork').fetchone())
+
+    def test_art_rejects_foreign_and_empty_files(self):
+        poster=self.root/'poster.jpg'
+        poster.touch()
+        with self.assertRaises(bridge.Stop):self.b.missing_artwork(self.root)
+        poster.unlink()
+        poster.symlink_to(self.root/'missing')
+        with self.assertRaises(bridge.Stop):self.b.missing_artwork(self.root)
+        self.assertTrue(poster.is_symlink())
+
     def test_live_progress_during_publication_turn(self):
         import panel
         h=self.submit()['h']
@@ -338,6 +386,10 @@ requests.sessions.Session.request=fixture
         self.assertFalse(self.b.verify_item(h)['indexed'])
         rows.append(dict(Id='2',MediaSources=[dict(sources[1],Size=0)]))
         self.assertFalse(self.b.verify_item(h)['indexed'])
+        rows[1]['MediaSources']=[dict(sources[1],Path=str(dest/other))]
+        self.assertTrue(self.b.verify_item(h)['indexed'])
+        rows[1]['MediaSources']=[dict(sources[1],RunTimeTicks=None)]
+        self.assertFalse(self.b.verify_item(h)['indexed'])
         rows[1]['MediaSources']=[sources[1]]
         self.assertTrue(self.b.verify_item(h)['indexed'])
         (dest/other).unlink()
@@ -387,6 +439,11 @@ requests.sessions.Session.request=fixture
                 self.b.indexed_or_wait(task,self.root)
                 notify.assert_called_once()
             self.assertEqual(queries.count('TEST123'),3)
+            self.b.db.execute("UPDATE index_wait SET due=0,tries=2 WHERE h=?",(h,))
+            for sec in (0,10,60,70):
+                now.return_value=1100+sec
+                self.b.indexed_or_wait(task,self.root)
+            self.assertEqual(queries.count('TEST123'),5)
             self.b.verify_item=lambda h,quick:dict(indexed=True,id='1')
             self.assertTrue(self.b.indexed_or_wait(task,self.root)['indexed'])
             self.assertNotIn(h,self.b.index_full_due)

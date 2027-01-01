@@ -392,6 +392,8 @@ class Bridge:
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_page AFTER DELETE ON tasks
             BEGIN DELETE FROM page_metadata WHERE h=OLD.h; END''')
         self.db.execute('CREATE TABLE IF NOT EXISTS pending_artwork(h TEXT PRIMARY KEY,due INTEGER,tries INTEGER)')
+        self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_art AFTER DELETE ON tasks
+            BEGIN DELETE FROM pending_artwork WHERE h=OLD.h; END''')
         self.db.execute('CREATE TABLE IF NOT EXISTS deferred(h TEXT PRIMARY KEY,attempt INTEGER,due INTEGER,reason TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS replacements(h TEXT PRIMARY KEY,path TEXT,alias TEXT,signature TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS retirement(h TEXT PRIMARY KEY, manifest TEXT)')
@@ -400,6 +402,7 @@ class Bridge:
         self.thunder=Thunder(self,env)
         self.progress={}
         self.index_full_due={}
+        self.art_worker=None
         self.cookie_lock=Lock()
         self.cookie_result=None
         self.last_check=0
@@ -582,9 +585,11 @@ class Bridge:
             for row in self.search_items(task['code'],'Path,MediaSources',primary_only):
                 for src in row.get('MediaSources') or []:
                     path=Path(src.get('Path') or '')
-                    if path.name not in segments or path.parent!=expected:continue
-                    if (src.get('Size')==(dest/path.name).stat().st_size and
-                        abs((src.get('RunTimeTicks') or 0)/10000000-segments[path.name][1])<=1):
+                    if (not path.is_absolute() or path.name not in segments or
+                            (path.parent!=expected and path.parent.resolve()!=dest.resolve())):continue
+                    ticks=src.get('RunTimeTicks')
+                    if (src.get('Size')==(dest/path.name).stat().st_size and type(ticks) is int and ticks>0 and
+                        abs(ticks/10000000-segments[path.name][1])<=1):
                         found[path.name]=row['Id']
                 if len(found)==len(segments):return dict(indexed=True,id=found[main[0]])
             return dict(indexed=False,present=bool(found),verified=len(found),total=len(segments))
@@ -601,7 +606,8 @@ class Bridge:
                     present=True
                     if src.get('Size')==file.stat().st_size:
                         merged=self.db.execute('SELECT duration FROM thunder_merges WHERE h=?',(h,)).fetchone()
-                        if merged and abs((src.get('RunTimeTicks') or 0)/10000000-merged[0])>1:continue
+                        ticks=src.get('RunTimeTicks')
+                        if merged and (type(ticks) is not int or ticks<=0 or abs(ticks/10000000-merged[0])>1):continue
                         return {'indexed':True,'id':row['Id']}
         return {'indexed':False,'present':present}
 
@@ -1275,56 +1281,108 @@ class Bridge:
             if not all(x in actual for x in merged):raise Stop('片段回读不一致，暂留旧版')
         self.note(t,'已核对新版片段：'+str(len(records))+' 个')
 
-    def retry_artwork(self):
-        now=int(time.time())
-        t=self.db.execute('''SELECT t.*,a.tries FROM pending_artwork a JOIN tasks t USING(h)
-            WHERE a.due<=? AND t.phase='done' AND t.mode='new' ORDER BY a.due LIMIT 1''',(now,)).fetchone()
-        if not t or self.thunder.transfer_active():return
+    def artwork_due(self):
+        return self.db.execute("""SELECT t.*,a.tries FROM pending_artwork a JOIN tasks t USING(h)
+            WHERE a.due<=? AND t.phase='done' AND t.mode='new' ORDER BY a.due LIMIT 1""",
+            (int(time.time()),)).fetchone()
+
+    def start_artwork(self):
+        # Called by run() with apply_lock. At most one fetch, independent of
+        # the media writer and the scheduler's shared Emby session.
+        if self.art_worker and self.art_worker.is_alive():return
+        if self.artwork_due() and not self.thunder.transfer_active():
+            self.art_worker=Thread(target=self.retry_artwork,daemon=True)
+            self.art_worker.start()
+
+    def artwork_owned(self,t,dest):
         h=t['h']
-        self.db.execute('UPDATE pending_artwork SET tries=tries+1,due=? WHERE h=?',
-                        (now+min(86400,1800*2**min(t['tries'],6)),h))
+        row=self.db.execute("""SELECT 1 FROM tasks t JOIN pending_artwork a USING(h)
+            WHERE t.h=? AND t.phase='done' AND t.mode='new' AND t.code=? AND t.src=? AND a.tries=?
+            AND NOT EXISTS(SELECT 1 FROM replacements r JOIN tasks u ON r.h=u.h
+                WHERE r.path=? AND r.h<>t.h AND u.phase NOT IN ('done','cancelled','skipped'))""",
+            (h,t['code'],t['src'],t['tries']+1,str(dest))).fetchone()
+        marker=dest/'.bridge'
+        return (row and self.target(t)==dest and dest.resolve()==dest and not marker.is_symlink()
+                and marker.is_file() and marker.read_text()==h and self.valid_text(t,dest))
+
+    @staticmethod
+    def missing_artwork(dest):
+        missing=[]
+        for name in ART[1:]:
+            path=dest/name
+            if not os.path.lexists(path):missing.append(name)
+            elif path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise Stop('现有图片为空或路径异常，保留原件')
+        return missing
+
+    def install_artwork(self,t,dest,tmp):
+        with self.thunder.library_write():
+            fd=os.open(dest,os.O_DIRECTORY|os.O_NOFOLLOW)
+            try:
+                for name in self.missing_artwork(dest):
+                    src=Path(tmp)/name
+                    if src.is_symlink() or not src.is_file() or not src.stat().st_size:raise Stop('图片不完整')
+                    part='.art-'+secrets.token_hex(12)
+                    with src.open('rb') as a:
+                        out=os.open(part,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o644,dir_fd=fd)
+                        try:
+                            with os.fdopen(out,'wb') as b:
+                                shutil.copyfileobj(a,b)
+                                b.flush()
+                                os.fsync(b.fileno())
+                            if not self.artwork_owned(t,dest) or not os.path.samestat(os.fstat(fd),dest.stat()):
+                                raise Stop('补图目录变化')
+                            exchange(part,name,1,dir_fd=fd)
+                        except BaseException:
+                            os.unlink(part,dir_fd=fd)
+                            raise
+                os.fsync(fd)
+            finally:os.close(fd)
+
+    def retry_artwork(self):
+        t=None
         try:
-            dest=self.target(t)
-            def owned():
-                marker=dest/'.bridge'
-                return (dest.resolve()==dest and not marker.is_symlink() and marker.is_file()
-                        and marker.read_text()==h and self.valid_text(t,dest))
-            if not owned():return
-            missing=[name for name in ART[1:] if not os.path.lexists(dest/name)]
+            with self.apply_lock:
+                t=self.artwork_due()
+                if not t or self.thunder.transfer_active():return
+                h=t['h']
+                self.db.execute('UPDATE pending_artwork SET tries=tries+1,due=? WHERE h=?',
+                    (int(time.time())+min(86400,1800*2**min(t['tries'],6)),h))
+                dest=self.target(t)
+                if not self.artwork_owned(t,dest):return
+                missing=self.missing_artwork(dest)
+                page=self.load_page(h,t['code'])
+                scratch,revision=self.tmp,self.revision
+                child={k:env[k] for k in ('PATH','LANG','VIRTUAL_ENV') if k in env}
+                child.update(BRIDGE_BADGE=t['src'],PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
             if missing:
-                with tempfile.TemporaryDirectory(dir=self.tmp) as tmp:
-                    child={k:env[k] for k in ('PATH','LANG','VIRTUAL_ENV') if k in env}
-                    child.update(TMPDIR=tmp,HOME=tmp,BRIDGE_BADGE=t['src'],
-                                 PYTHONPATH=str(HOME/'.upstream')+os.pathsep+env.get('PYTHONPATH',''))
-                    page=self.load_page(h,t['code'])
+                with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                    child.update(TMPDIR=tmp,HOME=tmp)
                     proc=subprocess.run([sys.executable,str(HOME/'bridge.py'),'--render-page'],
                         input=json.dumps([t['code'],page]).encode(),cwd=tmp,env=child,timeout=22,
                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                    if proc.returncode or not owned():
-                        self.note(t,'封面仍不可用，稍后自动重试',level='warn')
-                        return
-                    with self.thunder.library_write():
-                        for name in missing:
-                            src=Path(tmp)/name
-                            if not owned() or not src.is_file() or not src.stat().st_size:return
-                            part=dest/('.art-'+secrets.token_hex(12))
-                            try:
-                                with src.open('rb') as a,part.open('xb') as b:
-                                    shutil.copyfileobj(a,b)
-                                    b.flush()
-                                    os.fsync(b.fileno())
-                                if not owned():return
-                                exchange(part,dest/name,1)
-                            finally:part.unlink(missing_ok=True)
-                        syncdir(dest)
-            if not owned():return
-            self.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
-                'Path':env['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,'UpdateType':'Modified'}]}),
-                headers={'Content-Type':'application/json'})
-            self.db.execute('DELETE FROM pending_artwork WHERE h=?',(h,))
-            self.note(t,'封面补齐，已通知 Emby')
-        except (OSError,Stop,WriterBusy,subprocess.TimeoutExpired,requests.RequestException):
-            self.note(t,'补图暂未完成，稍后自动重试',level='warn')
+                    if proc.returncode:raise Stop('封面仍不可用')
+                    with self.apply_lock:
+                        if revision!=self.revision or not self.artwork_owned(t,dest):return
+                        self.install_artwork(t,dest,tmp)
+            with self.reader() as (client,config):
+                with self.apply_lock:
+                    if revision!=self.revision or not self.artwork_owned(t,dest) or self.missing_artwork(dest):return
+                client.emby('Library/Media/Updated',data=json.dumps({'Updates':[{
+                    'Path':config['EMBY_LIBRARY'].rstrip('/')+'/'+dest.name,'UpdateType':'Modified'}]}),
+                    headers={'Content-Type':'application/json'})
+            with self.apply_lock:
+                if revision!=self.revision or not self.artwork_owned(t,dest) or self.missing_artwork(dest):return
+                self.db.execute('DELETE FROM pending_artwork WHERE h=?',(h,))
+                self.note(t,'封面补齐，已通知 Emby')
+        except (OSError,Stop,WriterBusy,subprocess.TimeoutExpired,requests.RequestException,sqlite3.Error,ValueError) as exc:
+            with self.apply_lock:
+                if t and self.pending_art(t):
+                    if isinstance(exc,WriterBusy):
+                        self.db.execute('UPDATE pending_artwork SET due=?,tries=? WHERE h=? AND tries=?',
+                            (int(time.time())+60,t['tries'],h,t['tries']+1))
+                    reason=str(exc) if isinstance(exc,Stop) else type(exc).__name__
+                    self.note(t,'补图暂未完成，稍后自动重试 · '+reason,level='warn')
 
     def pending_art(self,t):
         return 'mode' in t.keys() and t['mode']=='new' and self.db.execute('SELECT 1 FROM pending_artwork WHERE h=?',(t['h'],)).fetchone()
@@ -2118,7 +2176,11 @@ class Bridge:
             if now-started>=1800:raise Stop('Emby 核对超时，保留文件，请检查连接后重试')
             return None
         if now-started>=1800:raise Stop('Emby 收录核对超时，保留现有文件，请检查媒体库后重试')
-        if not present and now>=due and tries<2:
+        # A due notification must not force exhaustive searches on every
+        # subsequent poll once Emby sees the path or our retries are spent.
+        if now>=due and (present or tries>=2):
+            self.db.execute('UPDATE index_wait SET due=? WHERE h=?',(now+60,h))
+        elif now>=due:
             tries+=1
             due=now+300
             self.db.execute('UPDATE index_wait SET due=?,tries=? WHERE h=?',(due,tries,h))
@@ -2569,7 +2631,7 @@ class Bridge:
                 try:
                     self.thunder.copy_local(seconds=20)
                     self.cycle()
-                    self.retry_artwork()
+                    self.start_artwork()
                 except Exception as exc:self.note(dict(h='',code='后台调度'),type(exc).__name__,level='error')
                 finally:
                     if self.thunder.publication_turn:

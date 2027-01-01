@@ -42,17 +42,26 @@ def series(files):
         key=current
     return key[0]
 
-def streams(path):
+def _mp4_probe(path):
     import subprocess
     keys='codec_type,codec_name,profile,width,height,pix_fmt,sample_rate,channels,channel_layout,time_base,extradata_hash,start_time,duration,nb_frames'
-    probe=subprocess.check_output(['ffprobe','-v','error','-show_data_hash','sha256',
-        '-show_entries','stream='+keys,'-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL)
-    tracks=json.loads(probe)['streams']
+    probe=subprocess.check_output(['ffprobe','-v','error','-protocol_whitelist','file','-show_data_hash','sha256',
+        '-show_entries','stream='+keys+':format=duration','-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL)
+    return json.loads(probe)
+
+def _merge_tracks(info):
+    tracks=info['streams']
     require([s['codec_name'] for s in tracks] in (['h264','aac'],['hevc','aac']))
     for s in tracks:
         require(s.get('extradata_hash') and 0<float(s['duration'])<86400 and int(s['nb_frames'])>0)
     require(abs(float(tracks[0]['duration'])-float(tracks[1]['duration']))<1)
     return tracks
+
+def streams(path):
+    return _merge_tracks(_mp4_probe(path))
+
+def _mp4_config(tracks):
+    return [{k:v for k,v in s.items() if k not in ('start_time','duration','nb_frames')} for s in tracks]
 
 def join_wmv(paths,out):
     """Remux ordered ASF parts without transcoding or dropping audio."""
@@ -83,10 +92,10 @@ def join_wmv(paths,out):
     require(abs(sum(seconds)-duration)<1 and out.stat().st_size>sum(p.stat().st_size for p in paths)*.90)
     return duration
 
-def join_mp4(paths,out,scratch=None,reserve=0):
+def join_mp4(paths,out,scratch=None,reserve=0,*,probes=None):
     import subprocess,tempfile
-    tracks=[streams(path) for path in paths]
-    def config(t):return [{k:v for k,v in s.items() if k not in ('start_time','duration','nb_frames')} for s in t]
+    tracks=[streams(path) if probes is None else _merge_tracks(probes[path]) for path in paths]
+    config=_mp4_config
     first=config(tracks[0])
     mixed=any(config(t)!=first for t in tracks)
     def ff(args,timeout=7200):
@@ -784,8 +793,7 @@ class Thunder:
         db.execute("DELETE FROM thunder_merge_pending WHERE h=?",(h,))
         return duration
 
-    def separate_mp4(self,t,paths,entries,stop):
-        import subprocess
+    def separate_mp4(self,t,paths,entries,stop,*,probes=None):
         if t['mode']!='new' or self.app.replacement(t['h']):
             raise stop('分段影片不允许自动覆盖已有版本')
         stem=t['code']+('-LTX' if t['src']=='LTX' else '')
@@ -804,10 +812,7 @@ class Thunder:
             return paths[0]
         segments={}
         for i,path in enumerate(paths,1):
-            raw=subprocess.check_output(['ffprobe','-v','error','-show_entries',
-                'stream=codec_type,codec_name,width,height,duration:format=duration',
-                '-of','json',str(path)],timeout=60,stderr=subprocess.DEVNULL)
-            info=json.loads(raw)
+            info=_mp4_probe(path) if probes is None else probes[path]
             tracks=info['streams']
             videos=[v for v in tracks if v['codec_type']=='video']
             if (len(videos)!=1 or not any(v['codec_type']=='audio' for v in tracks)
@@ -815,6 +820,12 @@ class Thunder:
                 raise stop('第 %d 段音视频轨道不完整，保留原件'%i)
             seconds=float(info['format']['duration'])
             require(0<seconds<86400 and abs(float(videos[0]['duration'])-seconds)<1)
+            # Some MP4 tracks omit duration entirely. Reject known truncated
+            # audio without treating an absent optional field as zero.
+            audio=[float(s['duration']) for s in tracks if s['codec_type']=='audio'
+                   and s.get('duration') not in (None,'N/A')]
+            if audio and not any(n>0 and abs(n-seconds)<1 for n in audio):
+                raise stop('第 %d 段音频时长异常，保留原件'%i)
             name=stem+('' if i==1 else ' - Segment %02d'%i)+'.mp4'
             segments[name]=[path.name,seconds]
         raw=json.dumps(entries,sort_keys=True)
@@ -854,14 +865,17 @@ class Thunder:
                     db.execute("SELECT 1 FROM events WHERE h=? AND level='error' AND detail=? LIMIT 1",
                                (h,'分卷文件身份、帧数或时长校验失败，保留原件')).fetchone()):
                     return self.separate_mp4(t,paths,entries,stop)
+                # Reuse only this attempt's input probes. Recheck source identities
+                # before consuming them and always probe the merged output afresh.
+                probes={path:_mp4_probe(path) for path in paths}
+                require(entries==inputs())
                 try:
-                    configs=[[{k:v for k,v in s.items() if k not in ('duration','start_time','nb_frames')}
-                              for s in streams(path)] for path in paths]
+                    configs=[_mp4_config(_merge_tracks(probes[path])) for path in paths]
                     split=any(c!=configs[0] for c in configs[1:])
                 except (ValueError,KeyError):
                     split=True
                 if split:
-                    return self.separate_mp4(t,paths,entries,stop)
+                    return self.separate_mp4(t,paths,entries,stop,probes=probes)
             if pending:
                 with self.library_write():
                     duration=self.commit_merge(h,folder,dest,entries,pending)
@@ -880,12 +894,13 @@ class Thunder:
                     self.app.note(t,'正在无损合并 WMV 并核对音视频轨道和时长' if wmv else '正在无损合并分卷并核对音视频帧数和时长')
                     try:
                         try:
-                            duration=join_wmv(paths,temp) if wmv else join_mp4(paths,temp,self.app.state,int(self.env.get('SSD_RESERVE_GIB','20'))*2**30)
+                            duration=join_wmv(paths,temp) if wmv else join_mp4(paths,temp,self.app.state,
+                                int(self.env.get('SSD_RESERVE_GIB','20'))*2**30,probes=probes)
                         except (ValueError,KeyError):
                             if wmv:raise
                             temp.unlink(missing_ok=True)
                             require(entries==inputs())
-                            return self.separate_mp4(t,paths,entries,stop)
+                            return self.separate_mp4(t,paths,entries,stop,probes=probes)
                         require(entries==inputs())
                         with temp.open('rb') as f:os.fsync(f.fileno())
                         pending=(temp.name,json.dumps(entries),self.signature(temp),duration)
@@ -946,6 +961,13 @@ class Thunder:
         if not proof or not receipt:raise stop('缺少入库凭据，保留副本')
         bundle=json.loads(receipt[0])
         folder=self.folder(h)
+        def check_published():
+            movie=dest/proof['name']
+            if (movie.parent!=dest or movie.resolve()!=movie or not movie.is_file()
+                    or self.app.identity(movie)!=proof['identity']):
+                raise stop('入库视频已变化，保留 NAS 下载副本')
+            if bundle.get('segments'):
+                self.app.check_segments(h,dest,bundle,proof['name'])
         if not src['ack']:
             video=self.download(t,row,stop)
             if self.app.identity(video)!=proof['source']:raise stop('迅雷源文件变化，保留副本')
@@ -962,6 +984,7 @@ class Thunder:
         # Legacy main-only receipts (2) have already released the NAS staging file.
         # The caller re-verifies the indexed destination before every authorization.
         if src['ack'] in (0,2):
+            check_published()
             db.execute('UPDATE thunder_source SET authorized=? WHERE h=?',(int(time.time()),h))
             self.agent_signal.set()
             self.app.note(t,'等待迅雷确认清理专属下载目录' if self.online() else
@@ -973,10 +996,6 @@ class Thunder:
         if folder.exists():
             # The receipt may have arrived minutes after the first verification.
             # Validate all remaining copies before unlinking even the first one.
-            movie=dest/proof['name']
-            if (movie.parent!=dest or movie.resolve()!=movie or not movie.is_file()
-                    or self.app.identity(movie)!=proof['identity']):
-                raise stop('入库视频已变化，保留 NAS 下载副本')
             for item in folder.iterdir():
                 if (item.is_symlink() or not item.is_file() or
                         bundle['entries'].get(item.name)!=self.app.identity(item)):
@@ -989,6 +1008,7 @@ class Thunder:
                 if path.exists() and (sub.is_symlink() or not sub.is_file()
                         or self.app.file_hash(sub)!=self.app.file_hash(path)):
                     raise stop('入库字幕已变化，保留 NAS 下载副本')
+            check_published()
             for name,sig in bundle['entries'].items():
                 path=folder/name
                 if path.parent!=folder or path.is_symlink():raise stop('副本路径不安全')
@@ -1263,6 +1283,12 @@ class Thunder:
         try:
             files=json.loads(row['files'])
             folder,entries=self.local_sources(h,files)
+            # A restart can land between persisting a plan and creating its
+            # receive directory. Never recreate a path that held signed data.
+            target=self.folder(h)
+            if not target.exists():
+                require(not self.app.db.execute('SELECT 1 FROM thunder_parts WHERE h=?',(h,)).fetchone())
+            self.init_receive(target,bool(self.direct(h)))
             self.recover_local_batch(h,files,folder,entries)
             deadline=time.monotonic()+seconds if seconds is not None else None
             request=dict(h=h,op='next',batch=True)
@@ -1548,6 +1574,16 @@ class Thunder:
             self.app.wake.set()
             raise
 
+    @staticmethod
+    def init_receive(folder,direct):
+        folder.mkdir(mode=0o700,parents=not direct,exist_ok=True)
+        require(folder.resolve()==folder)
+        if direct:
+            # Keep intermediate media out of library scans, including interrupted jobs.
+            sentinel=folder/'.ignore'
+            if not os.path.lexists(sentinel):sentinel.touch(exist_ok=False)
+            require(not sentinel.is_symlink() and sentinel.is_file() and sentinel.stat().st_size==0)
+
     def receive(self,p,data,row,now,received_digest,*,local=False):
         h=row['h']
         db=self.app.db
@@ -1607,12 +1643,7 @@ class Thunder:
                 msg='迅雷顺序写入目标盘' if direct else '迅雷回传至 NAS SSD'
                 if self.share:msg='NAS 正在从共享 SSD 顺序写入'
                 db.execute('UPDATE thunder_jobs SET files=?,detail=?,pct=0 WHERE h=?',(raw,msg,h))
-            folder.mkdir(mode=0o700,parents=not direct,exist_ok=True)
-            if direct:
-                # Keep intermediate media out of library scans, including interrupted jobs.
-                sentinel=folder/'.ignore'
-                if not sentinel.exists():sentinel.touch(exist_ok=False)
-                require(not sentinel.is_symlink() and sentinel.is_file() and sentinel.stat().st_size==0)
+            self.init_receive(folder,direct)
             if self.share:
                 if not row['files']:
                     db.execute('UPDATE thunder_space SET received=MAX(received,?) WHERE h=?',

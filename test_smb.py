@@ -202,6 +202,29 @@ class SharedDiskTests(unittest.TestCase):
         self.t.copy_local()
         self.assertTrue(self.t.row(self.h)['ready'])
 
+    def test_plan_recovery_before_receive_directory(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        folder=self.t.folder(self.h)
+        (folder/'.ignore').unlink()
+        folder.rmdir()
+        self.t.copy_local()
+        self.assertTrue(self.t.row(self.h)['ready'])
+        self.assertEqual((folder/'clip.mp4').read_bytes(),self.data)
+        self.assertFalse((folder/'.ignore').exists())
+
+    def test_no_recreate_after_partial_lost(self):
+        p=self.finish(self.poll()[0])
+        self.t.dispatch(p,None)
+        folder=self.t.folder(self.h)
+        (folder/'.ignore').unlink()
+        folder.rmdir()
+        self.app.db.execute("INSERT INTO thunder_parts VALUES(?,0,'lost')",(self.h,))
+        self.t.copy_local()
+        self.assertFalse(folder.exists())
+        self.assertFalse(self.t.row(self.h)['ready'])
+        self.assertIn('错误',self.t.row(self.h)['detail'])
+
     def test_smb_plan_owns_transfer(self):
         p=self.finish(self.poll()[0])
         self.t.dispatch(p,None)

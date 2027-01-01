@@ -195,6 +195,18 @@ sandbox.api=async p=>{
  assert.equal(deleted,before);
  assert.equal(receipts.at(-1),false);
  assert.equal(guarded,true);
+ const respond=sandbox.api;
+ sandbox.api=async r=>{
+   const res=await respond(r);
+   return r.op==='yieldPermit'?{...res,limit:10}:res;
+ };
+ calls=0;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,progress:{downloaded:3000}}:running;
+ await sandbox.job({...active});
+ assert.equal(deleted,before);
+ assert.equal(receipts.at(-1),false);
+ assert.equal(guarded,true);
+ sandbox.api=respond;
  sandbox.xunlei.tasks.detail=async()=>running;
  sandbox.xunlei.tasks.delete=async opt=>{assert.equal(opt.id,'712');assert.equal(opt.deleteFiles,true);deleted++;return {deleted:true}};
  await sandbox.job({...active});

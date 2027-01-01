@@ -268,10 +268,12 @@ async function yieldSlow(p){
   const elapsed=Date.now()-start;
   const delta=latest?.progress?.downloaded-check.progress.downloaded;
   const mark='yield-'+permit;
-  const verified=ownedDownload(p,latest,path)&&latest.size===check.size&&Number.isSafeInteger(maxReceived);
-  if(verified&&latest.progress.downloaded>maxReceived){
+  const verified=ownedDownload(p,latest,path)&&latest.size===check.size&&Number.isSafeInteger(maxReceived)&&
+    delta>=0&&Number.isSafeInteger(limit)&&limit>0;
+  if(verified&&(latest.progress.downloaded>maxReceived||elapsed<0||elapsed>=5000||delta>=limit*Math.max(0.1,elapsed/1000))){
+    // No delete was attempted. Re-evaluate only after a fresh slow interval.
     localStorage.setItem(mark,'protected:'+tid);
-  }else if(verified&&elapsed>=0&&elapsed<5000&&delta>=0&&delta<limit*Math.max(0.1,elapsed/1000)){
+  }else if(verified){
     localStorage.setItem(mark,'pending:'+tid);
     const result=await xunlei.tasks.delete({id:tid,deleteFiles:true});
     localStorage.setItem(mark,(result?.deleted===true?'deleted:':'kept:')+tid);
