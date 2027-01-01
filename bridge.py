@@ -1165,6 +1165,12 @@ class Bridge:
             stem=code
         if re.fullmatch(r'HEYDOUGA-\d{4}-\d{3,4}',code) and re.fullmatch(resource_pattern(code),stem,re.I):
             return code
+        # The series title repeats the CWPBD serial. Only ignore that
+        # adjacent title when both numbers match the requested edition.
+        if re.fullmatch(r'CWPBD-\d{2,6}',code):
+            serial=code.split('-')[1].lstrip('0') or '0'
+            stem=re.sub(r'(?i)(?<![a-z0-9])CWPBD[-_ ]+0*'+serial+
+                        r' +CATWALK +POISON +0*'+serial+r'(?![a-z0-9])',code,stem)
         actual=filename_code(stem)
         # No name hint is common; contradictory identifiers must not be treated as no hint.
         tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',stem)

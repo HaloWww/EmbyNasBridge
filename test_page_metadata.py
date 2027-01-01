@@ -209,6 +209,17 @@ class PageTest(unittest.TestCase):
             self.assertFalse(files)
             self.assertEqual(note.call_args.kwargs['level'],'warn')
 
+    def test_catwalk_poison_series(self):
+        def check(name):
+            return self.b.check_title(dict(code='CWPBD-138'),Path(name+'.mp4'))
+        title='CWPBD-138 CATWALK POISON 138'
+        self.assertEqual(check(title+' Example (Blu-ray) [1080p]'),'CWPBD-138')
+        self.assertEqual(check('cwpbd_138 Catwalk Poison 138'),'CWPBD-138')
+        for bad in ('CWPBD-139 CATWALK POISON 138','CWPBD-138 CATWALK POISON 139',
+                    'CWPBD-138 POISON 138','CATWALK POISON 138',title+' XYZ-987',
+                    title+'-CD2',title+' CWPBD-139',title+'0'):
+            with self.subTest(name=bad),self.assertRaises(bridge.Stop):check(bad)
+
     def test_javdb_editions(self):
         for i,(code,name) in enumerate([('CWPBD-99','CWPBD-099-C-4K.60帧.mp4'),
                 ('MKBD-S77','av4ch.com@MKBD-S77.iso'),('SKY-247','SKY-247 黄金天使 Vol.22 中文标题.mp4'),
