@@ -225,10 +225,10 @@ function taskView(root){
  trace.append(make('summary','历史事件 · 最近 100 条（不是当前错误列表）'),events);
  const find=make('input',''),prev=make('button','上一页'),next=make('button','下一页'),pageInfo=make('small','');
  const filters=make('div','');filters.className='task-filters';
- const pending=make('button','零字节失败（待核对）'),batch=make('div',''),submit=make('button','提交已填链接'),remove=make('button','只删除 Bridge 记录');
+ const pending=make('button','零字节失败（待核对）'),batch=make('div',''),submit=make('button','提交已填链接'),remove=make('button','同步删除任务和下载文件');
  let onlyEmpty=false;
  batch.className='task-filters';batch.hidden=true;
- batch.append(make('small','只列出迅雷已确认失败且下载量为 0 字节的任务。0 字节不等于链接失效，也可能是磁盘空间或文件创建问题。先核对迅雷原始原因；补链保留原版本、字幕和刮削资料，换链或删除 Bridge 记录均不会清除迅雷旧任务。'),submit,remove);
+ batch.append(make('small','只列出迅雷已确认失败且下载量为 0 字节的任务。0 字节不等于链接失效，也可能是磁盘空间或文件创建问题。先核对迅雷原始原因；补链保留原版本、字幕和刮削资料，换链保留旧任务。删除会同步清理迅雷任务及下载文件，正在下载或已有进度时停止清理。'),submit,remove);
  filters.append(find,pending,prev,pageInfo,next);
  root.append(filters,batch,stamp,failureAudit,trace,disks,list);
  const rows=new Map();
@@ -254,7 +254,7 @@ function taskView(root){
     items.push({h,tid,code,...(action==='replace'?{link:link.value.trim()}:{})});
   }
   if(!items.length)return msg(action==='replace'?'请先填写新链接':'请先勾选要删除的任务',true);
-  const hint=action==='replace'?'请确认原迅雷故障确为链接失效、新链接与原番号及版本一致。重新排队会保留旧迅雷任务。继续？':'永久删除勾选的 Bridge 任务、原链接、日志和关联资料？此操作不会删除迅雷端任务记录、下载文件或已入库影片。';
+  const hint=action==='replace'?'请确认原迅雷故障确为链接失效、新链接与原番号及版本一致。重新排队会保留旧迅雷任务。继续？':'确认删除勾选的中转记录和关联资料，并同步删除对应迅雷任务及下载文件？已入库影片不受影响。';
   if(!confirm(hint+'\n'+items.map(i=>i.code).join('、')))return;
   submit.disabled=remove.disabled=true;
   try{
@@ -306,6 +306,10 @@ function taskView(root){
     '）；终态历史绑定 '+history+'（'+breakdown('terminal-error',history)+'）；旧尝试 '+retired+'（'+breakdown('retired',retired)+
     '）；本机未关联观测（'+breakdown('unmatched-local-claim')+'）。'+(f.latest?' 最近观测 '+new Date(f.latest*1000).toLocaleTimeString():' 等待新版助手观测。')+
     '；超过15分钟未重新核对 '+Object.values(f.stale||{}).reduce((sum,n)=>sum+count(n),0)+'。迅雷等待不代表故障恢复，也可能保留失效链接提示。仅核对本助手创建的绑定，不是迅雷全客户端总数；未自动重试或删除。';
+   if(data.deletions?.length){
+    const labels={pending:'等待迅雷确认',deleted:'已删除',missing:'任务已不存在',active:'状态或进度变化，已保留',identity:'目录或编号不符',claim:'绑定变化',files:'路径待核对',blocked:'存在冲突',residue:'有残留文件',refused:'迅雷拒绝删除'};
+    failureAudit.append(make('p','同步删除 · '+data.deletions.map(x=>x.code+' #'+x.tid+' '+(labels[x.state]||'待核对')).join('、')));
+   }
    if(data.nativeErrors?.length){
     const rows=data.nativeErrors.map(r=>(r.code||'未关联')+' #'+r.tid+'（'+({current:'当前',old:'旧绑定',history:'已结束'}[r.kind]||'待核对')+'）');
     failureAudit.append(make('p','迅雷最近报告失败的任务 · '+rows.join('、')));
@@ -341,6 +345,12 @@ function taskView(root){
    const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'正在核对任务',armed:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'零字节失败 · 原因待核对':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    const historicalError=['done','cancelled','skipped'].includes(t.phase);
+   if(t.resourceKind||t.sizeBytes){
+    const size=t.sizeBytes?(t.sizeKind==='exact'?'':'约 ')+(t.sizeBytes/2**30).toFixed(3)+' GiB':'大小待确认';
+    const tag=make('small',(t.resourceKind?t.resourceKind+' · ':'')+size+(t.resourceKind?' · '+t.h.slice(0,10):''));
+    tag.title=(t.sizeBytes?t.sizeBytes.toLocaleString()+' 字节 · ':'')+(t.resourceKind?'资源标识 '+t.h+'，同一标识表示同一资源':'导入文件大小');
+    summary.append(tag);
+   }
    if(t.native){
     const n=t.native,label={error:'失败',ready:'就绪',pause:'暂停',done:'已完成',running:'下载中',wait:'等待',missing:'未找到',unverified:'未核实'}[n.status]||'未知';
     extra.append(make('p',(n.stale?'迅雷上次记录（已过期）':'迅雷最近状态')+' · '+label+' · '+new Date(n.at*1000).toLocaleTimeString()+(n.received!=null?' · '+n.received+' 字节':'')));

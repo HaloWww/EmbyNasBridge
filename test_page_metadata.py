@@ -95,6 +95,23 @@ class PageTest(unittest.TestCase):
         self.assertEqual(b.load_page(old,CODE),b.load_page(new,CODE))
         self.assertEqual(b.db.execute("SELECT url FROM task_origins WHERE h=?",(new,)).fetchone()[0],url)
         with self.assertRaises(bridge.Stop):b.enqueue(request)
+        with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
+            bridge.Bridge.check_previous(b.db,CODE,old)
+
+    def test_delete_is_bound_to_failed_claim(self):
+        b=self.b
+        t=b.thunder
+        h=self.submit()['h']
+        row=t.row(h)
+        t.queue_delete(b.db,h,row['nonce'],'123',CODE,False)
+        request=dict(b.db.execute('SELECT * FROM thunder_deletions').fetchone())
+        request['op']='deleteCheck'
+        self.assertFalse(t.dispatch(request,None).get('allowed'))
+        b.db.execute('DELETE FROM tasks WHERE h=?',(h,))
+        self.assertTrue(t.dispatch(request,None)['allowed'])
+        for _ in range(2):
+            self.assertTrue(t.dispatch(dict(request,op='deleteReceipt',result='deleted'),None)['accepted'])
+        self.assertFalse(t.dispatch(request,None).get('allowed'))
 
     def test_persist_duplicate_cancel_and_done(self):
         task=self.submit()

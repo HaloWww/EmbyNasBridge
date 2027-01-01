@@ -344,10 +344,36 @@ async function reportProgress(p,bytes,pct){
   if(p.scheduler)progressAck.set(p.nonce,{at:now,tid:p.tid,pct,...bytes});
   if(answer?.checkSlow==='requeue-v2'&&bytes.active&&p.scheduler)return yieldSlow(p);
 }
+async function deleteClaim(p,slot,path){
+  if(!/^[0-9]{1,24}$/.test(p.tid)||!/^[0-9a-f]{32}$/.test(p.token))return;
+  const request={h:p.h,nonce:p.nonce,tid:p.tid,token:p.token};
+  async function ack(result){
+    const reply=await api({...request,op:'deleteReceipt',result});
+    if(reply.accepted&&['missing','deleted'].includes(result)&&
+       [p.tid,'removed:'+p.token].includes(localStorage.getItem(slot)))localStorage.removeItem(slot);
+  }
+  if(localStorage.getItem(slot)==='removed:'+p.token)return ack('deleted');
+  if(localStorage.getItem(slot)!==p.tid)return ack('claim');
+  if(!(await api({...request,op:'deleteCheck'})).allowed)return ack('blocked');
+  let d;
+  try{d=await xunlei.tasks.detail({id:p.tid})}
+  catch(e){if(errorIs(e,/\b(?:task_)?not_found\b/i))return ack('missing');throw e}
+  if(!d||String(d.id)!==p.tid||localStorage.getItem(slot)!==p.tid||
+     !inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return ack('identity');
+  if(d.progress?.downloaded!==0||!(p.historical?['error']:['error','wait','pause','paused']).includes(d.status))
+    return ack('active');
+  const list=d.meta?.res?.files;
+  if(list!=null&&(!Array.isArray(list)||!list.every(safeFile)))return ack('files');
+  const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
+  if(result?.deleted!==true)return ack('refused');
+  localStorage.setItem(slot,'removed:'+p.token);
+  return ack('deleted');
+}
 async function job(p){
   if(!/^[0-9a-f]{40}$/.test(p.h)||!/^[0-9a-f]{32}$/.test(p.nonce))throw Error('Invalid job');
   const slot='claim-'+p.nonce;
   const path='T:\\Downloads\\'+p.h;
+  if(p.action==='deleteV1')return deleteClaim(p,slot,path);
   if(p.action==='yieldReceipt')return yieldReceipt(p);
   if(p.action==='cleanup'){
     progressAck.delete(p.nonce);
@@ -586,7 +612,7 @@ function maybeAuditFailures(jobs){
 const running=new Map();
 let stablePolls=0,lastQueue='';
 async function tick(){
-  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true});
+  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true,deleteV1:true});
   const jobs=p.jobs||(p.h?[p]:[]);
   if(p.failureAudit===true)maybeAuditFailures(jobs);
   if(progressAck.size){

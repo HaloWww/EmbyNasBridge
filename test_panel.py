@@ -226,6 +226,8 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         result=call('live',opened=[],onlyEmpty=True)
         assert result['emptyCount']==2 and set(by_id(result))=={first,second}
         assert by_id(result)[first]['emptyId']=='1'
+        assert by_id(result)[first]['sizeBytes']==123456 and by_id(result)[first]['resourceKind']=='ED2K'
+        assert by_id(result)[second]['sizeKind']=='estimate'
         items=[dict(h=first,code='TEST-201',tid='1'),dict(h=second,code='TEST-202',tid='2')]
         call('resolve-empty',400,action='delete',items=[items[0],dict(items[1],tid='old')])
         assert call('live',onlyEmpty=True)['total']==2
@@ -236,10 +238,15 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert not db.execute('SELECT 1 FROM tasks WHERE h=?',(second,)).fetchone()
         old=db.execute('SELECT tid,received,reason FROM thunder_retired_claims WHERE h=?',(second,)).fetchone()
         assert tuple(old)==('2',0,'delete-bridge-record')
+        assert db.execute('SELECT count(*) FROM thunder_deletions').fetchone()[0]==1
+        assert tuple(db.execute('SELECT tid,code,state FROM thunder_deletions').fetchone())==('2','TEST-202','pending')
+        assert call('live')['deletions'][0]['state']=='pending'
         new='4'*40
         assert call('resolve-empty',action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+new)])['changed']==1
         old=db.execute('SELECT nonce,tid,received,reason FROM thunder_retired_claims WHERE h=?',(first,)).fetchone()
         assert tuple(old)==(first[:32],'1',0,'replace-link')
+        assert db.execute('SELECT count(*) FROM thunder_deletions').fetchone()[0]==1
+        assert db.execute('SELECT h FROM thunder_link_history WHERE code=?',('TEST-201',)).fetchone()[0]==first
         summary=client.post(url+'/tasks',json={'view':'failure-audit'},headers={'Authorization':'Bearer '+env['TOKEN']})
         assert summary.ok and summary.json()['tracked']['retired']==2 and 'TEST-201' not in summary.text and first not in summary.text
         assert client.post(url+'/tasks',json={'view':'failure-audit'}).status_code==401

@@ -147,7 +147,7 @@ assert.match(tips.MAX_DOWNLOADS,/不减少正常下载名额/);
  await flat(nodes.log).find(n=>n.textContent==='提交已填链接').onclick();
  assert.equal(action.action,'replace');assert.equal(action.items[0].link,draft.value);
  flat(list).find(n=>n.type==='checkbox').checked=true;
- await flat(nodes.log).find(n=>n.textContent==='只删除 Bridge 记录').onclick();
+ await flat(nodes.log).find(n=>n.textContent==='同步删除任务和下载文件').onclick();
  assert.equal(action.action,'delete');assert.equal(action.items[0].tid,'77');assert(!action.items[0].link);
  console.log('PASS zero-byte filter, persistent draft and selected operations');
  console.log('PASS local/estimated/unknown trigger times, independent inline logs, progress, reorder, paging and in-flight filter changes');

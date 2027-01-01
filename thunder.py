@@ -217,6 +217,12 @@ class Thunder:
         self.next_rank=0
         self.slow_client=None
         self.control_seen=None
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_deletions(
+            h TEXT,nonce TEXT,tid TEXT,code TEXT,ed2k INTEGER,historical INTEGER,token TEXT UNIQUE,
+            state TEXT,stamp INTEGER,PRIMARY KEY(h,nonce,tid))""")
+        app.db.execute("CREATE INDEX IF NOT EXISTS thunder_deletion_state ON thunder_deletions(state,stamp)")
+        app.db.execute("CREATE TABLE IF NOT EXISTS thunder_sizes(h TEXT PRIMARY KEY,bytes INTEGER,kind TEXT)")
+        app.db.execute("CREATE TABLE IF NOT EXISTS thunder_link_history(code TEXT,h TEXT,bytes INTEGER,PRIMARY KEY(code,h))")
         self.next_pause=0
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_pauses(
             h TEXT PRIMARY KEY,nonce TEXT NOT NULL,tid TEXT NOT NULL,state TEXT NOT NULL,
@@ -815,6 +821,42 @@ class Thunder:
                 group[status]=group.get(status,0)+1
         return dict(tracked=tracked,observed=counts,stale=stale,staleAfterSeconds=900,scope='bridge-owned-claims-only',readOnly=True,latest=db.execute('SELECT coalesce(max(observed),0) FROM thunder_failure_observations').fetchone()[0])
 
+    @staticmethod
+    def queue_delete(db,h,nonce,tid,code,ed2k,*,historical=False):
+        require(re.fullmatch('[0-9a-f]{40}',h) and re.fullmatch('[0-9a-f]{32}',nonce) and re.fullmatch('[0-9]{1,24}',tid))
+        db.execute("""INSERT INTO thunder_deletions(h,nonce,tid,code,ed2k,historical,token,state,stamp)
+            VALUES(?,?,?,?,?,?,?,'pending',?)""",(h,nonce,tid,code,int(ed2k),int(historical),secrets.token_hex(16),int(time.time())))
+
+    def deletion(self,p):
+        db=self.app.db
+        r=db.execute("SELECT * FROM thunder_deletions WHERE token=? AND h=? AND tid=? AND nonce=?",
+            (p.get('token'),p.get('h'),p.get('tid'),p.get('nonce'))).fetchone()
+        require(r)
+        if p['op']=='deleteCheck':
+            if r['state']!='pending':return {}
+            conflict=db.execute("""SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+                WHERE (j.h=? OR j.tid=?) AND (t.phase!='cancelled' OR j.h!=? OR ?=0)""",
+                (r['h'],r['tid'],r['h'],r['historical'])).fetchone()
+            if conflict:return {}
+            if self.share:
+                folder=self.local_root()/r['h']
+                if folder.is_symlink() or folder.resolve()!=folder:return {}
+                if r['historical'] and not self.cleared_folder(r['h']):return {}
+                if folder.exists():
+                    def fail(exc):raise exc
+                    for root,dirs,files in os.walk(folder,onerror=fail):
+                        if any((Path(root)/k).is_symlink() for k in dirs+files):return {}
+            return dict(allowed=True)
+        if r['state']!='pending':return dict(accepted=True)
+        result=p.get('result')
+        require(result in ('deleted','missing','active','identity','claim','files','refused','blocked'))
+        if result in ('deleted','missing'):
+            if self.share and not self.cleared_folder(r['h']):result='residue'
+            db.execute("""UPDATE thunder_failure_observations SET status='missing',received=NULL,observed=?
+                WHERE h=? AND nonce=? AND tid=?""",(int(time.time()),r['h'],r['nonce'],r['tid']))
+        db.execute("UPDATE thunder_deletions SET state=?,stamp=? WHERE token=?",(result,int(time.time()),r['token']))
+        return dict(accepted=True)
+
     def failure_audit_plan(self):
         db=self.app.db;cut=int(time.time())-120;out=[]
         claims=self.failure_claims(db)
@@ -923,6 +965,7 @@ class Thunder:
         # Called only for freshly enqueued magnets, never during retries or recovery.
         require(bool(self.key))
         if ed:estimate=int(ed.split('|')[3])
+        if estimate: self.app.db.execute('INSERT OR REPLACE INTO thunder_sizes VALUES(?,?,?)',(h,estimate,'exact' if ed else 'page'))
         self.app.db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,?)',
                             (h,estimate or 8*2**30))
         self.app.db.execute('INSERT OR IGNORE INTO thunder_source(h,uri) VALUES(?,?)',(h,ed))
@@ -1544,6 +1587,7 @@ class Thunder:
         now=time.monotonic()
         if self.share:
             require(p['op'] not in ('next','chunk','verify','worker','reserve','fallback') and not data)
+        if p['op'] in ('deleteCheck','deleteReceipt'):return self.deletion(p)
         if p['op']=='failureAuditPlan':return self.failure_audit_plan()
         if p['op']=='failureAuditReport':return self.failure_audit_report(p)
         if p['op']=='failureAuditDiscover':return self.failure_audit_report(p,True)
@@ -1656,6 +1700,10 @@ class Thunder:
                 job=dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri'])
                 if self.share and not row['uri']:job['probeClips']=True
                 jobs.append(job)
+            if many and p.get('deleteV1') is True:
+                request=db.execute("""SELECT h,nonce,tid,ed2k,token,historical FROM thunder_deletions
+                    WHERE state='pending' ORDER BY stamp,rowid LIMIT 1""").fetchone()
+                if request:jobs.append(dict(request,action='deleteV1'))
             if many:return dict(jobs=jobs,failureAudit=True) if p.get('failureAudit') is True else dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']
@@ -1737,6 +1785,8 @@ class Thunder:
             if row['files']:return {}
             total,received=p.get('total'),p.get('received')
             if type(total)==int and 0<total<2**50 and type(received)==int and 0<=received<=total:
+                db.execute("""INSERT INTO thunder_sizes VALUES(?,?,'exact') ON CONFLICT(h) DO UPDATE
+                    SET bytes=excluded.bytes,kind='exact' WHERE bytes!=excluded.bytes OR kind!='exact'""",(h,total))
                 db.execute('UPDATE thunder_space SET estimate=?,received=MAX(received,?) WHERE h=? AND (estimate!=? OR received<?)',
                            (total,received,h,total,received))
             elif type(received)==int and 0<received<2**50:

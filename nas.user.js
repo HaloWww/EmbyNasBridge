@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.25
+// @version      0.7.26
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -921,7 +921,7 @@ function showTask(t,server,button,restored=false){
     change.type='button';change.className='button is-small';
     change.onclick=e=>{
       if(!e.isTrusted||busy||target!==server||pageCode()!==code)return;
-      switching={h:t.h,tid:t.replaceTid,src:t.src,server};
+      switching={h:t.h,tid:t.replaceTid,src:t.src,server,size:t.sizeBytes};
       inspect();
     };
     buttons.add(change);actions.append(change);
@@ -988,7 +988,8 @@ async function send(event,button,src,item){
     const swap=switching;
     if(swap){
       if(swap.server!==server||src!==swap.src)throw Error('请选择和原任务相同的版本');
-      if(!confirm('确认替换 '+code+' 的下载链接？原任务会暂停并保留文件，新链接需重新下载。')||!current())return;
+      const fmt=n=>n?(n/2**30).toFixed(3)+' GiB':'未知';
+      if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+fmt(swap.size)+' · '+swap.h.slice(0,10)+'\n新资源 '+fmt(p.sizeBytes)+'\n原任务会暂停并保留文件，新链接需重新下载。')||!current())return;
       p.replace=swap.h;p.replaceTid=swap.tid;
     }
     withPageInfo(p,item.metadata,code);
@@ -1124,7 +1125,7 @@ async function inspect(force=false){
       const cancel=make('button','取消换链接');cancel.type='button';cancel.className='button is-small';
       cancel.onclick=()=>{if(!busy){switching=null;inspect()}};
       buttons.add(cancel);actions.append(cancel);
-      ltx.textContent+=' · 请选择另一条'+(switching.src==='LTX'?' LTX ':'普通版')+'链接';
+      ltx.textContent+=' · 原资源 '+(switching.size?(switching.size/2**30).toFixed(3)+' GiB · ':'')+switching.h.slice(0,10)+' · 请选择另一条'+(switching.src==='LTX'?' LTX ':'普通版')+'链接';
     }
     if(!switching&&info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'&&(!switching||switching.src==='LTX')){

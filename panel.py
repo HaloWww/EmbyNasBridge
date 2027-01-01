@@ -77,6 +77,18 @@ def task_context(db,task):
     h=task['h']
     row=db.execute('SELECT url FROM task_origins WHERE h=?',(h,)).fetchone()
     if row and origin(row[0]):task['origin']=origin(row[0])
+    size=db.execute("""SELECT z.bytes,z.kind,b.estimate,s.uri!='',b.received FROM thunder_space b
+        LEFT JOIN thunder_sizes z USING(h) LEFT JOIN thunder_source s USING(h) WHERE b.h=?""",(h,)).fetchone()
+    if size:
+        n,kind,estimate,ed,received=size
+        if not n and (ed or estimate!=8*2**30):n,kind=estimate,('exact' if ed else 'estimate')
+        if n:task.update(sizeBytes=n,sizeKind=kind)
+        task['resourceKind']='ED2K' if ed else '磁力'
+        task['receivedBytes']=received
+    elif task.get('mode')=='inbox':
+        entry=db.execute('SELECT identity FROM imports WHERE h=?',(h,)).fetchone()
+        bits=entry[0].split(':') if entry and entry[0] else []
+        if len(bits)==5 and bits[2].isdigit():task.update(sizeBytes=int(bits[2]),sizeKind='exact')
     if task['error'] or task['phase']=='waiting':
         obs=db.execute("""SELECT f.status,f.received,f.observed FROM thunder_failure_observations f
             JOIN thunder_jobs j USING(h,nonce,tid) WHERE j.h=?""",(h,)).fetchone()
@@ -188,7 +200,9 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
         LEFT JOIN thunder_jobs j ON j.h=f.h AND j.nonce=f.nonce AND j.tid=f.tid
         WHERE f.status='error' AND f.observed>=? AND (j.tid IS NULL OR t.error!='' OR (t.phase='waiting' AND f.scope='active'))
         ORDER BY f.observed DESC LIMIT 100""",(int(time.time())-900,))] if audit else []
-    return dict(nativeErrors=failures,failureAudit=audit(app.db) if audit else None,tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
+    removals=[dict(r) for r in app.db.execute("""SELECT code,tid,state FROM thunder_deletions
+        WHERE state NOT IN ('deleted','missing') OR stamp>=? ORDER BY stamp DESC LIMIT 50""",(int(time.time())-600,))] if audit else []
+    return dict(deletions=removals,nativeErrors=failures,failureAudit=audit(app.db) if audit else None,tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):

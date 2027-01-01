@@ -926,6 +926,9 @@ class Bridge:
                     for table in ('thunder_pauses','thunder_offers','thunder_yields','thunder_targets','deferred','index_wait'):
                         db.execute('DELETE FROM '+table+' WHERE h=?',(h,))
                     if action=='delete':
+                        claim=db.execute('SELECT nonce,tid,ed2k FROM thunder_retired_claims WHERE h=? AND tid=? AND nonce=(SELECT nonce FROM thunder_jobs WHERE h=?)',(h,item['tid'],h)).fetchone()
+                        Thunder.queue_delete(db,h,claim[0],claim[1],code,claim[2])
+                        db.execute('DELETE FROM thunder_sizes WHERE h=?',(h,))
                         for table in ('thunder_jobs','thunder_source','thunder_space','replacements','clips','coexist','keep_both','events'):
                             db.execute('DELETE FROM '+table+' WHERE h=?',(h,))
                         db.execute('DELETE FROM tasks WHERE h=?',(h,))
@@ -939,6 +942,10 @@ class Bridge:
                             raise Stop(code+' 的新链接已在任务列表中')
                         if self.thunder.share and os.path.lexists(self.thunder.local_root()/new):
                             raise Stop(code+' 的新链接已有下载目录，请核对')
+                        Bridge.check_previous(db,code,new)
+                        Bridge.remember_link(db,code,h)
+                        db.execute('DELETE FROM thunder_sizes WHERE h=?',(h,))
+                        if ed:db.execute("INSERT INTO thunder_sizes VALUES(?,?,'exact')",(new,int(ed.split('|')[3])))
                         # Keep the version, original timestamps, logs, scrape data
                         # and subtitle address. Reuse the cached subtitle locally.
                         sub=db.execute('SELECT url FROM ltx_subtitles WHERE h=?',(h,)).fetchone()
@@ -969,6 +976,19 @@ class Bridge:
         self.wake.set()
         return dict(changed=len(changed))
 
+    @staticmethod
+    def remember_link(db,code,h):
+        db.execute("""INSERT OR REPLACE INTO thunder_link_history SELECT ?,?,coalesce(
+            (SELECT bytes FROM thunder_sizes WHERE h=?),
+            (SELECT nullif(estimate,8589934592) FROM thunder_space WHERE h=?))""",(code,h,h,h))
+
+    @staticmethod
+    def check_previous(db,code,h):
+        if db.execute('SELECT 1 FROM thunder_link_history WHERE code=? AND h=?',(code,h)).fetchone():
+            raise Stop('该资源之前已经换掉，请选择其他链接')
+        if db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state NOT IN ('missing','deleted')",(h,)).fetchone():
+            raise Stop('旧任务尚未清理，请先核对迅雷状态')
+
     def switch_link(self,p,c,h,ed,estimate,url):
         old=p['replace']
         if not isinstance(old,str) or not re.fullmatch('[a-f0-9]{40}',old) or not url:
@@ -989,6 +1009,7 @@ class Bridge:
                 if not t or t['tid']!=p.get('replaceTid'):raise Stop('任务或版本已变化，请刷新后选择同版本链接')
                 if db.execute('SELECT 1 FROM tasks WHERE h=? UNION ALL SELECT 1 FROM thunder_jobs WHERE h=?',(h,h)).fetchone():
                     raise Stop('此链接已在任务列表中')
+                self.check_previous(db,c,h)
                 if self.thunder.share and os.path.lexists(self.thunder.local_root()/h):raise Stop('新链接已有下载目录，请核对')
                 if t['phase']=='queued':
                     if t['tid'] or t['error']:raise Stop('任务状态已变化')
@@ -1015,6 +1036,7 @@ class Bridge:
                     raise Stop('已有文件处理记录，不能换链')
                 db.execute('SAVEPOINT switch_link')
                 try:
+                    self.remember_link(db,c,old)
                     db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(old,))
                     db.execute('DELETE FROM thunder_pauses WHERE h=?',(old,))
                     self.thunder.assign(h,ed,estimate)
@@ -1052,6 +1074,8 @@ class Bridge:
         # Targeted, live lookup. Publishing and retirement still recheck identity.
         hits=self.matches(c,rows=self.candidates(c).values())
         with gate:
+            if self.db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state NOT IN ('missing','deleted')",(h,)).fetchone():
+                raise Stop('迅雷旧任务清理未完成，暂不能重新提交')
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
