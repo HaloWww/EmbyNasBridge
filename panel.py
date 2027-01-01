@@ -81,7 +81,8 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
     total=app.db.execute('SELECT count(*) FROM tasks WHERE '+condition,params).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
     query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
-        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState
+        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState,
+        coalesce(y.moves,0) AS moves
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
         LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
         WHERE """+condition+""" ORDER BY CASE WHEN tasks.h=? THEN 0
@@ -93,17 +94,29 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
         LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
     tasks=[]
+    policy=app.thunder.slow_policy() if hasattr(app,'thunder') else None
     for row in app.db.execute(query,(*params,running,20*page)):
         task=dict(row)
         if task['h'] in pending:task['emptyId']=pending[task['h']]
+        if task['phase'] not in ('queued','waiting'):task.pop('moves')
+        elif (task['phase']=='queued' and policy and policy[3] and not task['error']):
+            task['slowMinutes']=policy[0]//60
+            if task['moves']>=2:
+                task['retryMinutes']=app.thunder.slow_wait(policy,1,None,task['moves'])//60
         if task['phase']=='waiting' and not task['error']:
             sample=app.thunder.samples.get(task['h'])
             if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
                 task['speedKiB']=round(sample['rate']/1024,1)
-                policy=sample['identity'][2]
-                wait=app.thunder.slow_wait(policy,sample['last'],sample['total'])
-                if policy[3] and wait>policy[0]:
-                    task['protectedMinutes']=wait//60
+                if (policy and policy[3] and policy==sample['identity'][2] and not task['pauseState']
+                        and task['rotation'] not in ('kept','issued','residue')):
+                    received,total=sample['last'],sample['total']
+                    wait=app.thunder.slow_wait(policy,received,total,task['moves'])
+                    task['slowMinutes']=wait//60
+                    if wait>policy[0]:
+                        if app.thunder.slow_wait(policy,received,total)==wait:
+                            task['protectedMinutes']=wait//60
+                        else:task['retryMinutes']=wait//60
+                    if sample.get('guarding'):task['guarding']=True
                 if sample['rate']<policy[1]:
                     task['slowSeconds']=int(sample['at']-sample['start'])
         task['createdEstimated']=bool(task['createdEstimated'])

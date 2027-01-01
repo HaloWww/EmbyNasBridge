@@ -104,6 +104,66 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.phase(h),'queued')
         self.assertFalse(self.t.can_yield(h,5,0))
 
+    def test_retry_history_only_counts_confirmed_deletions(self):
+        self.db.execute('CREATE TABLE events(h TEXT,detail TEXT)')
+        self.db.execute('ALTER TABLE thunder_yields DROP COLUMN moves')
+        h=self.keys[0]
+        self.db.execute("INSERT INTO thunder_yields(h,state) VALUES(?,'moved')",(h,))
+        for detail in ['低速已让位，排队等待重新下载']*3+['持续低速，迅雷已清理临时文件，保留链接']*2:
+            self.db.execute('INSERT INTO events VALUES(?,?)',(h,detail))
+        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
+        moves=lambda:self.db.execute('SELECT moves FROM thunder_yields WHERE h=?',(h,)).fetchone()[0]
+        self.assertEqual(moves(),2)
+        self.db.execute("DELETE FROM events")
+        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
+        self.assertEqual(moves(),2)
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        j=self.t.row(h)
+        m=dict(h=h,nonce=j['nonce'],tid=j['tid'],protocol='requeue-v2',received=0,total=9000000000)
+        for _ in range(19):
+            self.clock+=10
+            answer=self.t.dispatch(dict(m,op='progress',active=True,pct=0),None)
+        self.assertTrue(answer['checkSlow'])
+        grant=self.t.dispatch(dict(m,op='yieldPermit'),None)
+        self.assertEqual(grant['maxReceived'],0)
+        reply=dict(m,op='yieldReceipt',permit=grant['permit'],deleted=True)
+        for _ in range(2):self.assertTrue(self.t.dispatch(reply,None)['accepted'])
+        self.assertEqual(moves(),3)
+
+    def test_progress_guard_and_stalled_release(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
+        h=self.keys[0]
+        self.db.execute("INSERT INTO thunder_yields(h,state,moves) VALUES(?,'moved',2)",(h,))
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        policy=self.t.slow_policy()
+        self.assertEqual([self.t.slow_wait(policy,1,None,n) for n in range(6)],[180,180,360,720,1440,1440])
+        self.assertEqual(self.t.slow_wait(policy,0,9000000000,5),180)
+        self.assertEqual(self.t.slow_wait(policy,95,100,5),1800)
+        j=self.t.row(h)
+        m=dict(h=h,nonce=j['nonce'],tid=j['tid'],protocol='requeue-v2',received=32*2**20,total=9000000000)
+        def progress(advance):
+            self.clock+=10
+            m['received']+=advance
+            return self.t.dispatch(dict(m,op='progress',active=True,pct=1),None)
+        for _ in range(49):self.assertFalse(progress(100000))
+        self.assertTrue(self.t.samples[h]['guarding'])
+        self.assertFalse(self.t.dispatch(dict(m,op='yieldPermit'),None))
+        for _ in range(9):self.assertFalse(progress(0))
+        self.assertFalse(self.t.samples[h]['guarding'])
+        for _ in range(35):self.assertFalse(progress(0))
+        self.assertTrue(progress(0)['checkSlow'])
+        self.assertIn('permit',self.t.dispatch(dict(m,op='yieldPermit'),None))
+
+    def test_repeat_protection_does_not_lock_all_slots(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
+        self.db.execute("INSERT INTO thunder_yields(h,state,moves) SELECT h,'moved',2 FROM tasks")
+        for n in range(14):
+            self.clock+=10
+            for i,h in enumerate(self.keys[:5]):
+                self.report(h,(i+1)*64*2**20+n*100000)
+        self.assertEqual([self.t.samples[h]['guarding'] for h in self.keys[:5]],[False,True,True,True,True])
+
     def test_guarded_receipt_can_retry_but_not_replay(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
         self.db.execute('UPDATE thunder_space SET estimate=9000000000')

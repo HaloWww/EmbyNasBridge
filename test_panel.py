@@ -222,3 +222,37 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert rows[b]['created'] is None and rows[a]['created']==after[a]['created']
         print('PASS restart keeps missing times unknown despite later logs')
     finally:p.terminate();p.wait()
+
+    # Reuse the isolated, migrated database after the scheduler has stopped.
+    from contextlib import closing
+    from types import SimpleNamespace
+    from thunder import Thunder
+    import panel
+    with closing(sqlite3.connect(legacy/'tasks.db')) as db:
+        db.row_factory=sqlite3.Row
+        cfg=dict(SLOW_REQUEUE='yes',SLOW_MINUTES='3',HIGH_PROGRESS_PCT='90',HIGH_PROGRESS_MINUTES='30')
+        app=SimpleNamespace(db=db,state=legacy,progress={},storage=lambda:([],{}))
+        app.thunder=Thunder(app,cfg)
+        h='9'*40
+        db.execute("INSERT INTO tasks VALUES(?,'TEST-909','JavDB','new','queued','')",(h,))
+        db.execute("INSERT INTO thunder_yields(h,state,moves) VALUES(?,'moved',3)",(h,))
+        def snapshot():return panel.live(app,cfg,search='TEST-909',opened=[])['tasks'][0]
+        row=snapshot()
+        assert (row['moves'],row['slowMinutes'],row['retryMinutes'])==(3,3,12)
+        db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(h,))
+        sample=app.thunder.samples[h]=dict(identity=('n','t',app.thunder.slow_policy()),moves=3,
+            seen=time.monotonic(),at=100,start=10,rate=0,total=100,last=0)
+        row=snapshot()
+        assert row['slowMinutes']==3 and 'retryMinutes' not in row
+        sample.update(last=60,guarding=True,rate=32768)
+        row=snapshot()
+        assert row['guarding'] and row['retryMinutes']==row['slowMinutes']==12 and 'protectedMinutes' not in row
+        sample.update(last=91)
+        row=snapshot()
+        assert row['protectedMinutes']==row['slowMinutes']==30 and 'retryMinutes' not in row
+        sample['seen']-=60
+        row=snapshot()
+        assert row['moves']==3 and not {'slowMinutes','guarding','slowSeconds'}.intersection(row)
+        db.execute("UPDATE tasks SET phase='done' WHERE h=?",(h,))
+        assert 'moves' not in snapshot()
+        print('PASS queued and active slow limits, sustained progress, high progress and stale samples')

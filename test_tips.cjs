@@ -18,6 +18,12 @@ for(const [k,label] of Object.entries(fields)){
  button.onclick();button.onclick();assert(tip.hidden);
 }
 console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, accessible descriptions');
+assert.match(tips.SLOW_MINUTES,/2 倍、4 倍、8 倍/);
+assert.match(tips.SLOW_MINUTES,/0 字节/);
+assert.match(tips.SLOW_REQUEUE,/暂缓删除/);
+assert.match(tips.SLOW_REQUEUE,/至少 2 次.*32 MiB 或 1%.*重新计时/);
+assert.match(tips.SLOW_KIB,/分钟均速.*十分之一.*8 KiB\/s/);
+assert.match(tips.MAX_DOWNLOADS,/留一路可让位/);
 
 ;(async()=>{
  const nodes={},timers=[],polls=[];
@@ -27,9 +33,9 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  }
  const data={now:100,watch:'OK',events:[{level:'info',code:'TEST-771',detail:'step',stamp:99}],
    tasks:[{code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',created:90,progress:{detail:'copy',pct:43,since:90}},
-          {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true,speedKiB:0,slowSeconds:301},
-          {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null,rotation:'moved'}],total:24};
- const pageTwo={code:'TEST-773',h:'l',mode:'new',src:'JavDB',phase:'done',created:40};
+          {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true,speedKiB:0,slowSeconds:301,moves:3,slowMinutes:12,retryMinutes:12},
+          {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null,rotation:'moved',moves:2,slowMinutes:3,retryMinutes:6}],total:24};
+ const pageTwo={code:'TEST-773',h:'l',mode:'new',src:'JavDB',phase:'done',created:40,moves:3,protectedMinutes:30};
  let delay;
  const responses=async (path,init)=>{
    assert.equal(path,'/settings/live');
@@ -50,8 +56,17 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  const list=nodes.log.children.at(-1),trace=nodes.log.children.find(n=>n.tag==='details');
  const [first,second,unknown]=list.children;
  assert(flat(second).some(n=>n.textContent==='0 KiB/s · 连续低速 5 分 1 秒'));
- assert(flat(unknown).some(n=>n.textContent==='曾移至队尾，当前保留进度'));
- console.log('PASS stalled rate, slow timer and once-only rotation status');
+ assert(flat(unknown).some(n=>n.textContent==='已让位 2 次 · 下次下载有进度时等 6 分钟，0 字节等 3 分钟'));
+ assert(flat(second).some(n=>n.textContent==='已让位 3 次 · 多次让位延长等待 · 低速等待 12 分钟'));
+ Object.assign(data.tasks[1],{slowMinutes:30,protectedMinutes:30,guarding:true,speedKiB:110});
+ delete data.tasks[1].retryMinutes;
+ await timers.shift()();
+ assert(flat(second).some(n=>n.textContent==='已让位 3 次 · 高进度保护 · 仍有明显进展，暂缓删除 · 保护结束后重新等待 30 分钟'));
+ Object.assign(data.tasks[1],{slowMinutes:3,speedKiB:0});
+ delete data.tasks[1].guarding;delete data.tasks[1].protectedMinutes;
+ await timers.shift()();
+ assert(flat(second).some(n=>n.textContent==='已让位 3 次 · 低速等待 3 分钟'));
+ console.log('PASS stalled rate, repeated moves, waiting thresholds and progress protection');
  assert.equal(first.firstChild.tag,'time');
  assert.equal(first.firstChild.dateTime,new Date(90000).toISOString());
  assert.match(first.firstChild.firstChild.textContent,/^\d\d:\d\d:\d\d$/);
@@ -86,6 +101,7 @@ console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, 
  const prev=flat(nodes.log).find(n=>n.textContent==='上一页');
  next.onclick();await timers.shift()();
  assert.equal(list.children.length,1);
+ assert(!flat(list.firstChild).some(n=>/已让位|低速等待|高进度保护/.test(n.textContent)));
  assert(log(list.firstChild).hidden);
  await timers.shift()();
  assert.deepEqual(polls.at(-1).opened,[]);

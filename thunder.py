@@ -221,6 +221,21 @@ class Thunder:
             state TEXT,tail INTEGER,stamp INTEGER,confirmed INTEGER NOT NULL DEFAULT 0)""")
         if 'confirmed' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
             app.db.execute('ALTER TABLE thunder_yields ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0')
+        if 'moves' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
+            # A completed move is logged once. Status messages on restart are
+            # not moves. Older logs may have rolled off the 2,000-event window.
+            app.db.execute('SAVEPOINT migrate_moves')
+            try:
+                app.db.execute('ALTER TABLE thunder_yields ADD COLUMN moves INTEGER NOT NULL DEFAULT 0')
+                app.db.execute("UPDATE thunder_yields SET moves=1 WHERE state='moved'")
+                if app.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+                    app.db.execute("""UPDATE thunder_yields SET moves=max(moves,(
+                        SELECT count(*) FROM events e WHERE e.h=thunder_yields.h
+                        AND e.detail LIKE '持续低速，迅雷已清理临时文件%'))""")
+            except BaseException:
+                app.db.execute('ROLLBACK TO migrate_moves')
+                raise
+            finally:app.db.execute('RELEASE migrate_moves')
         app.db.execute('CREATE INDEX IF NOT EXISTS thunder_yield_state ON thunder_yields(state,confirmed)')
         app.db.execute("""CREATE TRIGGER IF NOT EXISTS thunder_move_tail AFTER UPDATE OF state ON thunder_yields
             WHEN OLD.state='issued' AND NEW.state='moved' BEGIN
@@ -241,11 +256,34 @@ class Thunder:
                 int(self.env.get('HIGH_PROGRESS_MINUTES','30'))*60)
 
     @staticmethod
-    def slow_wait(policy,received,total):
-        # Compare actual bytes, not the rounded percentage shown by Thunder.
-        if total and received*100>total*policy[4]:
-            return max(policy[0],policy[5])
-        return policy[0]
+    def slow_wait(policy,received,total,moves=0):
+        # Zero-byte attempts still free a slot promptly. Once the same link
+        # has moved twice, give a progressing retry 2x, 4x, then 8x grace.
+        wait=policy[0]
+        if received and moves>=2:wait*=1<<min(3,moves-1)
+        if total and received*100>total*policy[4]:wait=max(wait,policy[5])
+        return wait
+
+    def guard_progress(self,h,v,now,policy):
+        # Ignore a few stray bytes. Use whole-minute progress instead of a
+        # single spike, and never protect every slot from queued work.
+        if not policy[3] or v['moves']<2 or not v['total']:return False
+        span=now-v['watch_at']
+        if span>=60:
+            rate=(v['last']-v['watch_bytes'])/span
+            v.update(watch_at=now,watch_bytes=v['last'])
+            if rate>=max(1,min(8192,policy[1]//10)):v['advancing']=now
+        if v['advancing'] is None or now-v['advancing']>=90:return False
+        if v['last']<32*2**20 and v['last']*100<v['total']:return False
+        # Leave at least one lane eligible for the usual admission checks.
+        # Guard the higher completion ratios first, with a stable tiebreaker.
+        rank=(v['last']/v['total'],h)
+        ahead=sum(1 for key,s in self.samples.items() if key!=h and s.get('total')
+                  and s.get('advancing') is not None and 0<=now-s['advancing']<90
+                  and 0<=now-s['seen']<=25 and s['identity'][2]==policy
+                  and (s['last']>=32*2**20 or s['last']*100>=s['total'])
+                  and (s['last']/s['total'],key)>rank)
+        return ahead<policy[2]-1
 
     @staticmethod
     def hold_size(size):
@@ -554,7 +592,7 @@ class Thunder:
                 or old['rate'] is None or not 0<=now-old['at']<=5 or not old['total']
                 or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
                 or n>=old['total'] or p.get('total',old['total'])!=old['total']
-                or now-old['start']<self.slow_wait(policy,n,old['total'])
+                or old.get('guarding') or now-old['start']<self.slow_wait(policy,n,old['total'],old['moves'])
                 or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
         # Allocate a new queue position even if no new tasks arrived.
@@ -569,6 +607,7 @@ class Thunder:
         cap=old['total']-1
         if now-old['start']<policy[5]:
             cap=min(cap,old['total']*policy[4]//100)
+        if not n and now-old['start']<self.slow_wait(policy,1,old['total'],old['moves']):cap=0
         return dict(permit=token,limit=policy[1],maxReceived=cap)
 
     def slow_progress(self,p,now):
@@ -585,15 +624,20 @@ class Thunder:
         # Missing heartbeats, counter resets and configuration changes break continuity.
         identity=(p['nonce'],p['tid'],policy)
         if not old or old['identity']!=identity or old['total']!=total or not 0<=now-old['seen']<=25 or n<old['last']:
-            self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None)
+            moved=self.app.db.execute('SELECT moves FROM thunder_yields WHERE h=?',(h,)).fetchone()
+            self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None,
+                                 moves=moved[0] if moved else 0,watch_at=now,watch_bytes=n,advancing=None,guarding=False)
             return {}
         old.update(seen=now,last=n)
         elapsed=now-old['at']
         if elapsed<10:return {}
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
-        if rate>=policy[1]:old['start']=now
-        if (p.get('protocol')=='requeue-v2' and total and now-old['start']>=self.slow_wait(policy,n,total)
+        guarded=self.guard_progress(h,old,now,policy)
+        if rate>=policy[1] or (old['guarding'] and not guarded):old['start']=now
+        old['guarding']=guarded
+        if (p.get('protocol')=='requeue-v2' and total and not guarded
+                and now-old['start']>=self.slow_wait(policy,n,total,old['moves'])
                 and self.can_yield(h,policy[2],n)):
             return dict(checkSlow='requeue-v2')
         return {}
@@ -644,8 +688,8 @@ class Thunder:
             return dict(accepted=True)
         # Keep the legacy tail for rollback. New scheduling uses the permit id.
         # The trigger changes claim, progress and scheduler phase atomically.
-        db.execute("""UPDATE thunder_yields SET state=?,confirmed=0,tail=(SELECT max(rowid) FROM tasks)
-            WHERE h=? AND state='issued'""",('moved' if p['deleted'] else 'kept',h))
+        db.execute("""UPDATE thunder_yields SET state=?,confirmed=0,moves=moves+?,tail=(SELECT max(rowid) FROM tasks)
+            WHERE h=? AND state='issued'""",('moved' if p['deleted'] else 'kept',int(p['deleted']),h))
         self.recheck_at.pop(h,None)
         if p['deleted']:
             self.holds.discard(h)

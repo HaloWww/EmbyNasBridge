@@ -25,6 +25,7 @@
 #log .task-main .task-toggle{background:#e5f4f0;color:#07594b;margin-left:auto}
 #log .task-main .task-toggle[aria-expanded=true]{background:#254a59;color:white}
 #log .task-extra{flex-basis:100%}#log .task-extra:empty{display:none}#log .task-extra p{margin:4px 0}
+#log .task-extra small{display:block}
 #log .task-events{grid-column:1/-1;margin:12px 0 0;max-height:260px}
 #log .task-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0;border:none;margin-bottom:8px}
 #log .task-filters[hidden]{display:none}
@@ -51,7 +52,7 @@ const el=id=>document.getElementById(id);
 const groups=[
 ['任务','进行中的任务优先。触发时间按当前设备时区显示。刷新或关闭网页不会中断 NAS 后台处理。',{}],
 ['Emby','入库目录和「存储」里的媒体库输出目录要指向同一个文件夹，路径写法可以不同。',{EMBY:'服务地址',EMBY_KEY:'API 密钥',EMBY_LIBRARY:'入库目录（Emby 去哪里找）',EMBY_FOLDER_ID:'目录 ID（可留空）'}],
-['下载器','低速删除优先于暂停让位。仅在满额且有任务可补位时执行。优先下载未尝试的任务，重试后持续低速可再次让位。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务到达时自动暂停最慢一路',SLOW_REQUEUE:'低速时删除下载文件并排到队尾',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低速阈值（KiB/s）',HIGH_PROGRESS_PCT:'高进度保护阈值（%）',HIGH_PROGRESS_MINUTES:'高进度低速等待（分钟）',POLL:'后台调度间隔（秒）'}],
+['下载器','下载名额已满且有任务可补位时才让位。优先下载未尝试的任务。多次让位后，下载仍有明显进展时暂缓删除。',{MAX_DOWNLOADS:'同时下载上限',AUTO_PAUSE:'新任务到达时自动暂停最慢一路',SLOW_REQUEUE:'低速时删除下载文件并排到队尾',SLOW_MINUTES:'连续低速时长（分钟）',SLOW_KIB:'低速阈值（KiB/s）',HIGH_PROGRESS_PCT:'高进度保护阈值（%）',HIGH_PROGRESS_MINUTES:'高进度低速等待（分钟）',POLL:'后台调度间隔（秒）'}],
 ['存储','下载完成后先刮削，再直接写入目标目录。同盘优先克隆，跨盘顺序复制一次。',{SSD:'服务看到的 SSD 下载目录',SCRATCH:'刮削临时目录（可用 tmpfs）',STATE:'任务数据库目录',LIBRARY:'媒体库输出目录（影片最终存放位置）',SSD_RESERVE_GIB:'SSD 预留（GiB）',RESERVE_GIB:'媒体盘预留（GiB）',ALLOW_SHARED_DEVICE:'允许缓存与媒体库同卷'}],
 ['版本管理','按视频流分辨率添加 4K 标签。开启覆盖时，原版为 4K 或分辨率不明会保留两版。',{LTX_REPLACE:'Emby 已有普通版时'}],
 ['自动导入','把下载好的影片放进独立目录，文件名带番号，如 ABC-123.mp4 或 ABC-123-LTX.mkv。包含子目录。同文件系统直接移动；跨盘顺序写入一次，Emby 确认收录后清理源视频。',{WATCH_DIR:'原导入目录（留空关闭）',WATCH_LTX:'原目录全部按 LTX 导入',WATCH_NORMAL_DIR:'普通版导入目录（留空关闭）',WATCH_INTERVAL:'每隔多久检查一次（秒）',WATCH_STABLE:'文件不再变化多久才入库（秒）'}],
@@ -69,13 +70,13 @@ const tips={
  EMBY_KEY:'让服务查询已有影片并通知 Emby 刷新。到 Emby 控制台生成 API 密钥，不是登录密码。',
  EMBY_LIBRARY:'告诉 Emby 去哪里找新片，不负责写文件。要和「媒体库输出目录」指向同一文件夹。用 Docker 时填容器里看到的路径。',
  EMBY_FOLDER_ID:'填上面这个文件夹在 Emby 里的数字编号。填了会额外刷新该目录；不填只发入库通知。换目录后记得更新或清空。',
- MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。迅雷先预留空间，先下完的先回传，媒体盘一次只写一部。',
- SLOW_REQUEUE:'开启后会删除低速迅雷任务和下载文件，保留链接、字幕地址及刮削资料。轮到它时从头下载。剩余任务不超过并发上限时不删除。',
+ MAX_DOWNLOADS:'最多同时下载几部影片，填 1–32。先预留空间，先下完的先入库。持续下载保护最多覆盖并发数减 1 路，优先保护进度高的任务，留一路可让位。',
+ SLOW_REQUEUE:'开启后优先于自动暂停。让位时删除迅雷任务和下载文件，保留链接、字幕地址及刮削资料，排到队尾从头下载。已让位至少 2 次，本轮下载达到 32 MiB 或 1%，且分钟均速达标时暂缓删除。保护结束后重新计时。',
  AUTO_PAUSE:'需要虚拟机上的暂停控制器。一次只暂停一条，保留文件和迅雷任务。控制器离线时等下载自然完成，手动暂停的任务由你恢复。',
- SLOW_MINUTES:'连续低于阈值达到这个时长才让位。修改后重新计时，填 1–1440 分钟。',
+ SLOW_MINUTES:'连续低速多久才让位，填 1–1440 分钟。让位 2 次、3 次、4 次及以上后，有下载进度时分别等 2 倍、4 倍、8 倍时间。0 字节仍按原时长。修改后重新计时。',
  HIGH_PROGRESS_PCT:'已下载比例超过这个值才延长等待。按实际字节判断，填 1–99。',
- HIGH_PROGRESS_MINUTES:'进入保护后，连续低速满这么多分钟才让位，包含此前连续低速的时间。填 1–10080，不会短于普通等待时间。修改后重新计时。',
- SLOW_KIB:'每约 10 秒按新增字节计算平均速度。达到阈值就重新计时。关闭低速删除后只提醒。',
+ HIGH_PROGRESS_MINUTES:'高进度时至少等多久，填 1–10080 分钟。与普通等待、多次让位延长的时间取最长值。已连续低速的时间也算在内，修改后重新计时。',
+ SLOW_KIB:'约每 10 秒算一次均速，达到阈值就重新计时。另按整分钟观察下载进展，最近 90 秒内有一次分钟均速达到阈值的十分之一即可申请保护，要求最高为 8 KiB/s。关闭低速删除后只提醒。',
  POLL:'每轮检查下载进度后等多久再查，填 2–3600 秒。越短越快发现下载完成，但查询更频繁。',
  SSD:'服务从这里读取下载好的文件。填 NAS 上对应的 SSD 文件夹，不是机械盘的最终存放位置。',
  SCRATCH:'刮削时临时存放封面等小文件，不存整部电影。可用 SSD 或已建好的内存盘目录。',
@@ -317,10 +318,26 @@ function taskView(root){
    const pauseLabel={manual:'已手动暂停',paused:'已暂停让位，保留进度',request:'正在核对任务',armed:'等待确认暂停',resume:'等待恢复下载'}[t.pauseState];
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'待补链接 · 0 字节':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    if(t.error){const error=make('p',t.error);error.className='bad';extra.append(error)}
-   if(t.protectedMinutes)extra.append(make('small','高进度保护 · 连续低速满 '+t.protectedMinutes+' 分钟才让位'));
    if(t.speedKiB!=null)extra.append(make('small',t.speedKiB+' KiB/s'+(t.slowSeconds!=null?' · 连续低速 '+Math.floor(t.slowSeconds/60)+' 分 '+t.slowSeconds%60+' 秒':'')));
-   if(t.rotation&&['queued','waiting'].includes(t.phase))extra.append(make('small',
-      t.rotation==='residue'?'已释放名额，保留残留文件，每 30 秒自动复查':t.rotation==='issued'?'等待迅雷确认临时文件清理':t.rotation==='moved'?'曾移至队尾，当前保留进度':'保留原下载任务'));
+   if(['queued','waiting'].includes(t.phase)){
+    const info=[];
+    if(t.moves>0)info.push('已让位 '+t.moves+' 次');
+    else if(t.rotation==='moved')info.push('曾移至队尾');
+    if(t.rotation==='residue')info.push('已释放名额，保留残留文件，每 30 秒自动复查');
+    else if(t.rotation==='issued')info.push('等待迅雷确认临时文件清理');
+    else if(t.rotation==='kept')info.push('未确认删除，保留原下载任务');
+    else if(!t.error&&!pauseLabel){
+     if(t.phase==='queued'&&t.retryMinutes)info.push('下次下载有进度时等 '+t.retryMinutes+' 分钟，0 字节等 '+t.slowMinutes+' 分钟');
+     else{
+      if(t.protectedMinutes)info.push('高进度保护');
+      else if(t.retryMinutes)info.push('多次让位延长等待');
+      const minutes=t.slowMinutes||t.protectedMinutes;
+      if(t.guarding)info.push('仍有明显进展，暂缓删除');
+      if(minutes)info.push((t.guarding?'保护结束后重新等待 ':'低速等待 ')+minutes+' 分钟');
+     }
+    }
+    if(info.length)extra.append(make('small',info.join(' · ')));
+   }
    line.replaceChildren(summary,row.log);
    if(t.emptyId&&onlyEmpty){
     if(row.repair?.tid!==t.emptyId){
