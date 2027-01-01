@@ -214,6 +214,49 @@ sandbox.api=async p=>{
  assert.equal(receipts.at(-1),true);
  assert.equal(claim.has(slot),false);
  console.log('PASS slow requeue checks ownership, completion and receipt');
+ const ad={name:'promo.url',status:'wait',download:true,size:209};
+ const poster={name:'cover.jpg',status:'done',download:true,size:216846};
+ const media={name:'heydouga4030-1603.mp4',status:'done',download:true,size:2556860689};
+ const bt={...running,size:2557077744,progress:{downloaded:2557077535},
+   meta:{opts:{path:original},res:{files:[ad,poster,media]}}};
+ const inspect=files=>sandbox.attachmentsOnly({...bt,meta:{...bt.meta,res:{files}}});
+ assert(inspect([ad,poster,media]));
+ for(const extra of ['unfinished.srt','other.mkv','part.rar','part.001','mystery.bin']){
+   assert(!inspect([ad,media,{...ad,name:extra}]));
+ }
+ assert(!inspect([ad,{...media,download:false}]));
+ assert(!inspect([ad,{...media,status:'running'}]));
+ assert(!inspect([{...ad,size:2**24},media]));
+ assert(!inspect([{...ad,path:'..'},media]));
+ assert(!sandbox.attachmentsOnly({...bt,status:'pause'}));
+ const request={...active,ed2k:null,probeClips:true};
+ claim.set(slot,'712');
+ sandbox.xunlei.tasks.detail=async()=>bt;
+ let plan,cleaned;
+ sandbox.api=async r=>{
+   if(r.op==='progress')return {};
+   if(r.op==='finish'){assert.equal(r.mediaOnly,true);return {turn:true}}
+   if(r.op==='plan'){plan=r;return {native:true}}
+   assert.equal(r.op,'cleaned');cleaned=r.deleted;return {};
+ };
+ await sandbox.job({...request,probeClips:false});
+ assert(!plan);
+ await sandbox.job(request);
+ assert(plan.mediaOnly);
+ assert.equal(plan.files.length,1);
+ assert.equal(plan.files[0].i,2);
+ assert.equal(plan.files[0].name,media.name);
+ const clean={...request,action:'cleanup',files:[media]};
+ await sandbox.job(clean);
+ assert.equal(cleaned,false);
+ clean.files[0]={...media,mediaOnly:true};
+ bt.meta.res.files.push({...ad,name:'missing.ass'});
+ await sandbox.job(clean);
+ assert.equal(cleaned,false);
+ bt.meta.res.files.pop();
+ await sandbox.job(clean);
+ assert.equal(cleaned,true);
+ console.log('PASS completed media at 99%, incomplete URL ignored only on verified SMB handoff and cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1});
 
 assert(sandbox.matchesEd2kName({name:'ABC-123.mp4'},h,'ABC-123(1).mp4'));

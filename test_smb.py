@@ -225,6 +225,19 @@ class SharedDiskTests(unittest.TestCase):
         self.assertFalse(self.t.row(self.h)['ready'])
         self.assertIn('错误',self.t.row(self.h)['detail'])
 
+    def test_bt_media_only_transfer_keeps_permission_for_cleanup(self):
+        import json
+        job=self.finish(self.poll()[0])
+        (self.share/self.h/'cover.jpg').write_bytes(b'cover')
+        self.t.dispatch(dict(job,mediaOnly=True),None)
+        self.t.copy_local()
+        row=self.t.row(self.h)
+        self.assertTrue(row['ready'])
+        self.assertTrue(json.loads(row['files'])[0]['mediaOnly'])
+        self.assertEqual((self.t.folder(self.h)/'clip.mp4').read_bytes(),self.data)
+        self.assertFalse((self.t.folder(self.h)/'cover.jpg').exists())
+        self.assertTrue((self.share/self.h/'clip.mp4').exists())
+
     def test_smb_plan_owns_transfer(self):
         p=self.finish(self.poll()[0])
         self.t.dispatch(p,None)

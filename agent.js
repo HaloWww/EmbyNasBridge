@@ -235,6 +235,23 @@ function ownedTask(p,t,path){
   return String(t.id)===p.tid&&localStorage.getItem('claim-'+p.nonce)===p.tid&&
     inTaskFolder(t.meta?.opts?.path,path,!p.ed2k)&&(!list||Array.isArray(list)&&list.every(safeFile));
 }
+// Thunder exposes file status before the parent torrent finishes. Only a
+// small, explicit set of non-media attachments may still be outstanding.
+// Keep the original file indexes for the transfer and re-run at cleanup.
+function attachmentsOnly(t){
+  const list=t.meta?.res?.files;
+  if(!['running','downloading','wait','error'].includes(t.status)||!Array.isArray(list)||
+     !list.length||!list.every(safeFile)||list.some(unhandledMedia))return false;
+  const pending=list.filter(f=>f.status!=='done'&&f.download!==false);
+  if(!pending.length||!pending.every(f=>validSize(f.size)&&
+      (f.size<=1024**2&&/\.(url|htm|html|txt|nfo|webloc)$/i.test(f.name)||
+       f.size<=16*1024**2&&/\.(jpg|jpeg|png|webp|gif)$/i.test(f.name))))return false;
+  const media=list.filter(f=>video.test(f.name)||subtitle.test(f.name));
+  if(!media.some(f=>video.test(f.name))||media.some(f=>f.status!=='done'||f.download===false||
+     !validSize(f.size)||!validName(f.name)))return false;
+  const keep=splitVideo(media)?numberedParts(media):chooseFiles(media,null,true);
+  return !!keep?.length&&keep.length<=32&&new Set(keep.map(f=>f.name.toLowerCase())).size===keep.length;
+}
 async function yieldReceipt(p){
   const {h,nonce,tid,permit}=p;
   if(!/^[0-9a-f]{32}$/.test(permit)||!/^\d{1,24}$/.test(tid))throw Error('Invalid receipt');
@@ -259,8 +276,9 @@ async function yieldReceipt(p){
 async function yieldSlow(p){
   const {h,nonce,tid}=p,path='T:\\Downloads\\'+h;
   const ownedDownload=(p,t,path)=>ownedTask(p,t,path)&&runningDownload(t)&&validSize(t.size);
+  const ready=t=>!p.ed2k&&p.probeClips===true&&attachmentsOnly(t);
   const check=await xunlei.tasks.detail({id:tid});
-  if(!ownedDownload(p,check,path))return;
+  if(!ownedDownload(p,check,path)||ready(check))return;
   const start=Date.now();
   const {permit,limit,maxReceived}=await api({op:'yieldPermit',protocol:'requeue-v2',h,nonce,tid,total:check.size,received:check.progress.downloaded});
   if(!/^[0-9a-f]{32}$/.test(permit))return;
@@ -270,7 +288,7 @@ async function yieldSlow(p){
   const mark='yield-'+permit;
   const verified=ownedDownload(p,latest,path)&&latest.size===check.size&&Number.isSafeInteger(maxReceived)&&
     delta>=0&&Number.isSafeInteger(limit)&&limit>0;
-  if(verified&&(latest.progress.downloaded>maxReceived||elapsed<0||elapsed>=5000||delta>=limit*Math.max(0.1,elapsed/1000))){
+  if(verified&&(ready(latest)||latest.progress.downloaded>maxReceived||elapsed<0||elapsed>=5000||delta>=limit*Math.max(0.1,elapsed/1000))){
     // No delete was attempted. Re-evaluate only after a fresh slow interval.
     localStorage.setItem(mark,'protected:'+tid);
   }else if(verified){
@@ -309,7 +327,7 @@ async function job(p){
     if(!t)return;
     const list=t.meta?.res?.files;
     if(localStorage.getItem(slot)!==p.tid)return refuse('claim_changed');
-    if(t.status!=='done')return refuse('incomplete');
+    if(t.status!=='done'&&!(p.files?.[0]?.mediaOnly===true&&attachmentsOnly(t)))return refuse('incomplete');
     if(String(t.id)!==p.tid)return refuse('identity');
     if(!inTaskFolder(t.meta?.opts?.path,path,true))return refuse('folder');
     if(!Array.isArray(list)||!list.length||!list.every(safeFile))return refuse('unsafe');
@@ -357,11 +375,12 @@ async function job(p){
   if(Number.isSafeInteger(d.size)&&d.size>0)bytes.total=d.size;
   const downloaded=d.progress?.downloaded;
   if(Number.isSafeInteger(downloaded)&&downloaded>=0)bytes.received=downloaded;
-  if(d.status==='done'||d.status==='error')progressAck.delete(p.nonce);
-  if(d.status==='error')return api({...p,...bytes,op:'error',reason:p.ed2k?'ed2k':'torrent'});
+  const mediaOnly=!p.ed2k&&p.probeClips===true&&ownedTask(p,d,path)&&attachmentsOnly(d);
+  if(mediaOnly||d.status==='done'||d.status==='error')progressAck.delete(p.nonce);
+  if(!mediaOnly&&d.status==='error')return api({...p,...bytes,op:'error',reason:p.ed2k?'ed2k':'torrent'});
   if(!d.meta?.opts?.path&&d.status!=='done')return reportProgress(p,bytes,0);
   if(!inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return api({...p,op:'error',reason:'path'});
-  if(d.status!=='done'){
+  if(!mediaOnly&&d.status!=='done'){
     const owned=ownedTask(p,d,path);
     bytes.active=owned&&runningDownload(d);
     bytes.paused=owned&&['pause','paused'].includes(d.status);
@@ -388,8 +407,8 @@ async function job(p){
     log('Unexpected files '+String(list.length));
     return api({...p,op:'error',reason:'files'});
   }
-  if(p.scheduler&&!(await api({...p,op:'finish'})).turn)return;
-  const plan=await api({...p,op:'plan',files,native:true,mainOnly:files!==candidates&&files.length===1});
+  if(p.scheduler&&!(await api({...p,op:'finish',mediaOnly})).turn)return;
+  const plan=await api({...p,op:'plan',files,mediaOnly,native:true,mainOnly:files!==candidates&&files.length===1});
   if(plan?.wait)return;
   if(plan?.native){log('NAS native transfer '+plan.pct+'%');return}
   let q=await api({...p,op:'next',batch:true});

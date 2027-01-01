@@ -1537,6 +1537,9 @@ class Thunder:
         if p['op']=='finish':
             db.execute('INSERT OR IGNORE INTO thunder_space(h,estimate) VALUES(?,0)',(h,))
             if db.execute('UPDATE thunder_space SET finished=? WHERE h=? AND finished=0',(time.time_ns(),h)).rowcount:
+                if self.share and p.get('mediaOnly') is True and hasattr(self.app,'note'):
+                    task=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
+                    self.app.note(task,'视频和所需字幕已下载，跳过未完成的非媒体附件')
                 self.app.wake.set()
             turn=self.transfer_turn(h)
             if self.share and not turn and not row['files']:
@@ -1620,8 +1623,11 @@ class Thunder:
             if p.get('mainOnly') is True:
                 require(len(clean)==1 and not (src and src[0]))
                 clean[0]['mainOnly']=True
+            if p.get('mediaOnly') is True:
+                require(self.share and not (src and src[0]))
+                clean[0]['mediaOnly']=True
             if any('companions' in f for f in files):
-                require(self.share and clean[0].get('mainOnly') and files[0]['original']==clean[0]['name'])
+                require(self.share and clean[0].get('mainOnly') and clean[0]['original']==clean[0]['name'])
                 main=clean[0]
                 base=Path(main['name']).stem.lower()
                 require(main['size']>=2**30 and re.fullmatch(r'[a-z]{2,12}-[0-9]{2,9}',base)
