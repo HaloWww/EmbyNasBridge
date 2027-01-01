@@ -1020,14 +1020,18 @@ class Bridge:
                         AND observed>=? AND (status='missing' OR (status IN ('error','pause') AND received=0))""",
                         (old,t['nonce'],t['tid'],time.time()-900)).fetchone():
                         raise Stop('迅雷尚未确认失败或暂停，旧任务已保留')
-                elif t['parked']!='manual':
+                elif t['parked'] not in ('manual','paused'):
                     if p.get('checking'):
                         if t['parked'] in ('switch','request','armed'):return dict(pausing=True)
                         raise Stop('未确认暂停，旧任务已保留')
                     ctl=self.thunder.control_seen
                     if not self.thunder.online() or ctl is None or time.monotonic()-ctl>30:
                         raise Stop('暂停控制器离线，请先在迅雷暂停旧任务')
-                    if db.execute("SELECT 1 FROM thunder_pauses WHERE state!='manual'").fetchone():raise Stop('正在核对其他暂停操作')
+                    # A confirmed loan has its own controller journal. Only an
+                    # in-flight action (or a legacy single journal) conflicts.
+                    if db.execute("""SELECT 1 FROM thunder_pauses WHERE state!='manual'
+                            AND (state!='paused' OR ?=0)""",(int(self.thunder.multi_pause),)).fetchone():
+                        raise Stop('正在核对其他暂停操作')
                     db.execute("""INSERT INTO thunder_pauses(h,nonce,tid,state,stamp,replacement,token)
                         VALUES(?,?,?,'switch',?,'link-switch',?)""",(old,t['nonce'],t['tid'],int(time.time()),secrets.token_hex(16)))
                     return dict(pausing=True)
@@ -2946,7 +2950,13 @@ class API(BaseHTTPRequestHandler):
             status=200
         except Exception as e:
             status=400
-            if self.path=='/add':print('bridge /add rejected',type(e).__name__,flush=True)
+            if self.path=='/add':
+                reason=str(e) if isinstance(e,Stop) else ''
+                safe={'正在处理文件，请稍后重试','正在执行其他操作，请重试','正在核对其他暂停操作',
+                      '未确认暂停，旧任务已保留','暂停控制器离线，请先在迅雷暂停旧任务',
+                      '此链接已在任务列表中','选择的是同一个下载资源，请选另一条链接',
+                      '该资源之前已经换掉，请选择其他链接','任务或版本已变化，请刷新后选择同版本链接'}
+                print('bridge /add rejected',type(e).__name__,reason if reason in safe else '',flush=True)
             result={'error':str(e) if isinstance(e,Stop) else type(e).__name__}
         finally:
             if locked:app.control_lock.release()

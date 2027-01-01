@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.26
+// @version      0.7.27
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -309,7 +309,13 @@ async function api(path,data,target){
       if(r.status===401||r.status===403)return reject(Error('NAS 未授权，请核对令牌'));
       try{
         const v=JSON.parse(r.responseText);
-        if(!(r.status>=200&&r.status<300))return reject(Error(v.error||'NAS HTTP '+r.status));
+        if(!(r.status>=200&&r.status<300)){
+          const err=Error(v.error||'NAS HTTP '+r.status);
+          // These responses come from pre-commit guards. Never replay an ambiguous POST.
+          err.switchBusy=r.status===400&&path==='/add'&&!!data.replace&&
+            ['正在处理文件，请稍后重试','正在执行其他操作，请重试','正在核对其他暂停操作'].includes(v.error);
+          return reject(err);
+        }
         // A duplicate /add can return an existing task, including its last error.
         if(v.error&&!(path==='/add'&&v.h&&v.phase))return reject(Error(v.error));
         resolve(v);
@@ -846,7 +852,16 @@ function phaseText(phase){
     notify:'正在通知 Emby',indexing:'等待 Emby 核对',cleanup:'复核入库并清理下载副本',
     skipped:'已有版本，已跳过',done:'处理完成',cancelled:'任务已取消'})[phase]||phase;
 }
+function resourceTotal(bytes,kind){
+  if(!(bytes>0))return '总大小待确认';
+  const unit=bytes>=2**30?'GiB':bytes>=2**20?'MiB':bytes>=1024?'KiB':'B';
+  const scale={GiB:2**30,MiB:2**20,KiB:1024,B:1}[unit];
+  return '总大小 '+(kind==='exact'?'':'约 ')+Number((bytes/scale).toFixed(3))+' '+unit;
+}
 function taskLabel(t){
+  return (t.sizeBytes?resourceTotal(t.sizeBytes,t.sizeKind)+' · ':'')+taskState(t);
+}
+function taskState(t){
   if(t.error&&t.native&&!t.native.stale&&!['done','skipped','cancelled'].includes(t.phase)){
     const label={error:'失败',running:'下载中',pause:'已暂停',done:'已完成',missing:'未找到',wait:'等待',ready:'就绪'}[t.native.status]||'待核实';
     return '迅雷'+label+' · 中转记录 '+t.error;
@@ -858,7 +873,7 @@ function taskLabel(t){
     return '中转已接收 · 虚拟机迅雷离线';
   if(t.phase==='waiting'){
     if(t.detail==='迅雷下载中'&&t.pct===0&&t.received>0)
-      return t.detail+' <1% · 已收到 '+(t.received/2**20).toFixed(1)+' MiB';
+      return t.detail+' <1%';
     return (t.detail||'等待迅雷接单')+(t.pct!=null?' '+t.pct+'%':'');
   }
   return phaseText(t.phase);
@@ -921,7 +936,7 @@ function showTask(t,server,button,restored=false){
     change.type='button';change.className='button is-small';
     change.onclick=e=>{
       if(!e.isTrusted||busy||target!==server||pageCode()!==code)return;
-      switching={h:t.h,tid:t.replaceTid,src:t.src,server,size:t.sizeBytes};
+      switching={h:t.h,tid:t.replaceTid,src:t.src,server,size:t.sizeBytes,kind:t.sizeKind};
       inspect();
     };
     buttons.add(change);actions.append(change);
@@ -988,21 +1003,27 @@ async function send(event,button,src,item){
     const swap=switching;
     if(swap){
       if(swap.server!==server||src!==swap.src)throw Error('请选择和原任务相同的版本');
-      const fmt=n=>n?(n/2**30).toFixed(3)+' GiB':'未知';
-      if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+fmt(swap.size)+' · '+swap.h.slice(0,10)+'\n新资源 '+fmt(p.sizeBytes)+'\n原任务会暂停并保留文件，新链接需重新下载。')||!current())return;
+      if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+resourceTotal(swap.size,swap.kind)+' · '+swap.h.slice(0,10)+'\n新资源 '+resourceTotal(p.sizeBytes,p.ed2k?'exact':'page')+'\n原任务会暂停并保留文件，新链接需重新下载。')||!current())return;
       p.replace=swap.h;p.replaceTid=swap.tid;
     }
     withPageInfo(p,item.metadata,code);
     let submitted=Date.now();
     attempted=true;
-    let r=await api('/add',p,server);
-    for(let i=0;swap&&r.pausing&&i<25;i++){
-      button.textContent='等待迅雷确认暂停…';
+    let r,checking=false;
+    for(let tries=0;;tries++){
+      try{
+        r=await api('/add',checking?{...p,checking:true}:p,server);
+        if(!swap||!r.pausing)break;
+        checking=true;
+        button.textContent='等待迅雷确认暂停…';
+      }catch(err){
+        if(!swap||!err.switchBusy)throw err;
+        button.textContent='NAS 正忙，等待换链…';
+      }
+      if(tries>=59||Date.now()-submitted>90000)throw Error('换链等待超时，请核对原任务');
       await new Promise(resolve=>setTimeout(resolve,1000));
       if(!current()||server!==target||switching!==swap)return;
-      r=await api('/add',{...p,checking:true},server);
     }
-    if(r.pausing)throw Error('尚未确认暂停，请刷新后核对原任务');
     // Once accepted, a list repaint must not turn success into a retry prompt.
     // Still validate the original row before every additional submission.
     if(r.conflict){
@@ -1075,7 +1096,10 @@ function manual(){
     for(const [a,item] of rows){
       if(added.has(a)||switching&&item.src!==switching.src)continue;
       const prefix=item.conflict?'⚠ 番号不符 · 发送到':item.src==='LTX'?'发送 LTX 到':'发送到';
-      const btn=action(item.src,item,prefix+(item.uri?'虚拟机迅雷':' NAS'));
+      const currentLink=switching&&item.magnet&&magnetId(item.magnet)?.toLowerCase()===switching.h;
+      const candidate=switching?resourceTotal(item.uri?Number(item.uri.split('|')[3]):rowSize(item.row),item.uri?'exact':'page'):'';
+      const btn=action(item.src,item,switching?(currentLink?'当前链接 · '+resourceTotal(switching.size,switching.kind):'换成此链接 · '+candidate):prefix+(item.uri?'虚拟机迅雷':' NAS'));
+      if(currentLink)btn.disabled=true;
       btn.title=item.conflict?'文件名提示 '+item.conflict+'，与当前番号 '+code+' 不符，请核对':(item.src==='LTX'?'LTX 版':'普通版')+' · 仅发送本行'+(item.uri?' ED2K':'磁力');
       const host=a.closest('.magnet-name')||a;
       host.after(btn);
@@ -1125,7 +1149,7 @@ async function inspect(force=false){
       const cancel=make('button','取消换链接');cancel.type='button';cancel.className='button is-small';
       cancel.onclick=()=>{if(!busy){switching=null;inspect()}};
       buttons.add(cancel);actions.append(cancel);
-      ltx.textContent+=' · 原资源 '+(switching.size?(switching.size/2**30).toFixed(3)+' GiB · ':'')+switching.h.slice(0,10)+' · 请选择另一条'+(switching.src==='LTX'?' LTX ':'普通版')+'链接';
+      ltx.textContent+=' · 原资源 '+resourceTotal(switching.size,switching.kind)+' · '+switching.h.slice(0,10)+' · 请选择另一条'+(switching.src==='LTX'?' LTX ':'普通版')+'链接';
     }
     if(!switching&&info?.ltx){ltx.textContent+=' · 已有 LTX，跳过重复下载';return}
     if(state==='available'&&(!switching||switching.src==='LTX')){

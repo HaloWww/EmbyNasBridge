@@ -101,6 +101,24 @@ class PageTest(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
             bridge.Bridge.check_previous(b.db,CODE,old)
 
+    def test_link_switch_with_other_parked_download(self):
+        import time
+        b=self.b
+        old=self.submit()['h']
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='42'")
+        b.thunder.last=b.thunder.control_seen=time.monotonic()
+        request=dict(self.payload,replace=old,replaceTid='42',magnet='magnet:?xt=urn:btih:'+'2'*40,
+                     origin='https://javdb.com/v/Ab_123')
+        b.db.execute("INSERT INTO thunder_pauses(h,nonce,tid,state,stamp) VALUES('other','n','43','paused',1)")
+        with self.assertRaisesRegex(bridge.Stop,'正在核对其他暂停操作'):b.enqueue(request)
+        b.thunder.multi_pause=True
+        b.db.execute("UPDATE thunder_pauses SET state='resume'")
+        with self.assertRaisesRegex(bridge.Stop,'正在核对其他暂停操作'):b.enqueue(request)
+        b.db.execute("UPDATE thunder_pauses SET state='paused'")
+        self.assertTrue(b.enqueue(request)['pausing'])
+        self.assertEqual(b.db.execute("SELECT state FROM thunder_pauses WHERE h='other'").fetchone()[0],'paused')
+
     def test_delete_is_bound_to_failed_claim(self):
         b=self.b
         t=b.thunder

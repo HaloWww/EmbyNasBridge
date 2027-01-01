@@ -21,6 +21,8 @@
 #log .task-time small{color:#866113}
 #log .task-main{display:flex;gap:6px 12px;align-items:center;flex-wrap:wrap}
 #log .task-main b{min-width:0;margin-right:10px}
+#log .task-summary{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+#log .task-total{font-weight:650;color:#07594b;background:#e5f4f0;padding:3px 8px;border-radius:6px;font-variant-numeric:tabular-nums}
 #log .task-main button{padding:7px 12px;font-size:14px;margin:0}
 #log .task-main .task-toggle{background:#e5f4f0;color:#07594b;margin-left:auto}
 #log .task-main .task-toggle[aria-expanded=true]{background:#254a59;color:white}
@@ -122,12 +124,12 @@ function addHelp(box,input,k,label){
 }
 const flags=['WATCH_LTX','LTX_REPLACE','ALLOW_SHARED_DEVICE','AUTO_PAUSE','SLOW_REQUEUE'];
 let key='',state,tab=0,changes={};
-function formatSize(bytes){
+function formatSize(bytes,precision=2){
  if(!Number.isFinite(bytes)||bytes<0)return '未知';
  const units=['B','KiB','MiB','GiB','TiB','PiB'];
  let i=0;
  while(bytes>=1024&&i<units.length-1){bytes/=1024;i++}
- return Number(bytes.toFixed(i?2:0))+' '+units[i];
+ return Number(bytes.toFixed(i?precision:0))+' '+units[i];
 }
 const exactSize=bytes=>bytes.toLocaleString('zh-CN')+' 字节';
 const make=(name,text)=>{const node=document.createElement(name);node.textContent=text;return node};
@@ -355,15 +357,20 @@ function taskView(root){
    summary.append(make('b',t.code),document.createTextNode((t.mode==='inbox'?'目录导入 · ':'')+t.src+' · '+(t.emptyId?'零字节失败 · 原因待核对':pauseLabel||(t.rotation==='residue'?'等待核对下载目录':phase))));
    const historicalError=['done','cancelled','skipped'].includes(t.phase);
    if(t.resourceKind||t.sizeBytes){
-    const size=t.sizeBytes?(t.sizeKind==='exact'?'':'约 ')+formatSize(t.sizeBytes):'大小待确认';
-    const tag=make('small',(t.resourceKind?t.resourceKind+' · ':'')+size+(t.resourceKind?' · '+t.h.slice(0,10):''));
-    tag.title=(t.sizeBytes?exactSize(t.sizeBytes)+' · ':'')+(t.resourceKind?'资源标识 '+t.h+'，同一标识表示同一资源':'导入文件大小');
-    summary.append(tag);
+    const size=t.sizeBytes?(t.sizeKind==='exact'?'':'约 ')+formatSize(t.sizeBytes,3):'待确认';
+    const total=make('span','总大小 '+size);
+    total.className='task-total';
+    total.title=t.sizeBytes?(t.sizeKind==='exact'?'资源总大小 ':t.sizeKind==='page'?'网页估算 ':'预计总大小 ')+exactSize(t.sizeBytes):'等待迅雷确认资源总大小';
+    summary.append(total);
+    if(t.resourceKind){
+     const tag=make('small',t.resourceKind+' · '+t.h.slice(0,10));
+     tag.title='资源标识 '+t.h+'，同一标识表示同一资源';
+     summary.append(tag);
+    }
    }
    if(t.native){
     const n=t.native,label={error:'失败',ready:'就绪',pause:'暂停',done:'已完成',running:'下载中',wait:'等待',missing:'未找到',unverified:'未核实'}[n.status]||'未知';
-    const status=make('p',(n.stale?'迅雷上次记录（已过期）':'迅雷最近状态')+' · '+label+' · '+new Date(n.at*1000).toLocaleTimeString()+(n.received!=null?' · 已下载 '+formatSize(n.received):''));
-    if(n.received!=null)status.title='已下载 '+exactSize(n.received);
+    const status=make('p',(n.stale?'迅雷上次记录（已过期）':'迅雷最近状态')+' · '+label+' · '+new Date(n.at*1000).toLocaleTimeString());
     extra.append(status);
    }
    if(t.error){const error=make('p',(historicalError?'历史错误（非当前故障）：':t.native?'中转记录 · ':'当前错误：')+t.error);error.className=historicalError?'':'bad';extra.append(error)}
