@@ -205,6 +205,7 @@ class Thunder:
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_parts(
             h TEXT,idx INTEGER,sig TEXT,PRIMARY KEY(h,idx))""")
         self.samples={}
+        self.next_rank=0
         self.slow_client=None
         self.control_seen=None
         self.next_pause=0
@@ -264,26 +265,32 @@ class Thunder:
         if total and received*100>total*policy[4]:wait=max(wait,policy[5])
         return wait
 
-    def guard_progress(self,h,v,now,policy):
-        # Ignore a few stray bytes. Use whole-minute progress instead of a
-        # single spike, and never protect every slot from queued work.
-        if not policy[3] or v['moves']<2 or not v['total']:return False
+    @staticmethod
+    def guard_floor(total):
+        return min(32*2**20,(total+99)//100)
+
+    def guard_progress(self,v,now,policy):
+        # Measure whole minutes, then rank the active samples together.
+        # Updating just the reporting row can leave every lane protected.
+        if not policy[3] or not v['eligible'] or not v['total']:return
         span=now-v['watch_at']
         if span>=60:
             rate=(v['last']-v['watch_bytes'])/span
             v.update(watch_at=now,watch_bytes=v['last'])
             if rate>=max(1,min(8192,policy[1]//10)):v['advancing']=now
-        if v['advancing'] is None or now-v['advancing']>=90:return False
-        if v['last']<32*2**20 and v['last']*100<v['total']:return False
-        # Leave at least one lane eligible for the usual admission checks.
-        # Guard the higher completion ratios first, with a stable tiebreaker.
-        rank=(v['last']/v['total'],h)
-        ahead=sum(1 for key,s in self.samples.items() if key!=h and s.get('total')
-                  and s.get('advancing') is not None and 0<=now-s['advancing']<90
-                  and 0<=now-s['seen']<=25 and s['identity'][2]==policy
-                  and (s['last']>=32*2**20 or s['last']*100>=s['total'])
-                  and (s['last']/s['total'],key)>rank)
-        return ahead<policy[2]-1
+        ranked=sorted(((s['rank_bytes']/s['total'],key) for key,s in self.samples.items()
+                       if s['eligible'] and s['total'] and s['identity'][2]==policy
+                       and s['advancing'] is not None and 0<=now-s['advancing']<90
+                       and 0<=now-s['seen']<=25 and s['last']>=self.guard_floor(s['total'])),
+                      reverse=True)[:max(0,policy[2]-1)]
+        winners={key for _,key in ranked}
+        for key,s in self.samples.items():
+            if s['guarding'] and key not in winners:
+                s.update(guarding=False,start=now)
+                # A different download displaced this one. Do not expose
+                # negative elapsed time or let an old sample grant a permit.
+                if s['at']<now:s['rate']=None
+        for key in winners:self.samples[key]['guarding']=True
 
     @staticmethod
     def hold_size(size):
@@ -591,8 +598,12 @@ class Thunder:
         if (p.get('protocol')!='requeue-v2' or not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
                 or old['rate'] is None or not 0<=now-old['at']<=5 or not old['total']
                 or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
-                or n>=old['total'] or p.get('total',old['total'])!=old['total']
-                or old.get('guarding') or now-old['start']<self.slow_wait(policy,n,old['total'],old['moves'])
+                or n>=old['total'] or p.get('total',old['total'])!=old['total']):return {}
+        # The final detail read can cross the progress floor after the
+        # previous speed sample. Re-evaluate before granting deletion.
+        old.update(last=n,seen=now)
+        self.guard_progress(old,now,policy)
+        if (old['guarding'] or now-old['start']<self.slow_wait(policy,n,old['total'],old['moves'])
                 or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
         # Allocate a new queue position even if no new tasks arrived.
@@ -608,6 +619,11 @@ class Thunder:
         if now-old['start']<policy[5]:
             cap=min(cap,old['total']*policy[4]//100)
         if not n and now-old['start']<self.slow_wait(policy,1,old['total'],old['moves']):cap=0
+        # Also protect a crossing between the permit and the Agent's final
+        # detail read. Do not block an already eligible, unprotected lane.
+        floor=self.guard_floor(old['total'])
+        if policy[2]>1 and n<floor and old['advancing'] is not None and 0<=now-old['advancing']<90:
+            cap=min(cap,floor-1)
         return dict(permit=token,limit=policy[1],maxReceived=cap)
 
     def slow_progress(self,p,now):
@@ -624,19 +640,25 @@ class Thunder:
         # Missing heartbeats, counter resets and configuration changes break continuity.
         identity=(p['nonce'],p['tid'],policy)
         if not old or old['identity']!=identity or old['total']!=total or not 0<=now-old['seen']<=25 or n<old['last']:
-            moved=self.app.db.execute('SELECT moves FROM thunder_yields WHERE h=?',(h,)).fetchone()
-            self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None,
+            moved=self.app.db.execute('SELECT moves,state FROM thunder_yields WHERE h=?',(h,)).fetchone()
+            self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None,rank_bytes=n,
+                                 eligible=bool(moved and moved[0]>=2 and moved[1] in ('moved','protected')),
                                  moves=moved[0] if moved else 0,watch_at=now,watch_bytes=n,advancing=None,guarding=False)
             return {}
+        # Freeze completion ratios together before this round's first
+        # update. Otherwise near-equal jobs can all look like the leader
+        # in turn and keep resetting one another's slow timers forever.
+        if policy[3] and now>=self.next_rank:
+            self.next_rank=now+60
+            for s in self.samples.values():s['rank_bytes']=s['last']
         old.update(seen=now,last=n)
         elapsed=now-old['at']
         if elapsed<10:return {}
         rate=(n-old['base'])/elapsed
         old.update(at=now,base=n,rate=rate)
-        guarded=self.guard_progress(h,old,now,policy)
-        if rate>=policy[1] or (old['guarding'] and not guarded):old['start']=now
-        old['guarding']=guarded
-        if (p.get('protocol')=='requeue-v2' and total and not guarded
+        self.guard_progress(old,now,policy)
+        if rate>=policy[1]:old['start']=now
+        if (p.get('protocol')=='requeue-v2' and total and not old['guarding']
                 and now-old['start']>=self.slow_wait(policy,n,total,old['moves'])
                 and self.can_yield(h,policy[2],n)):
             return dict(checkSlow='requeue-v2')

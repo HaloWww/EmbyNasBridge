@@ -162,7 +162,57 @@ class SlowQueue(unittest.TestCase):
             self.clock+=10
             for i,h in enumerate(self.keys[:5]):
                 self.report(h,(i+1)*64*2**20+n*100000)
+                self.assertLessEqual(sum(s['guarding'] for s in self.t.samples.values()),4)
+            if n==6:
+                # Even the first complete window leaves one lane unprotected.
+                displaced=self.t.samples[self.keys[0]]
+                self.assertFalse(displaced['guarding'])
+                self.assertEqual(displaced['start'],self.clock)
         self.assertEqual([self.t.samples[h]['guarding'] for h in self.keys[:5]],[False,True,True,True,True])
+
+    def test_progress_floor_rechecked_before_permit_and_delete(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
+        self.db.execute("INSERT INTO thunder_yields(h,state,moves) SELECT h,'moved',2 FROM tasks")
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        requests=[]
+        # Both the 32 MiB limit and the first whole byte reaching 1%.
+        for h,total,threshold in zip(self.keys,(9000000000,1000000001),(32*2**20,10000001)):
+            j=self.t.row(h)
+            requests.append((dict(h=h,nonce=j['nonce'],tid=j['tid'],protocol='requeue-v2',total=total),threshold))
+        for i in range(37):
+            self.clock+=10
+            for msg,threshold in requests:
+                msg['received']=threshold-1-(36-i)*100000
+                res=self.t.dispatch(dict(msg,op='progress',active=True,pct=0),None)
+                self.assertEqual(bool(res),i==36)
+        for msg,threshold in requests:
+            # Crossing between the speed check and permit protects the file.
+            if threshold==32*2**20:
+                self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=threshold),None))
+                self.assertTrue(self.t.samples[msg['h']]['guarding'])
+            else:
+                # Crossing after the permit must be rejected by the Agent's cap.
+                grant=self.t.dispatch(dict(msg,op='yieldPermit'),None)
+                self.assertEqual(grant['maxReceived'],threshold-1)
+
+    def test_near_tied_retries_leave_a_real_yield_opportunity(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
+        self.db.execute("INSERT INTO thunder_yields(h,state,moves) SELECT h,'moved',2 FROM tasks")
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        # Every incoming report temporarily exceeds all the stale values.
+        # Without a shared snapshot each task is protected when it reports.
+        for n in range(43):
+            self.clock+=10
+            for i,h in enumerate(self.keys[:5]):
+                received=64*2**20+n*100000+i
+                msg=dict(h=h,nonce=self.t.row(h)['nonce'],tid=str(i+1),protocol='requeue-v2',
+                         received=received,total=9000000000)
+                res=self.t.dispatch(dict(msg,op='progress',active=True,pct=1),None)
+                if n==42:
+                    self.assertEqual(bool(res),i==0)
+                    if res:candidate=dict(msg,op='yieldPermit')
+        grant=self.t.dispatch(candidate,None)
+        self.assertGreater(grant['maxReceived'],candidate['received'])
 
     def test_guarded_receipt_can_retry_but_not_replay(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
