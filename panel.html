@@ -42,6 +42,10 @@
  #log .task-time span{font-size:13px}#log .task-main .task-toggle{margin-left:0}
  #log .task-summary,#log .task-filters input{flex-basis:100%}
 }
+.link-editor{width:min(450px,88vw);box-sizing:border-box;border:0;border-radius:16px;color:#143440;padding:22px;box-shadow:0 18px 60px #102d3933}
+.link-editor::backdrop{background:#09273566}
+.link-editor textarea{font:inherit;padding:10px;resize:vertical;min-height:88px;border:1px solid #ccd7df;border-radius:9px;overflow-wrap:anywhere}
+.link-editor label{margin:14px 0}.link-editor div{display:flex;gap:10px;justify-content:flex-end}.link-editor p{overflow-wrap:anywhere}.link-editor .cancel{background:#eaf1f4;color:#274357}
 </style>
 <header><div><strong><i>▥</i>　NAS Bridge</strong><span>管理中心</span><button hidden id="exit">退出</button></div></header>
 <main>
@@ -248,6 +252,42 @@ function taskView(root){
   if(timer!=null)clearTimeout(timer);
   timer=setTimeout(poll,delay);
  }
+ function editLink(t){
+  const box=make('dialog',''),version=make('select',''),input=make('textarea','');
+  box.className='link-editor';box.setAttribute('aria-label',t.code+' 换链接');
+  const name=v=>v==='LTX'?'LTX':'普通版';
+  for(const v of ['JavDB','LTX']){const opt=make('option',name(v));opt.value=v;version.append(opt)}
+  version.value=t.src;
+  const choose=make('label','新链接的版本'),paste=make('label','下载链接');
+  input.placeholder='粘贴一条 ED2K 或磁力链接';input.autocomplete='off';input.spellcheck=false;
+  choose.append(version);paste.append(input);
+  const size=make('small',''),notice=make('p',''),error=make('p',''),buttons=make('div','');
+  const cancel=make('button','取消'),send=make('button','确认换链');
+  cancel.className='cancel';cancel.onclick=()=>box.close();
+  error.className='bad';error.setAttribute('role','alert');
+  const tid=t.workerTid||'';
+  function update(){
+   const fields=input.value.trim().split('|');
+   size.textContent=fields[0]==='ed2k://'&&/^\d+$/.test(fields[3]||'')?'新资源总大小 '+formatSize(Number(fields[3]),3):'磁力链接的大小由迅雷接单后确认';
+   notice.textContent=(tid?'将删除原迅雷任务和未完成的下载文件。':'原任务尚未接单。')+
+    (version.value!==t.src?'切换版本后将重新检查 Emby 和覆盖设置。':'')+'保留刮削资料和字幕。';
+   send.disabled=!input.value.trim();error.textContent='';
+  }
+  input.oninput=version.onchange=update;update();
+  send.onclick=async()=>{
+   if(send.disabled)return;
+   if(tid&&!confirm('确认删除 '+t.code+' 的原迅雷任务和下载文件，改用'+name(version.value)+'链接？'))return;
+   send.disabled=cancel.disabled=input.disabled=version.disabled=true;
+   try{
+    await api('manual-link',{h:t.h,tid,code:t.code,previous:t.src,src:version.value,link:input.value.trim(),discardOld:!!tid});
+    box.close();msg(t.code+' 已更换为'+name(version.value)+'链接');refresh();
+   }catch(e){error.textContent=e.message;send.disabled=cancel.disabled=input.disabled=version.disabled=false}
+  };
+  buttons.append(cancel,send);
+  box.append(make('h2',t.code+' · 换链接'),make('p','当前为'+name(t.src)+' · '+t.resourceKind+' · '+(t.sizeBytes?formatSize(t.sizeBytes,3):'大小待确认')),choose,paste,size,notice,error,buttons);
+  box.oncancel=e=>{if(cancel.disabled)e.preventDefault()};
+  box.onclose=()=>box.remove();document.body.append(box);box.showModal();input.focus();
+ }
  function toggleEmpty(on){
   onlyEmpty=on;page=0;search='';find.value='';batch.hidden=!on;
   for(const row of rows.values())row.snapshot=null;
@@ -403,6 +443,10 @@ function taskView(root){
    origin.title=exact?'打开提交时的详情页，可点「换链接」选择同版本资源':'此任务没有保存原网址，按番号搜索';
    origin.target='_blank';origin.rel='noopener noreferrer';origin.className='task-origin';
    line.append(origin);
+   if(t.resourceKind&&t.mode!=='inbox'&&['queued','waiting'].includes(t.phase)&&(!t.error||t.emptyId)){
+    const edit=make('button','换链接');edit.title='手动粘贴磁力或 ED2K，支持切换普通版和 LTX';
+    edit.onclick=()=>editLink(t);line.append(edit);
+   }
    if(t.emptyId&&onlyEmpty){
     if(row.repair?.tid!==t.emptyId){
      const check=make('input',''),link=make('input','');

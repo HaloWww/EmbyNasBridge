@@ -108,6 +108,27 @@ class PageTest(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
             bridge.Bridge.check_previous(b.db,CODE,old)
 
+    def test_manual_version_change_without_origin(self):
+        b=self.b
+        old=b.enqueue(dict(self.payload,src='JavDB'))['h']
+        db=b.db
+        db.execute("DELETE FROM task_origins WHERE h=?",(old,))
+        db.execute("INSERT INTO coexist VALUES(?)",(old,))
+        db.execute("INSERT INTO ltx_subtitles VALUES(?,?)",(old,'subtitle'))
+        pos=db.execute("SELECT rowid FROM tasks WHERE h=?",(old,)).fetchone()[0]
+        req=dict(h=old,tid='',previous='JavDB',src='LTX',code=CODE,
+                 link='ed2k://|file|TEST-123.mp4|7360299303|'+'A'*32+'|/')
+        for patch in [dict(previous='LTX'),dict(tid='7'),dict(link=req['link'].replace(CODE,'TEST-999')),dict(link=self.payload['magnet'])]:
+            with self.assertRaises(bridge.Stop):b.manual_link(dict(req,**patch))
+        new=b.manual_link(req)['h']
+        self.assertEqual(tuple(db.execute("SELECT rowid,src,phase FROM tasks WHERE h=?",(new,)).fetchone()),(pos,'LTX','queued'))
+        self.assertFalse(db.execute('SELECT 1 FROM coexist WHERE h=?',(new,)).fetchone())
+        self.assertFalse(db.execute('SELECT 1 FROM thunder_deletions').fetchone())
+        self.assertEqual(b.load_page(new,CODE),b.load_page(old,CODE))
+        self.assertEqual(db.execute('SELECT url FROM ltx_subtitles WHERE h=?',(new,)).fetchone()[0],'subtitle')
+        self.assertEqual(db.execute('SELECT estimate FROM thunder_space WHERE h=?',(new,)).fetchone()[0],7360299303)
+        with self.assertRaises(bridge.Stop):b.manual_link(req)
+
     def test_switch_queued_or_not_yet_offered(self):
         b=self.b
         old=self.submit()['h']

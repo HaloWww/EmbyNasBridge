@@ -989,9 +989,27 @@ class Bridge:
         if db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state NOT IN ('missing','deleted')",(h,)).fetchone():
             raise Stop('旧任务尚未清理，请先核对迅雷状态')
 
-    def switch_link(self,p,c,h,ed,estimate,url):
+    def manual_link(self,p):
+        link=p.get('link')
+        src=p.get('src')
+        previous=p.get('previous')
+        if not isinstance(link,str) or not 0<len(link.strip())<=8192 or len(link.strip().splitlines())!=1:
+            raise Stop('请粘贴一条磁力或 ED2K 链接')
+        if src not in ('JavDB','LTX') or previous not in ('JavDB','LTX'):
+            raise Stop('请选择普通版或 LTX')
+        link=link.strip()
+        request=dict(code=p.get('code'),src=src,replace=p.get('h'),replaceTid=p.get('tid'),
+                     discardOld=p.get('discardOld') is True)
+        request['ed2k' if link.startswith('ed2k://') else 'magnet']=link
+        c,h,ed=self.download_link(request)
+        if not self.thunder.key:raise Stop('尚未配置虚拟机迅雷')
+        if previous!=src and src=='JavDB' and ((self.lib/c).exists() or self.matches(c,rows=self.candidates(c).values())):
+            raise Stop('已有同番号影片，不能直接换成普通版')
+        return self.switch_link(request,c,h,ed,0,None,previous=previous)
+
+    def switch_link(self,p,c,h,ed,estimate,url,*,previous=None):
         old=p['replace']
-        if not isinstance(old,str) or not re.fullmatch('[a-f0-9]{40}',old) or not url:
+        if not isinstance(old,str) or not re.fullmatch('[a-f0-9]{40}',old) or (not url and previous is None):
             raise Stop('换链参数无效，请刷新原网页')
         if old==h:raise Stop('选择的是同一个下载资源，请选另一条链接')
         # Do not serialize a link change behind scanning, scraping or media IO.
@@ -1011,7 +1029,7 @@ class Bridge:
                     AND j.files='' AND j.ready=0 AND j.pct<100 AND b.finished=0 AND s.ack=0 AND s.authorized=0
                     AND NOT EXISTS(SELECT 1 FROM thunder_yields WHERE h=t.h AND state='issued')
                     AND NOT EXISTS(SELECT 1 FROM thunder_parts WHERE h=t.h)
-                    AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=t.h)""",(old,c,p['src'])).fetchone()
+                    AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=t.h)""",(old,c,previous or p['src'])).fetchone()
                 if not t or t['tid']!=p.get('replaceTid'):raise Stop('任务或版本已变化，请刷新后选择同版本链接')
                 if db.execute('SELECT 1 FROM tasks WHERE h=? UNION ALL SELECT 1 FROM thunder_jobs WHERE h=?',(h,h)).fetchone():
                     raise Stop('此链接已在任务列表中')
@@ -1028,9 +1046,14 @@ class Bridge:
                 if any(db.execute('SELECT 1 FROM '+table+' WHERE h=?',(old,)).fetchone()
                        for table in ('checkpoints','partials','moves','retirement','thunder_merges','thunder_merge_pending','imports')):
                     raise Stop('已有文件处理记录，不能换链')
+                changed=t['src']!=p['src']
+                if changed and t['mode'] not in ('new','version'):raise Stop('此任务不支持切换版本')
+                if previous is not None:
+                    origin=db.execute('SELECT url FROM task_origins WHERE h=?',(old,)).fetchone()
+                    url=panel.origin(origin[0]) if origin else None
                 self.remember_link(db,c,old)
                 # Retain the slot of an admitted task, but never steal a lent slot.
-                direct=t['phase']=='waiting' and not t['error'] and not t['parked']
+                direct=not changed and t['phase']=='waiting' and not t['error'] and not t['parked']
                 phase='waiting' if direct else 'queued'
                 db.execute("UPDATE tasks SET phase='cancelled',rowid=(SELECT max(rowid)+1 FROM tasks) WHERE h=?",(old,))
                 db.execute('DELETE FROM thunder_pauses WHERE h=?',(old,))
@@ -1038,9 +1061,10 @@ class Bridge:
                     Thunder.queue_delete(db,old,t['nonce'],t['tid'],c,bool(t['old_uri']),historical=2)
                 self.thunder.assign(h,ed,estimate,db=db)
                 db.execute("INSERT INTO tasks(rowid,h,code,src,mode,phase,error) VALUES(?,?,?,?,?,?,'')",
-                           (t['position'],h,c,t['src'],t['mode'],phase))
-                db.execute("INSERT INTO task_origins VALUES(?,?)",(h,url))
-                for table in ('replacements','clips','coexist','keep_both','thunder_targets'):
+                           (t['position'],h,c,p['src'],t['mode'],phase))
+                if url:db.execute("INSERT INTO task_origins VALUES(?,?)",(h,url))
+                # Recompute library ownership, clip migration and 4K coexistence for the new version.
+                for table in (() if changed else ('replacements','clips','coexist','keep_both','thunder_targets')):
                     db.execute('UPDATE '+table+' SET h=? WHERE h=?',(h,old))
                 writer.store_page(h,c,writer.load_page(old,c))
                 writer.store_page(h,c,p.get('page'))
@@ -1048,7 +1072,9 @@ class Bridge:
                 if ltx_subtitle(p.get('subtitle'),c):
                     db.execute('INSERT OR REPLACE INTO ltx_subtitles VALUES(?,?)',(h,p['subtitle']))
                 text='已换链接，后台清理旧迅雷下载' if t['tid'] else '未接单，已直接换链接'
-                for key,msg in [(old,text),(h,'已换链接，沿用原版本和刮削资料')]:
+                note='已换链接，沿用原版本和刮削资料'
+                if changed:note='已切换为'+(' LTX' if p['src']=='LTX' else '普通版')+'，保留刮削资料和字幕，重新核对入库策略'
+                for key,msg in [(old,text),(h,note)]:
                     db.execute("INSERT INTO events VALUES(NULL,?,?,?,'info',?)",(key,c,int(time.time()),msg))
                 db.commit()
             finally:db.close()
@@ -2773,7 +2799,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/yield','/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/manual-link','/settings/yield','/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2920,6 +2946,7 @@ class API(BaseHTTPRequestHandler):
                     result={'retried':1}
                     app.wake.set()
                 finally:app.apply_lock.release()
+            elif self.path=='/settings/manual-link':result=app.manual_link(p)
             elif self.path=='/settings/resolve-empty':result=app.resolve_empty(p)
             elif self.path=='/settings/resubmit-ed2k':
                 if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后再试')

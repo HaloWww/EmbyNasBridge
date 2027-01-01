@@ -157,8 +157,14 @@ function numberedParts(list){
 }
 // A renamed archive or unsupported container must not be lost when a task
 // and its entire download directory are removed.
+// A small, explicitly named photo gallery is not a video volume.
+// All other archives, including .partNN.rar and .rNN, stay protected.
+function galleryAttachment(f){
+  return validSize(f.size)&&f.size<=16*1024**2&&
+    /^(?:gallery|photos?|pictures?|pics?|写真|圖片|图片)(?:[-_ ]\d{1,12})?\.(?:rar|zip|7z)$/i.test(f.name);
+}
 function unhandledMedia(f){
-  if(f.download===false||video.test(f.name)||subtitle.test(f.name))return false;
+  if(f.download===false||video.test(f.name)||subtitle.test(f.name)||galleryAttachment(f))return false;
   return /\.(?:ogm|ogv|f4v|rm|3g2|m2p|m4s|bdmv|mpls|m3u8|tsv|mod|tod|dvr-ms|wtv|h26[45]|hevc|rar|r\d\d|zip|z\d\d|7z|\d{3,4}|part\d+|xltd)$/i.test(f.name)||
     (f.size>=128*1024**2&&!/\.(?:apk|exe)$/i.test(f.name));
 }
@@ -265,7 +271,7 @@ function attachmentsOnly(t){
      !list.length||!list.every(safeFile)||list.some(unhandledMedia))return false;
   const pending=list.filter(f=>f.status!=='done'&&f.download!==false);
   if(!pending.length||!pending.every(f=>validSize(f.size)&&
-      (f.size<=1024**2&&/\.(url|htm|html|txt|nfo|webloc)$/i.test(f.name)||
+      (galleryAttachment(f)||f.size<=1024**2&&/\.(url|htm|html|mht|mhtml|txt|nfo|webloc)$/i.test(f.name)||
        f.size<=16*1024**2&&/\.(jpg|jpeg|png|webp|gif)$/i.test(f.name))))return false;
   const media=list.filter(f=>video.test(f.name)||subtitle.test(f.name));
   if(!media.some(f=>video.test(f.name))||media.some(f=>f.status!=='done'||f.download===false||

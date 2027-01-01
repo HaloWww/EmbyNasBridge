@@ -242,6 +242,17 @@ sandbox.api=async p=>{
    meta:{opts:{path:original},res:{files:[ad,poster,media]}}};
  const inspect=files=>sandbox.attachmentsOnly({...bt,meta:{...bt.meta,res:{files}}});
  assert(inspect([ad,poster,media]));
+ const gallery={...poster,name:'gallery_0356.rar',size:7581112};
+ const photos=[{...ad,name:'2.jpg',size:362460},{...ad,name:'6.jpg',size:310848}];
+ const galleryMain={...media,name:'Heyzo-0356-Example 3 前編.mp4',size:2294794622};
+ assert(inspect([galleryMain,...photos,gallery]));
+ assert(inspect([galleryMain,{...gallery,status:'wait'},{...ad,name:'link.mht'}]));
+ for(const bad of [{...gallery,name:'gallery.part01.rar'},{...gallery,name:'movie.rar'},
+   {...gallery,size:20*1024**2},{...gallery,name:'gallery_0356.r01'}]){
+   assert(!inspect([galleryMain,...photos,bad]));
+ }
+ assert(!inspect([{...galleryMain,status:'wait'},...photos,gallery]));
+ bt.meta.res.files.push(gallery,...photos);
  for(const extra of ['unfinished.srt','other.mkv','part.rar','part.001','mystery.bin']){
    assert(!inspect([ad,media,{...ad,name:extra}]));
  }
