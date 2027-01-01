@@ -22,8 +22,10 @@ assert.match(tips.SLOW_MINUTES,/2 倍、4 倍、8 倍/);
 assert.match(tips.SLOW_MINUTES,/0 字节/);
 assert.match(tips.SLOW_REQUEUE,/暂缓删除/);
 assert.match(tips.SLOW_REQUEUE,/至少 2 次.*32 MiB 或 1%.*重新计时/);
+assert.match(tips.SLOW_REQUEUE,/让位 3 次.*最低保护速度.*2 分钟/);
 assert.match(tips.SLOW_KIB,/分钟均速.*十分之一.*8 KiB\/s/);
 assert.match(tips.MAX_DOWNLOADS,/留一路可让位/);
+assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
 
 ;(async()=>{
  const nodes={},timers=[],polls=[];

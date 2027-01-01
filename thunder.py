@@ -222,6 +222,11 @@ class Thunder:
             state TEXT,tail INTEGER,stamp INTEGER,confirmed INTEGER NOT NULL DEFAULT 0)""")
         if 'confirmed' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
             app.db.execute('ALTER TABLE thunder_yields ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0')
+        # Keep the last byte count reported before granting deletion, even
+        # across restarts or a deferred check for leftovers. Legacy permits
+        # have no such observation and must not be mistaken for zero bytes.
+        if 'permit_received' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
+            app.db.execute('ALTER TABLE thunder_yields ADD COLUMN permit_received INTEGER')
         if 'moves' not in {r[1] for r in app.db.execute('PRAGMA table_info(thunder_yields)')}:
             # A completed move is logged once. Status messages on restart are
             # not moves. Older logs may have rolled off the 2,000-event window.
@@ -266,8 +271,15 @@ class Thunder:
         return wait
 
     @staticmethod
-    def guard_floor(total):
-        return min(32*2**20,(total+99)//100)
+    def guard_rate(policy):
+        return max(1,min(8192,policy[1]//10))
+
+    @classmethod
+    def guard_floor(cls,total,policy,moves):
+        # At 8 KiB/s a 24-minute retry only reaches 11.25 MiB.
+        # After three moves two minutes' worth of progress is sufficient.
+        floor=min(32*2**20,(total+99)//100)
+        return min(floor,120*cls.guard_rate(policy)) if moves>=3 else floor
 
     def guard_progress(self,v,now,policy):
         # Measure whole minutes, then rank the active samples together.
@@ -277,11 +289,16 @@ class Thunder:
         if span>=60:
             rate=(v['last']-v['watch_bytes'])/span
             v.update(watch_at=now,watch_bytes=v['last'])
-            if rate>=max(1,min(8192,policy[1]//10)):v['advancing']=now
+            # A single burst should not evict a protected download. Two
+            # consecutive fast minutes free its place for a slower retry;
+            # a later stall must not reclaim it with the old fast sample.
+            v['fast_windows']=min(2,v['fast_windows']+1) if rate>=policy[1] else 0
+            if v['fast_windows']>=2:v['advancing']=None
+            elif rate>=self.guard_rate(policy):v['advancing']=now
         ranked=sorted(((s['rank_bytes']/s['total'],key) for key,s in self.samples.items()
                        if s['eligible'] and s['total'] and s['identity'][2]==policy
                        and s['advancing'] is not None and 0<=now-s['advancing']<90
-                       and 0<=now-s['seen']<=25 and s['last']>=self.guard_floor(s['total'])),
+                       and 0<=now-s['seen']<=25 and s['last']>=self.guard_floor(s['total'],policy,s['moves'])),
                       reverse=True)[:max(0,policy[2]-1)]
         winners={key for _,key in ranked}
         for key,s in self.samples.items():
@@ -607,12 +624,13 @@ class Thunder:
                 or not self.can_yield(h,policy[2],n)):return {}
         token=secrets.token_hex(16)
         # Allocate a new queue position even if no new tasks arrived.
-        changed=self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp)
-            VALUES(?,?,?,?,'issued',?)
+        changed=self.app.db.execute("""INSERT INTO thunder_yields(h,nonce,tid,permit,state,stamp,permit_received)
+            VALUES(?,?,?,?,'issued',?,?)
             ON CONFLICT(h) DO UPDATE SET id=excluded.id,nonce=excluded.nonce,
-              tid=excluded.tid,permit=excluded.permit,state='issued',stamp=excluded.stamp,tail=NULL
+              tid=excluded.tid,permit=excluded.permit,state='issued',stamp=excluded.stamp,tail=NULL,
+              permit_received=excluded.permit_received
             WHERE confirmed=0 AND ((state='moved' AND nonce IS NOT excluded.nonce) OR state='protected')""",
-            (h,p['nonce'],p['tid'],token,int(time.time()))).rowcount
+            (h,p['nonce'],p['tid'],token,int(time.time()),n)).rowcount
         if not changed:return {}
         self.samples.pop(h,None)
         cap=old['total']-1
@@ -621,7 +639,7 @@ class Thunder:
         if not n and now-old['start']<self.slow_wait(policy,1,old['total'],old['moves']):cap=0
         # Also protect a crossing between the permit and the Agent's final
         # detail read. Do not block an already eligible, unprotected lane.
-        floor=self.guard_floor(old['total'])
+        floor=self.guard_floor(old['total'],policy,old['moves'])
         if policy[2]>1 and n<floor and old['advancing'] is not None and 0<=now-old['advancing']<90:
             cap=min(cap,floor-1)
         return dict(permit=token,limit=policy[1],maxReceived=cap)
@@ -643,7 +661,8 @@ class Thunder:
             moved=self.app.db.execute('SELECT moves,state FROM thunder_yields WHERE h=?',(h,)).fetchone()
             self.samples[h]=dict(identity=identity,total=total,seen=now,last=n,at=now,start=now,base=n,rate=None,rank_bytes=n,
                                  eligible=bool(moved and moved[0]>=2 and moved[1] in ('moved','protected')),
-                                 moves=moved[0] if moved else 0,watch_at=now,watch_bytes=n,advancing=None,guarding=False)
+                                 moves=moved[0] if moved else 0,watch_at=now,watch_bytes=n,advancing=None,guarding=False,
+                                 fast_windows=0)
             return {}
         # Freeze completion ratios together before this round's first
         # update. Otherwise near-equal jobs can all look like the leader
@@ -718,8 +737,13 @@ class Thunder:
             self.local_dirty=True
         task=db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
         if hasattr(self.app,'note') and 'code' in task.keys():
-            self.app.note(task,'持续低速，迅雷已清理临时文件，保留链接和资料移至队尾，重新下载后重新计时'
-                          if p['deleted'] else '低速让位未确认删除，保留任务，不再自动删除',level='warn')
+            msg='低速让位未确认删除，保留任务，不再自动删除'
+            if p['deleted']:
+                n=item['permit_received']
+                reported=f'清理前最后上报 {n} 字节' if n is not None else '清理前无字节记录'
+                msg=(f"持续低速，迅雷已清理临时文件，第 {item['moves']+1} 次让位，{reported}，"
+                     "保留链接和资料移至队尾，重新下载后重新计时")
+            self.app.note(task,msg,level='warn')
         self.app.wake.set()
         return dict(accepted=True)
 
