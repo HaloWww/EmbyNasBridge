@@ -1,0 +1,11 @@
+#!/bin/sh
+# Use the installed launcher's own environment, arguments and working directory.
+# If a package changes the launch command, keep the vendor path intact.
+set -eu
+vendor=/opt/emby-server/bin/emby-server
+guard=/usr/local/lib/emby-asf-preview/ffmpeg
+if [ -x "$guard" ] && [ "$(grep -Fc -- '-ffmpeg $APP_DIR/bin/ffmpeg ' "$vendor")" = 1 ]; then
+    script=$(sed 's|-ffmpeg \$APP_DIR/bin/ffmpeg |-ffmpeg /usr/local/lib/emby-asf-preview/ffmpeg |' "$vendor") || exec "$vendor" "$@"
+    exec /bin/sh -c "$script" "$vendor" "$@"
+fi
+exec "$vendor" "$@"
