@@ -124,6 +124,34 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert call()['values']['MAX_DOWNLOADS']=='3' and (dest/'tasks.db').exists()
         call('save',400,revision=rev,changes={'POLL':'4'})
         assert client.post(url+'/tasks',json={},headers={'Authorization':'Bearer '+env['TOKEN']}).json()==[]
+        # Real client menu and panel HTTP against a migrated temporary DB: an old active
+        # error must not disappear behind 125 newer completions or a historical cancellation.
+        import sqlite3
+        bad,closed='e'*40,'f'*40
+        with sqlite3.connect(dest/'tasks.db') as fixture:
+            fixture.executemany("INSERT INTO tasks VALUES(?,?,'LTX','new',?,?)",
+                [(bad,'TEST-ERR','waiting','synthetic failure'),(closed,'TEST-HIST','cancelled','old failure')]+
+                [(f'{i:040x}','TEST-OK','done','') for i in range(125)])
+            fixture.execute("INSERT INTO events(h,code,stamp,level,detail) VALUES(?,?,1,'error',?)",(bad,'TEST-ERR','synthetic failure'))
+        def paired(**payload):
+            r=client.post(url+'/tasks',json=payload,headers={'Authorization':'Bearer '+env['TOKEN']},timeout=4)
+            assert r.status_code==200,(r.status_code,r.text[:150])
+            return r.json()
+        assert len(paired())==100 and not any(t['error'] for t in paired())
+        summary=paired(view='summary')
+        assert summary['scope']=='bridge_all' and summary['total']==127 and summary['activeErrors']==summary['terminalWithError']==1
+        assert 'TEST' not in str(summary) and 'synthetic' not in str(summary) and bad not in str(summary)
+        page=paired(view='queue',page=0)
+        detailed=call('live',opened=[bad],page=0)['tasks']
+        assert [r['h'] for r in page['rows']]==[r['h'] for r in detailed] and page['rows'][0]['h']==bad
+        assert detailed[0]['error']==detailed[0]['events'][0]['detail'] and detailed[0]['events'][0]['ref']==bad[:12]
+        ids=[r['h'] for n in range(7) for r in paired(view='queue',page=n)['rows']]
+        assert len(ids)==len(set(ids))==127 and ids[-1]==closed
+        assert paired(view='queue',page=999)['page']==6
+        assert client.post(url+'/tasks',json={'view':'summary'}).status_code==401
+        assert client.post(url+'/tasks',json={'view':'queue','page':-1},headers={'Authorization':'Bearer '+env['TOKEN']}).status_code==400
+        assert paired(h=bad)[0]['error']=='synthetic failure'
+        print('PASS actual HTTP full-queue summary, legacy 100, pagination, log correlation, historical errors, redaction and auth')
         assert (Path(env['STATE'])/'panel.json').stat().st_mode&0o077==0
     finally:p.terminate();p.wait()
     p=launch()
@@ -201,12 +229,21 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         items=[dict(h=first,code='TEST-201',tid='1'),dict(h=second,code='TEST-202',tid='2')]
         call('resolve-empty',400,action='delete',items=[items[0],dict(items[1],tid='old')])
         assert call('live',onlyEmpty=True)['total']==2
+        assert db.execute('SELECT count(*) FROM thunder_retired_claims').fetchone()[0]==0
         call('resolve-empty',400,action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+first)])
         call('resolve-empty',400,action='replace',items=[dict(items[0],link='ed2k://|file|TEST-999.mp4|9999|'+'a'*32+'|/')])
         assert call('resolve-empty',action='delete',items=items[1:])['changed']==1
         assert not db.execute('SELECT 1 FROM tasks WHERE h=?',(second,)).fetchone()
+        old=db.execute('SELECT tid,received,reason FROM thunder_retired_claims WHERE h=?',(second,)).fetchone()
+        assert tuple(old)==('2',0,'delete-bridge-record')
         new='4'*40
         assert call('resolve-empty',action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+new)])['changed']==1
+        old=db.execute('SELECT nonce,tid,received,reason FROM thunder_retired_claims WHERE h=?',(first,)).fetchone()
+        assert tuple(old)==(first[:32],'1',0,'replace-link')
+        summary=client.post(url+'/tasks',json={'view':'failure-audit'},headers={'Authorization':'Bearer '+env['TOKEN']})
+        assert summary.ok and summary.json()['tracked']['retired']==2 and 'TEST-201' not in summary.text and first not in summary.text
+        assert client.post(url+'/tasks',json={'view':'failure-audit'}).status_code==401
+
         for table in ('ltx_subtitles','page_metadata','task_times','tasks','thunder_jobs'):
             assert db.execute('SELECT 1 FROM '+table+' WHERE h=?',(new,)).fetchone()
             assert not db.execute('SELECT 1 FROM '+table+' WHERE h IN (?,?)',(first,second)).fetchone()
@@ -238,7 +275,7 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         db.execute("INSERT INTO thunder_yields(h,state,moves) VALUES(?,'moved',3)",(h,))
         def snapshot():return panel.live(app,cfg,search='TEST-909',opened=[])['tasks'][0]
         row=snapshot()
-        assert (row['moves'],row['slowMinutes'],row['retryMinutes'])==(3,3,12)
+        assert (row['moves'],row['slowMinutes'])==(3,3) and 'retryMinutes' not in row
         db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(h,))
         sample=app.thunder.samples[h]=dict(identity=('n','t',app.thunder.slow_policy()),moves=3,
             seen=time.monotonic(),at=100,start=10,rate=0,total=100,last=0)
@@ -246,10 +283,10 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert row['slowMinutes']==3 and 'retryMinutes' not in row
         sample.update(last=60,guarding=True,rate=32768)
         row=snapshot()
-        assert row['guarding'] and row['retryMinutes']==row['slowMinutes']==12 and 'protectedMinutes' not in row
+        assert row['preserveProgress'] and not {'slowMinutes','retryMinutes','protectedMinutes'}.intersection(row)
         sample.update(last=91)
         row=snapshot()
-        assert row['protectedMinutes']==row['slowMinutes']==30 and 'retryMinutes' not in row
+        assert row['preserveProgress'] and not {'slowMinutes','retryMinutes','protectedMinutes'}.intersection(row)
         sample['seen']-=60
         row=snapshot()
         assert row['moves']==3 and not {'slowMinutes','guarding','slowSeconds'}.intersection(row)

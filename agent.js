@@ -3,11 +3,27 @@ const endpoint='http://192.168.8.10:8765/thunder';
 const key='__AGENT_KEY__';
 const text=new TextEncoder();
 let lastLog='',lastLogAt=0;
+const recentErrors=[];
+function paintLog(){
+  const target=document.querySelector('pre');
+  if(!target)return;
+  target.textContent=(lastLog?new Date(lastLogAt).toLocaleTimeString()+'  '+lastLog:'')+
+    (recentErrors.length?'\n\n本次连接的异常上报（最近 50 条，并非当前失败总数）：\n'+recentErrors.join('\n'):'');
+}
 function log(s){
   const now=Date.now();
   if(s===lastLog&&now>=lastLogAt&&now-lastLogAt<15000)return;
-  document.querySelector('pre').textContent=new Date(now).toLocaleTimeString()+'  '+s;
-  lastLog=s;lastLogAt=now;
+  lastLog=s;lastLogAt=now;paintLog();
+}
+function reportLog(p,status){
+  // Only identifiers already visible to this paired client. Never log resource URLs, names, secrets or exception text.
+  const reasons={ed2k:'ED2K 下载失败',torrent:'磁力下载失败',missing:'任务不存在',detail:'读取详情失败',transfer:'回传失败',
+    multipart:'分卷未确认',files:'文件清单异常',storage:'下载盘不可用',pending:'创建未确认',path:'路径不一致'};
+  const reason=Object.prototype.hasOwnProperty.call(reasons,p.reason)?reasons[p.reason]:'任务异常';
+  const tid=/^[0-9]{1,24}$/.test(String(p.tid||''))?String(p.tid):'未分配';
+  const ref=/^[a-f0-9]{40,64}$/i.test(String(p.h||''))?p.h.slice(0,12):'未知';
+  recentErrors.unshift(new Date().toLocaleTimeString()+'  '+status+' · '+reason+' · 迅雷 ID '+tid+' · Bridge '+ref);
+  if(recentErrors.length>50)recentErrors.pop();paintLog();
 }
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function api(p,data){
@@ -20,7 +36,12 @@ async function api(p,data){
     if(data)body.set(data instanceof Uint8Array?data:new Uint8Array(data),head.length);
     const r=await fetch(endpoint,{method:'POST',body,signal:controller.signal,redirect:'error'});
     if(!r.ok)throw Error('NAS HTTP '+r.status);
-    return await r.json();
+    const answer=await r.json();
+    if(p.op==='error')reportLog(p,answer.turn===false?'NAS 未接纳此次上报':'NAS 已接收');
+    return answer;
+  }catch(e){
+    if(p.op==='error')reportLog(p,'NAS 回执未确认');
+    throw e;
   }finally{clearTimeout(timer)}
 }
 async function digest(bytes){
@@ -266,8 +287,13 @@ async function yieldReceipt(p){
       localStorage.setItem(mark,'deleted:'+tid);
     }
   }
-  const protectedProgress=localStorage.getItem(mark)==='protected:'+tid;
-  const result=await api({op:'yieldReceipt',h,nonce,tid,permit,deleted,protectedProgress});
+  const saved=localStorage.getItem(mark);
+  const protectedPrefix='protected:'+tid;
+  const protectedProgress=saved===protectedPrefix||saved?.startsWith(protectedPrefix+':');
+  const observed=protectedProgress&&saved.startsWith(protectedPrefix+':')?saved.slice(protectedPrefix.length+1):'';
+  const n=/^\d+$/.test(observed)?Number(observed):null;
+  const protectedReceived=Number.isSafeInteger(n)&&n>0&&n<2**50?n:undefined;
+  const result=await api({op:'yieldReceipt',h,nonce,tid,permit,deleted,protectedProgress:!!protectedProgress,protectedReceived});
   if(!result?.accepted)return;
   if(deleted&&localStorage.getItem(slot)===tid)localStorage.removeItem(slot);
   localStorage.removeItem(mark);
@@ -278,7 +304,17 @@ async function yieldSlow(p){
   const ownedDownload=(p,t,path)=>ownedTask(p,t,path)&&runningDownload(t)&&validSize(t.size);
   const ready=t=>!p.ed2k&&p.probeClips===true&&attachmentsOnly(t);
   const check=await xunlei.tasks.detail({id:tid});
+  // Never ask for destructive low-speed rotation when the first direct
+  // detail read has bytes (independent of any older NAS policy).
   if(!ownedDownload(p,check,path)||ready(check))return;
+  if(check.progress.downloaded!==0){
+    const received=check.progress.downloaded,total=check.size;
+    progressAck.delete(nonce);
+    // Push the directly read positive observation without ever recursively
+    // acting on a legacy server's checkSlow response.
+    return api({op:'progress',protocol:'requeue-v2',h,nonce,tid,received,total,
+      active:true,paused:false,pct:Math.min(100,Math.floor(100*received/total))});
+  }
   const start=Date.now();
   const {permit,limit,maxReceived}=await api({op:'yieldPermit',protocol:'requeue-v2',h,nonce,tid,total:check.size,received:check.progress.downloaded});
   if(!/^[0-9a-f]{32}$/.test(permit))return;
@@ -288,9 +324,10 @@ async function yieldSlow(p){
   const mark='yield-'+permit;
   const verified=ownedDownload(p,latest,path)&&latest.size===check.size&&Number.isSafeInteger(maxReceived)&&
     delta>=0&&Number.isSafeInteger(limit)&&limit>0;
-  if(verified&&(ready(latest)||latest.progress.downloaded>maxReceived||elapsed<0||elapsed>=5000||delta>=limit*Math.max(0.1,elapsed/1000))){
+  if(verified&&(ready(latest)||latest.progress.downloaded!==0||maxReceived!==0||elapsed<0||elapsed>=5000||delta>=limit*Math.max(0.1,elapsed/1000))){
     // No delete was attempted. Re-evaluate only after a fresh slow interval.
-    localStorage.setItem(mark,'protected:'+tid);
+    const observed=latest.progress.downloaded;
+    localStorage.setItem(mark,'protected:'+tid+(observed>0?':'+observed:''));
   }else if(verified){
     localStorage.setItem(mark,'pending:'+tid);
     const result=await xunlei.tasks.delete({id:tid,deleteFiles:true});
@@ -485,11 +522,73 @@ async function job(p){
     }
   }
 }
+// Only read IDs already in this mini-app's own persisted claim store.
+// No global tasks.list permission, no update/create/delete in this audit.
+const failureStates=new Map([['running','running'],['downloading','running'],['wait','wait'],['ready','ready'],
+  ['pause','pause'],['paused','pause'],['done','done'],['error','error']]);
+function failureResult(d){
+  const status=failureStates.get(d?.status)||'unknown';
+  const n=d?.progress?.downloaded;
+  return {status,received:status!=='unknown'&&Number.isSafeInteger(n)&&n>=0&&n<2**50?n:null};
+}
+async function inspectFailure(claim){
+  if(!/^[0-9a-f]{40}$/.test(claim.h)||!/^[0-9a-f]{32}$/.test(claim.nonce)||!/^\d{1,24}$/.test(claim.tid))return;
+  const p={h:claim.h,nonce:claim.nonce,tid:claim.tid};
+  let result={status:'unverified',received:null};
+  if(localStorage.getItem('claim-'+p.nonce)===p.tid){
+    try{
+      const d=await xunlei.tasks.detail({id:p.tid});
+      if(String(d?.id)===p.tid&&inTaskFolder(d.meta?.opts?.path,'T:\\Downloads\\'+p.h,!claim.ed2k))
+        result=failureResult(d);
+    }catch(e){result={status:errorIs(e,/\b(?:task_)?not_found\b/i)?'missing':'unknown',received:null}}
+  }
+  await api({op:'failureAuditReport',...p,...result});
+}
+let claimCursor=0;
+async function inspectUnmatched(jobs){
+  const n=localStorage.length;
+  if(!Number.isInteger(n)||n<1||typeof localStorage.key!=='function')return;
+  const active=new Set(jobs.map(j=>j.tid).filter(Boolean));
+  let queried=0;
+  for(let seen=0;seen<Math.min(24,n)&&queried<6;seen++){
+    const key=localStorage.key((claimCursor++)%n);
+    if(typeof key!=='string'||!/^claim-[0-9a-f]{32}$/.test(key))continue;
+    const nonce=key.slice(6),tid=localStorage.getItem(key);
+    if(!/^\d{1,24}$/.test(tid||'')||active.has(tid))continue;
+    queried++;
+    let d;
+    try{d=await xunlei.tasks.detail({id:tid})}catch{continue}
+    if(String(d?.id)!==tid||d.status!=='error'||!['ed2k','bt'].includes(d.protocol))continue;
+    const dir=d.meta?.opts?.path;
+    if(typeof dir!=='string')continue;
+    const normalized=dir.replace(/[\\/]+$/,'').replace(/\//g,'\\').toLowerCase();
+    const m=/^t:\\downloads\\([a-f0-9]{40})(?:\\([^\\]+))?$/.exec(normalized);
+    if(!m||m[2]&&!safePart(m[2]))continue;
+    const p={h:m[1],nonce,tid,ed2k:d.protocol==='ed2k'};
+    if(!ownedTask(p,d,'T:\\Downloads\\'+p.h))continue;
+    // The server will keep an unmatched observation separately, never promote
+    // it to a trusted deletion receipt or change the original task.
+    await api({op:'failureAuditDiscover',h:p.h,nonce,tid,...failureResult(d)});
+  }
+}
+let failureAuditAt=0,failureAuditRunning=false;
+function maybeAuditFailures(jobs){
+  if(failureAuditRunning||Date.now()-failureAuditAt<60000)return;
+  failureAuditAt=Date.now();failureAuditRunning=true;
+  // Old service versions deny the optional audit API. Leave downloads alone.
+  (async()=>{
+    const p=await api({op:'failureAuditPlan'});
+    if(!Array.isArray(p?.claims)||p.claims.length>6)return;
+    for(const claim of p.claims)await inspectFailure(claim);
+    await inspectUnmatched(jobs);
+  })().catch(()=>{}).finally(()=>{failureAuditRunning=false});
+}
 const running=new Map();
 let stablePolls=0,lastQueue='';
 async function tick(){
-  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true});
+  const p=await api({op:'poll',many:true,wait:true,slowQueue:true,pauseStatus:true,failureAudit:true});
   const jobs=p.jobs||(p.h?[p]:[]);
+  if(p.failureAudit===true)maybeAuditFailures(jobs);
   if(progressAck.size){
     const active=new Set(jobs.map(j=>j.nonce));
     for(const nonce of progressAck.keys())if(!active.has(nonce))progressAck.delete(nonce);

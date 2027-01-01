@@ -175,39 +175,60 @@ sandbox.api=async p=>{
  assert.equal(hidden[1].original,dotted[1].name);
  const token='7'.repeat(32);
  claim.set(slot,'712');
- sandbox.xunlei.tasks.detail=async()=>running;
+ const zero={...running,progress:{downloaded:0}};
+ sandbox.xunlei.tasks.detail=async()=>zero;
  sandbox.api=async r=>{
    if(r.op==='progress')return {checkSlow:'requeue-v2'};
    if(r.op==='yieldPermit'){
      assert.equal(r.protocol,'requeue-v2');
-     assert.equal(r.total,6250);return {permit:token,limit:204800,maxReceived:5625};
+     assert.equal(r.total,6250);assert.equal(r.received,0);return {permit:token,limit:204800,maxReceived:0};
    }
-   assert.equal(r.op,'yieldReceipt');receipts.push(r.deleted);guarded=r.protectedProgress;return {accepted:true};
+   assert.equal(r.op,'yieldReceipt');receipts.push(r.deleted);guarded=r.protectedProgress;finalReceived=r.protectedReceived;return {accepted:true};
  };
- let calls=0,guarded;
- sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,status:'done'}:running;
+ let calls=0,guarded,finalReceived;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...zero,status:'done'}:zero;
  await sandbox.job({...active});
  assert.equal(deleted,before);
  assert.equal(receipts.at(-1),false);
  calls=0;
- sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,progress:{downloaded:5626}}:running;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...zero,progress:{downloaded:1}}:zero;
  await sandbox.job({...active});
  assert.equal(deleted,before);
  assert.equal(receipts.at(-1),false);
  assert.equal(guarded,true);
+ assert.equal(finalReceived,1);
  const respond=sandbox.api;
  sandbox.api=async r=>{
    const res=await respond(r);
    return r.op==='yieldPermit'?{...res,limit:10}:res;
  };
  calls=0;
- sandbox.xunlei.tasks.detail=async()=>++calls===3?{...running,progress:{downloaded:3000}}:running;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...zero,progress:{downloaded:3000}}:zero;
  await sandbox.job({...active});
  assert.equal(deleted,before);
  assert.equal(receipts.at(-1),false);
  assert.equal(guarded,true);
  sandbox.api=respond;
+ // Positive initial detail never asks for a permit.
+ let permitted=0;
+ sandbox.api=async r=>{if(r.op==='yieldPermit')permitted++;return respond(r)};
  sandbox.xunlei.tasks.detail=async()=>running;
+ await sandbox.job({...active});
+ assert.equal(permitted,0);
+ assert.equal(deleted,before);
+ // Missing/latest non-integer counters also fail closed.
+ calls=0;
+ sandbox.xunlei.tasks.detail=async()=>++calls===3?{...zero,progress:{}}:zero;
+ await sandbox.job({...active});
+ assert.equal(deleted,before);
+ // An old server's permissive cap must never authorize deletion.
+ sandbox.api=async r=>{const res=await respond(r);return r.op==='yieldPermit'?{...res,maxReceived:5625}:res};
+ sandbox.xunlei.tasks.detail=async()=>zero;
+ await sandbox.job({...active});
+ assert.equal(deleted,before);
+ assert.equal(guarded,true);
+ sandbox.api=respond;
+ sandbox.xunlei.tasks.detail=async()=>zero;
  sandbox.xunlei.tasks.delete=async opt=>{assert.equal(opt.id,'712');assert.equal(opt.deleteFiles,true);deleted++;return {deleted:true}};
  await sandbox.job({...active});
  assert.equal(deleted,before+1);

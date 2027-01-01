@@ -1,5 +1,5 @@
 """Single-port settings API. The startup state root anchors the private overrides."""
-import os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
+import time, os, json, re, tempfile, ipaddress, sqlite3, fcntl, secrets
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -60,6 +60,50 @@ def audit_delta(app,before,delta):
         else:parts.append(key+(' 已更新（隐藏内容）' if value else ' 已清除'))
     audit(app,'面板保存成功 · '+'；'.join(parts))
 
+TERMINAL = ('done', 'cancelled', 'skipped')
+QUEUE_ORDER = """ ORDER BY CASE WHEN tasks.h=? THEN 0
+        WHEN phase IN ('done','cancelled','skipped') THEN 4
+        WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
+        CASE WHEN phase='queued' AND y.state='moved' THEN 1 ELSE 0 END,
+        CASE WHEN phase='queued' AND y.state='moved' THEN y.id
+             WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END,coalesce(y.id,0)
+"""
+def origin(value):
+    if not isinstance(value,str) or len(value)>2048:return ''
+    url=value.split('?',1)[0].split('#',1)[0].rstrip('/')
+    return url if re.fullmatch(r'https://(?:javdb\.com/v/[A-Za-z0-9_-]{1,80}|ltxlib\.dpdns\.org/movie/[A-Za-z0-9_~-]{1,100})',url) else ''
+
+def task_context(db,task):
+    h=task['h']
+    row=db.execute('SELECT url FROM task_origins WHERE h=?',(h,)).fetchone()
+    if row and origin(row[0]):task['origin']=origin(row[0])
+    if task['error'] or task['phase']=='waiting':
+        obs=db.execute("""SELECT f.status,f.received,f.observed FROM thunder_failure_observations f
+            JOIN thunder_jobs j USING(h,nonce,tid) WHERE j.h=?""",(h,)).fetchone()
+        if obs:
+            task['native']=dict(status=obs[0],received=obs[1],at=obs[2],stale=time.time()-obs[2]>900)
+
+def queue_overview(app, page=None):
+    """Paired client read only; summary contains counts, never task identifiers."""
+    groups=app.db.execute("""SELECT phase,count(*) AS n,sum(CASE WHEN error!='' THEN 1 ELSE 0 END) AS errors
+        FROM tasks GROUP BY phase""").fetchall()
+    phases={r[0]:r[1] for r in groups}
+    attention=sum(r[2] for r in groups if r[0] not in TERMINAL)
+    historic=sum(r[2] for r in groups if r[0] in TERMINAL)
+    with_bytes=app.db.execute("""SELECT count(*) FROM tasks JOIN thunder_space USING(h)
+        WHERE phase NOT IN ('done','cancelled','skipped') AND received>0""").fetchone()[0]
+    result=dict(schema=1,scope='bridge_all',total=sum(phases.values()),phases=phases,
+                activeErrors=attention,terminalWithError=historic,activeWithBytes=with_bytes,
+                workerOnline=bool(app.thunder.online()))
+    if page is not None:
+        if type(page) is not int or page<0:raise ValueError('invalid queue page')
+        page=min(page,max(0,(result['total']-1)//20))
+        rows=app.db.execute("""SELECT tasks.h,code,src,phase,error FROM tasks
+            LEFT JOIN thunder_yields y ON y.h=tasks.h """+QUEUE_ORDER+
+            " LIMIT 20 OFFSET ?",(getattr(app,'running_h',None),20*page))
+        result.update(page=page,rows=[dict(row) for row in rows])
+    return result
+
 def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty=False):
     import time
     if opened is not None:
@@ -67,7 +111,7 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
             raise ValueError('无效的日志任务列表')
         opened=set(opened)
     def logs(task_id):
-        sql='SELECT code,stamp,level,detail FROM events '+('WHERE h=? ' if task_id else '')+'ORDER BY id DESC LIMIT 100'
+        sql='SELECT substr(h,1,12) AS ref,code,stamp,level,detail FROM events '+('WHERE h=? ' if task_id else '')+'ORDER BY id DESC LIMIT 100'
         return [dict(x) for x in app.db.execute(sql,(task_id,) if task_id else ())]
     page=max(0,int(page))
     term=str(search).strip().upper()[:64]
@@ -82,41 +126,32 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
     page=min(page,max(0,(total-1)//20))
     query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
         CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState,
-        coalesce(y.moves,0) AS moves
+        coalesce(y.moves,0) AS moves,
+        (SELECT tid FROM thunder_jobs j WHERE j.h=tasks.h) AS workerTid
         FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
         LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
-        WHERE """+condition+""" ORDER BY CASE WHEN tasks.h=? THEN 0
-        WHEN phase IN ('done','cancelled','skipped') THEN 4
-        WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
-        CASE WHEN phase='queued' AND y.state='moved' THEN 1 ELSE 0 END,
-        CASE WHEN phase='queued' AND y.state='moved' THEN y.id
-             WHEN phase NOT IN ('done','cancelled','skipped') THEN tasks.rowid ELSE -tasks.rowid END,coalesce(y.id,0)
-        LIMIT 20 OFFSET ?"""
+        WHERE """+condition+""" """+QUEUE_ORDER+"""        LIMIT 20 OFFSET ?"""
     disks,sizes=app.storage()
     tasks=[]
     policy=app.thunder.slow_policy() if hasattr(app,'thunder') else None
     for row in app.db.execute(query,(*params,running,20*page)):
         task=dict(row)
+        task_context(app.db,task)
         if task['h'] in pending:task['emptyId']=pending[task['h']]
         if task['phase'] not in ('queued','waiting'):task.pop('moves')
-        elif (task['phase']=='queued' and policy and policy[3] and not task['error']):
-            task['slowMinutes']=policy[0]//60
-            if task['moves']>=2:
-                task['retryMinutes']=app.thunder.slow_wait(policy,1,None,task['moves'])//60
+        else:
+            recorded=app.db.execute('SELECT received FROM thunder_space WHERE h=?',(task['h'],)).fetchone()
+            if recorded and recorded[0]>0:task['preserveProgress']=True
+            elif task['phase']=='queued' and policy and policy[3] and not task['error']:
+                task['slowMinutes']=policy[0]//60
         if task['phase']=='waiting' and not task['error']:
             sample=app.thunder.samples.get(task['h'])
             if sample and sample['rate'] is not None and time.monotonic()-sample['seen']<=25:
                 task['speedKiB']=round(sample['rate']/1024,1)
-                if (policy and policy[3] and policy==sample['identity'][2] and not task['pauseState']
+                if sample['last']>0:task['preserveProgress']=True
+                elif (not task.get('preserveProgress') and policy and policy[3] and policy==sample['identity'][2] and not task['pauseState']
                         and task['rotation'] not in ('kept','issued','residue')):
-                    received,total=sample['last'],sample['total']
-                    wait=app.thunder.slow_wait(policy,received,total,task['moves'])
-                    task['slowMinutes']=wait//60
-                    if wait>policy[0]:
-                        if app.thunder.slow_wait(policy,received,total)==wait:
-                            task['protectedMinutes']=wait//60
-                        else:task['retryMinutes']=wait//60
-                    if sample.get('guarding'):task['guarding']=True
+                    task['slowMinutes']=policy[0]//60
                 if sample['rate']<policy[1]:
                     task['slowSeconds']=int(sample['at']-sample['start'])
         task['createdEstimated']=bool(task['createdEstimated'])
@@ -139,10 +174,21 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
                 if job and job[2] and previous.get('detail','') in ('','迅雷下载中','NAS 正在从共享 SSD 顺序写入','下载完成，等待 NAS 顺序写入'):
                     task['progress']=dict(detail='写入完成，等待刮削入库',pct=100,level='info',extra='',since=None)
                 elif job and not job[2] and job[0] and not job[0].startswith('错误'):
-                    task['progress']=dict(detail=job[0],pct=job[1],level='info',extra='',
+                    native=task.get('native',{})
+                    label=job[0]
+                    if label=='迅雷下载中' and not native.get('stale') and not task.get('speedKiB'):
+                        label={'wait':'迅雷等待中','pause':'迅雷已暂停','error':'迅雷报告失败，等待核对','missing':'迅雷未找到任务'}.get(native.get('status'),label)
+                    task['progress']=dict(detail=label,pct=job[1],level='info',extra='',
                         since=previous.get('since') if previous.get('detail')==job[0] else None)
         tasks.append(task)
-    return dict(tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
+    audit=getattr(getattr(app,'thunder',None),'failure_summary',None)
+    failures=[dict(r) for r in app.db.execute("""SELECT t.code,f.tid,f.observed,
+        CASE WHEN j.tid IS NULL THEN 'old' WHEN t.phase IN ('cancelled','skipped','done') THEN 'history' ELSE 'current' END AS kind
+        FROM thunder_failure_observations f LEFT JOIN tasks t USING(h)
+        LEFT JOIN thunder_jobs j ON j.h=f.h AND j.nonce=f.nonce AND j.tid=f.tid
+        WHERE f.status='error' AND f.observed>=? AND (j.tid IS NULL OR t.error!='' OR (t.phase='waiting' AND f.scope='active'))
+        ORDER BY f.observed DESC LIMIT 100""",(int(time.time())-900,))] if audit else []
+    return dict(nativeErrors=failures,failureAudit=audit(app.db) if audit else None,tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
                 now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):

@@ -64,6 +64,38 @@ class PageTest(unittest.TestCase):
         h=self.b.enqueue(self.payload)['h']
         return dict(self.b.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone())
 
+    def test_origin_and_verified_switch(self):
+        import time
+        b=self.b
+        url='https://javdb.com/v/Ab_123'
+        self.payload.update(origin=url+'?private=1#fragment')
+        old=self.submit()['h']
+        self.assertEqual(b.db.execute('select url from task_origins').fetchone()[0],url)
+        self.assertFalse(bridge.panel.origin('https://javdb.com.attacker.invalid/v/ABC'))
+        self.assertFalse(bridge.panel.origin('javascript:alert(1)'))
+        self.assertTrue(bridge.panel.origin('https://ltxlib.dpdns.org/movie/AB-123'))
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='42'")
+        b.db.execute("UPDATE thunder_space SET received=12345")
+        now=time.monotonic()
+        t=b.thunder
+        t.last=t.control_seen=now
+        request=dict(self.payload,replace=old,replaceTid='42',magnet='magnet:?xt=urn:btih:'+'2'*40,page=None)
+        for patch in (dict(src='JavDB'),dict(replaceTid='41'),dict(magnet=self.payload['magnet'])):
+            with self.assertRaises(bridge.Stop):b.enqueue(dict(request,**patch))
+        self.assertTrue(b.enqueue(request)['pausing'])
+        self.assertTrue(b.enqueue(dict(request,checking=True))['pausing'])
+        cmd=t.control({},now)
+        self.assertEqual(cmd['action'],'pause')
+        self.assertTrue(t.control(dict(cmd,result='check'),now)['proceed'])
+        self.assertTrue(t.control(dict(cmd,result='paused'),now)['accepted'])
+        new=b.enqueue(dict(request,checking=True))['h']
+        self.assertEqual(b.db.execute("SELECT received FROM thunder_space WHERE h=?",(old,)).fetchone()[0],12345)
+        self.assertEqual(b.db.execute("SELECT phase FROM tasks WHERE h=?",(old,)).fetchone()[0],'cancelled')
+        self.assertEqual(b.load_page(old,CODE),b.load_page(new,CODE))
+        self.assertEqual(b.db.execute("SELECT url FROM task_origins WHERE h=?",(new,)).fetchone()[0],url)
+        with self.assertRaises(bridge.Stop):b.enqueue(request)
+
     def test_persist_duplicate_cancel_and_done(self):
         task=self.submit()
         h=task['h']

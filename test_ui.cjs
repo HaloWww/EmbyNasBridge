@@ -77,10 +77,12 @@ async function run(type){
       assert.equal(r.headers.Authorization,'Bearer '+data.token);
       if(r.url.endsWith('/tasks')){
         const query=JSON.parse(r.data);
+        if(type==='switchlink')return r.onload({status:200,responseText:JSON.stringify([{code,h:'1'.repeat(40),phase:'waiting',replaceTid:'123',src:'JavDB',error:'stalled'}])});
         assert(query.code===code||query.h==='existing');
         return r.onload({status:200,responseText:'[]'});
       }
       calls.push({path:r.url,body:JSON.parse(r.data)});
+      if(type==='switchlink'&&r.url.endsWith('/add'))return r.onload({status:200,responseText:JSON.stringify(JSON.parse(r.data).checking?{phase:'queued'}:{pausing:true})});
       if(r.url.endsWith('/add')&&calls.length===2){
         if(type==='submitabort')return r.onabort();
         if(type==='submittimeout')return r.ontimeout();
@@ -91,7 +93,7 @@ async function run(type){
       let value=r.url.endsWith('/status')?{count:type==='hit'?0:1,versions:[type==='existing'?'LTX':'普通版'],ltx:type==='existing'}:{phase:'queued'};
       r.onload({status:200,responseText:JSON.stringify(value)})
     },
-    location:{hostname:'javdb.com',origin:'https://javdb.com'},alert:s=>alerts.push(s),prompt:(q,v)=>{
+    location:{hostname:'javdb.com',origin:'https://javdb.com',pathname:'/v/AbC12',search:'?private=1'},alert:s=>alerts.push(s),prompt:(q,v)=>{
       prompts.push([q,v]);
       if(type==='submitconflictrow')items[0].href=items[1].href;
       if(type==='submitconflictpath')ctx.location.pathname='/v/other';
@@ -120,6 +122,21 @@ async function run(type){
     return {close(){closed++}};
   };
   await vm.runInNewContext(source,ctx);
+  if(type==='switchlink'){
+    const change=bar.children[2].children.find(x=>x.textContent==='换链接');
+    assert(change);ctx.confirm=()=>true;
+    change.onclick(event);
+    await new Promise(r=>setImmediate(r));
+    assert(items[1].button,'alternate link control');
+    await items[1].button.onclick(event);
+    const a=calls.filter(c=>c.path.endsWith('/add'));
+    assert.equal(a.length,2,JSON.stringify(alerts));
+    assert.equal(a[0].body.replace,'1'.repeat(40));
+    assert.equal(a[0].body.replaceTid,'123');
+    assert.equal(a[1].body.checking,true);
+    assert.equal(a[1].body.origin,'https://javdb.com/v/AbC12');
+    return;
+  }
   assert.equal(clipboard.writeText,write);
   assert.equal(calls.length,1);
   assert(calls[0].path.endsWith('/status'));
@@ -322,6 +339,7 @@ async function run(type){
   }
   assert.equal(calls.length,2);
   assert(calls[1].path.endsWith('/add'));
+  assert.equal(calls[1].body.origin,'https://javdb.com/v/AbC12');
   assert.equal(calls[1].body.src,useLtx?'LTX':'JavDB');
   assert(calls[1].body.magnet.includes((useLtx?'c':'b').repeat(40)));
   console.log('PASS on-demand LTXLib, selected row:',type);
@@ -468,6 +486,7 @@ async function testLinkHelpers(){
   await testLinkHelpers();
   await testNasBoundary();
   await testSubmissionStatus();
+  await run('switchlink');
   for(const k of ['mismatch','padded','iso','fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
     'jqrowcancel','jqrowduplicate','jqrowhidden','jqrowlate','jqrowpending','jqrowafter'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);

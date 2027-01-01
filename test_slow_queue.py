@@ -91,7 +91,7 @@ class SlowQueue(unittest.TestCase):
         self.db.execute("UPDATE tasks SET phase='done' WHERE h=?",(self.keys[5],))
         self.assertFalse(permit())
         self.db.execute("UPDATE tasks SET phase='queued' WHERE h=?",(self.keys[5],))
-        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=250000),None))
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=None),None))
         granted=permit()
         self.assertIn('permit',granted)
         receipt=dict(msg,op='yieldReceipt',deleted=True,permit=granted['permit'])
@@ -103,6 +103,43 @@ class SlowQueue(unittest.TestCase):
         self.assertEqual(self.phase(self.keys[5]),'waiting')
         self.assertEqual(self.phase(h),'queued')
         self.assertFalse(self.t.can_yield(h,5,0))
+
+    def test_zero_report_after_positive_or_missing_counters_never_permits_deletion(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='1')
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        h=self.keys[0];j=self.t.row(h)
+        m=dict(protocol='requeue-v2',h=h,nonce=j['nonce'],tid=j['tid'],total=9000000000)
+        self.t.dispatch(dict(m,op='progress',received=1,pct=0,active=True),None)
+        self.assertFalse(self.t.can_yield(h,5,0))
+        for _ in range(20):
+            self.clock+=10
+            self.assertFalse(self.t.dispatch(dict(m,op='progress',received=0,pct=0,active=True),None))
+        self.assertEqual(self.db.execute('SELECT received FROM thunder_space WHERE h=?',(h,)).fetchone()[0],1)
+        for n in (None,-1,False,0,1):
+            self.assertFalse(self.t.dispatch(dict(m,op='yieldPermit',received=n),None))
+        self.assertEqual(self.phase(h),'waiting')
+        self.assertFalse(self.db.execute("SELECT 1 FROM thunder_yields WHERE state='issued'").fetchone())
+
+    def test_positive_permit_read_and_protected_receipt_persist_high_water(self):
+        self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='1')
+        self.db.execute('UPDATE thunder_space SET estimate=9000000000')
+        def request(h):
+            j=self.t.row(h)
+            return dict(protocol='requeue-v2',h=h,nonce=j['nonce'],tid=j['tid'],total=9000000000,received=0)
+        x,y=(request(h) for h in self.keys[:2])
+        for _ in range(19):
+            self.clock+=10
+            for p in (x,y):self.t.dispatch(dict(p,op='progress',active=True,pct=0),None)
+        self.assertFalse(self.t.dispatch(dict(x,op='yieldPermit',received=1),None))
+        self.assertFalse(self.t.can_yield(x['h'],5,0))
+        self.assertEqual(self.db.execute('SELECT received FROM thunder_space WHERE h=?',(x['h'],)).fetchone()[0],1)
+        permit=self.t.dispatch(dict(y,op='yieldPermit'),None)
+        self.assertEqual(permit['maxReceived'],0)
+        reply=dict(y,op='yieldReceipt',permit=permit['permit'],deleted=False,protectedProgress=True,protectedReceived=17)
+        self.assertTrue(self.t.dispatch(reply,None)['accepted'])
+        self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
+        self.assertFalse(self.t.can_yield(y['h'],5,0))
+        self.assertEqual(self.db.execute('SELECT received FROM thunder_space WHERE h=?',(y['h'],)).fetchone()[0],17)
 
     def test_retry_history_only_counts_confirmed_deletions(self):
         self.db.execute('CREATE TABLE events(h TEXT,detail TEXT)')
@@ -156,8 +193,9 @@ class SlowQueue(unittest.TestCase):
         for _ in range(9):self.assertFalse(progress(0))
         self.assertFalse(self.t.samples[h]['guarding'])
         for _ in range(35):self.assertFalse(progress(0))
-        self.assertTrue(progress(0)['checkSlow'])
-        self.assertIn('permit',self.t.dispatch(dict(m,op='yieldPermit'),None))
+        self.assertFalse(progress(0))
+        self.assertFalse(self.t.dispatch(dict(m,op='yieldPermit'),None))
+        self.assertEqual(self.phase(h),'waiting')
 
     def test_repeat_protection_does_not_lock_all_slots(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
@@ -195,8 +233,9 @@ class SlowQueue(unittest.TestCase):
         for sec in range(10,811,10):
             self.clock+=10
             result=self.t.dispatch(dict(msg,op='progress',active=True,pct=0),None)
-            self.assertEqual(bool(result),sec==810)  # 90 s expiry + fresh 12 min
-        self.assertIn('permit',self.t.dispatch(dict(msg,op='yieldPermit'),None))
+            self.assertFalse(result)  # Positive bytes stay protected after any stall.
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
+        self.assertEqual(self.phase(msg['h']),'waiting')
 
     def test_reduced_floor_uses_live_threshold_at_permit_and_delete(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='1',SLOW_KIB='10')
@@ -211,11 +250,9 @@ class SlowQueue(unittest.TestCase):
             for msg in requests:
                 msg['received']=max(1,floor-1-(240-sec)*1024)
                 result=self.t.dispatch(dict(msg,op='progress',active=True,pct=0),None)
-                self.assertEqual(bool(result),sec==240)
+                self.assertFalse(result)
         self.assertFalse(self.t.dispatch(dict(requests[0],op='yieldPermit',received=floor),None))
-        self.assertTrue(self.t.samples[requests[0]['h']]['guarding'])
-        grant=self.t.dispatch(dict(requests[1],op='yieldPermit'),None)
-        self.assertEqual(grant['maxReceived'],floor-1)
+        self.assertFalse(self.t.dispatch(dict(requests[1],op='yieldPermit'),None))
 
     def test_fast_retries_free_guards_only_after_sustained_recovery(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
@@ -251,11 +288,17 @@ class SlowQueue(unittest.TestCase):
         for _ in range(19):
             self.clock+=10
             result=self.t.dispatch(dict(msg,op='progress',received=700,active=True,pct=0),None)
-        self.assertTrue(result['checkSlow'])
-        grant=self.t.dispatch(dict(msg,op='yieldPermit',received=800),None)
+        self.assertFalse(result)
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=800),None))
+        # An already-issued legacy permit might have been completed before
+        # the upgrade. Record its actual historical receipt once, never
+        # create a new permit for this positive-byte download.
+        permit='a'*32
+        self.db.execute("UPDATE thunder_yields SET state='issued',nonce=?,tid=?,permit=?,permit_received=800 WHERE h=?",
+                        (msg['nonce'],msg['tid'],permit,h))
         self.assertFalse(notes)
         self.t=self.app.thunder=thunder.Thunder(self.app,self.cfg)
-        reply=dict(msg,op='yieldReceipt',permit=grant['permit'],deleted=True)
+        reply=dict(msg,op='yieldReceipt',permit=permit,deleted=True)
         for _ in range(2):self.assertTrue(self.t.dispatch(reply,None)['accepted'])
         self.assertEqual(len(notes),1)
         self.assertIn('第 2 次让位，清理前最后上报 800 字节',notes[0])
@@ -275,16 +318,10 @@ class SlowQueue(unittest.TestCase):
             for msg,threshold in requests:
                 msg['received']=threshold-1-(36-i)*100000
                 res=self.t.dispatch(dict(msg,op='progress',active=True,pct=0),None)
-                self.assertEqual(bool(res),i==36)
+                self.assertFalse(res)
         for msg,threshold in requests:
-            # Crossing between the speed check and permit protects the file.
-            if threshold==32*2**20:
-                self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=threshold),None))
-                self.assertTrue(self.t.samples[msg['h']]['guarding'])
-            else:
-                # Crossing after the permit must be rejected by the Agent's cap.
-                grant=self.t.dispatch(dict(msg,op='yieldPermit'),None)
-                self.assertEqual(grant['maxReceived'],threshold-1)
+            self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit',received=threshold),None))
+            self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
 
     def test_near_tied_retries_leave_a_real_yield_opportunity(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3',AUTO_PAUSE='no')
@@ -299,11 +336,9 @@ class SlowQueue(unittest.TestCase):
                 msg=dict(h=h,nonce=self.t.row(h)['nonce'],tid=str(i+1),protocol='requeue-v2',
                          received=received,total=9000000000)
                 res=self.t.dispatch(dict(msg,op='progress',active=True,pct=1),None)
-                if n==42:
-                    self.assertEqual(bool(res),i==0)
-                    if res:candidate=dict(msg,op='yieldPermit')
-        grant=self.t.dispatch(candidate,None)
-        self.assertGreater(grant['maxReceived'],candidate['received'])
+                self.assertFalse(res)
+                if n==42:self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
+        self.assertEqual(self.t.slot_count(),5)
 
     def test_guarded_receipt_can_retry_but_not_replay(self):
         self.cfg.update(SLOW_REQUEUE='yes',SLOW_MINUTES='3')
@@ -324,16 +359,14 @@ class SlowQueue(unittest.TestCase):
             self.clock+=10
             return self.t.dispatch(dict(msg,op='progress',active=True,pct=90),None)
         for i in range(18):self.assertFalse(tick())
-        self.assertTrue(tick()['checkSlow'])
+        self.assertFalse(tick())
         msg['received']+=1
         self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
-        for i in range(161):self.assertFalse(tick())
-        self.assertTrue(tick()['checkSlow'])
+        for i in range(162):self.assertFalse(tick())
         self.cfg.update(HIGH_PROGRESS_MINUTES='4',HIGH_PROGRESS_PCT='85')
         self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
-        for i in range(24):self.assertFalse(tick())
-        self.assertTrue(tick()['checkSlow'])
-        self.assertEqual(self.t.dispatch(dict(msg,op='yieldPermit'),None)['maxReceived'],8999999999)
+        for i in range(25):self.assertFalse(tick())
+        self.assertFalse(self.t.dispatch(dict(msg,op='yieldPermit'),None))
         self.cfg.update(SLOW_MINUTES='15')
         self.assertEqual(self.t.slow_wait(self.t.slow_policy(),99,100),900)
 

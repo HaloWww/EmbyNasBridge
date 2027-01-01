@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as d:
     p.update(tid='123',op='progress',pct=23)
     t.dispatch(p,None)
     notes=[]
-    app.note=lambda task,msg,pct=None,extra='':notes.append((msg,pct,extra))
+    app.note=lambda task,msg,pct=None,extra='',level='info':notes.append((msg,pct,extra))
     t.last=None
     assert t.download({'h':h},t.row(h),ValueError) is None
     assert notes[-1][1] is None and '23%' in notes[-1][2] and 'NAS Agent' in notes[-1][0]
@@ -221,8 +221,12 @@ with tempfile.TemporaryDirectory() as d:
     assert not t.dispatch(dict(jobs[0],op='finish'),None)['turn']
     print('PASS bounded reservations, parallel admission, completion order 3-2-1')
 
+    active=next(x for x in t.failure_audit_plan()['claims'] if x['h']==jobs[0]['h'])
+    assert active['scope']=='active'
+    assert t.dispatch(dict(active,op='failureAuditReport',status='wait',received=0),None)['accepted']
     t.dispatch(dict(jobs[0],op='error',reason='ed2k'),None)
     assert 'ED2K' in t.row(jobs[0]['h'])['detail']
+    assert db.execute('SELECT error FROM tasks WHERE h=?',(jobs[0]['h'],)).fetchone()[0]==t.row(jobs[0]['h'])['detail']
     t.dispatch(dict(jobs[1],op='error',reason=['untrusted']),None)
     assert 'untrusted' not in t.row(jobs[1]['h'])['detail']
     print('PASS typed download errors and safe fallback')
@@ -250,6 +254,41 @@ with tempfile.TemporaryDirectory() as d:
     assert t.resubmit_ed2k(e,'37') and not t.resubmit_ed2k(e,'37')
     assert db.execute('SELECT phase FROM tasks WHERE h=?',(e,)).fetchone()[0]=='queued'
     assert t.row(e)['nonce']!=old and not t.row(e)['tid']
+    retired=db.execute("SELECT h,nonce,tid,received,reason FROM thunder_retired_claims WHERE h=?",(e,)).fetchone()
+    assert tuple(retired)==(e,old,'37',0,'resubmit-ed2k')
+    before=[tuple(x) for x in db.execute('SELECT * FROM tasks')],[tuple(x) for x in db.execute('SELECT * FROM thunder_jobs')],[tuple(x) for x in db.execute('SELECT * FROM thunder_space')]
+    plan=t.dispatch({'op':'failureAuditPlan'},None)['claims']
+    assert any(x['h']==e and x['nonce']==old and x['tid']=='37' and x['scope']=='retired' for x in plan)
+    obs=dict(op='failureAuditReport',h=e,nonce=old,tid='37',status='error',received=0)
+    assert t.dispatch(obs,None)['accepted']
+    assert not t.dispatch(dict(obs,tid='999'),None)['accepted']
+    assert Thunder.failure_summary(db)['observed']['retired']['error']==1
+    unmatched=dict(op='failureAuditDiscover',h='e'*40,nonce='f'*32,tid='99',status='error',received=0)
+    assert t.dispatch(unmatched,None)['accepted']
+    assert Thunder.failure_summary(db)['observed']['unmatched-local-claim']['error']==1
+    db.execute('UPDATE thunder_failure_observations SET observed=0 WHERE h=?',(unmatched['h'],))
+    assert Thunder.failure_summary(db)['stale']['unmatched-local-claim']==1
+    assert any(r['tid']=='99' for r in t.failure_audit_plan()['claims'])
+    assert t.dispatch(dict(unmatched,op='failureAuditReport',status='missing',received=None),None)['accepted']
+    assert not any(r['tid']=='99' for r in t.failure_audit_plan()['claims'])
+
+    reject(lambda:t.dispatch(dict(obs,received=-1),None))
+    after=[tuple(x) for x in db.execute('SELECT * FROM tasks')],[tuple(x) for x in db.execute('SELECT * FROM thunder_jobs')],[tuple(x) for x in db.execute('SELECT * FROM thunder_space')]
+    assert before==after
+    db.execute('SAVEPOINT isolated_audit_schedule')
+    try:
+        for i in range(10):
+            h=('%040x'%(1000+i));nonce=('%032x'%(1000+i));tid=str(1000+i)
+            db.execute("INSERT INTO thunder_retired_claims VALUES(?,?,?,?,?,?,?)",(h,nonce,tid,1,0,'resubmit-ed2k',1))
+            if i<6:db.execute("INSERT INTO thunder_failure_observations VALUES(?,?,?,?,?,?,?)",(h,nonce,tid,'retired','error',0,1))
+        claims=t.failure_audit_plan()['claims']
+        assert len(claims)==6 and any(int(x['tid'])>=1006 for x in claims)
+        assert set(range(1006,1010))<={int(x['tid']) for x in claims}
+    finally:
+        db.execute('ROLLBACK TO isolated_audit_schedule')
+        db.execute('RELEASE isolated_audit_schedule')
+    print('PASS retired claim is preserved and audit only writes observation metadata; unseen-first bounded scheduling')
+
     reject(lambda:t.dispatch(dict(claim,op='progress',pct=0),None))
     assert not any(j['h']==e for j in pollmany())
     print('PASS explicit ED2K resubmit, stale claim, partial bytes and reservation guards')

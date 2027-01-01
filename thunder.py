@@ -199,6 +199,15 @@ class Thunder:
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_source(
             h TEXT PRIMARY KEY,uri TEXT,authorized INTEGER DEFAULT 0,ack INTEGER DEFAULT 0)""")
 
+        # Failed native attempts survive a link replacement/reissue; keep the
+        # old identity without copying a link, filename or credentials.
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_retired_claims(
+            h TEXT,nonce TEXT,tid TEXT,ed2k INTEGER,received INTEGER,reason TEXT,stamp INTEGER,
+            PRIMARY KEY(h,nonce,tid))""")
+        app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_failure_observations(
+            h TEXT,nonce TEXT,tid TEXT,scope TEXT,status TEXT,received INTEGER,observed INTEGER,
+            PRIMARY KEY(h,nonce,tid))""")
+
         # Existing jobs without a route keep their original SSD location across upgrades.
         app.db.execute("""CREATE TABLE IF NOT EXISTS thunder_targets(
             h TEXT PRIMARY KEY,parent TEXT,dev TEXT,ino TEXT)""")
@@ -502,12 +511,14 @@ class Thunder:
             if p['result']=='check':
                 if item['state']=='resume':return dict(proceed=True)
                 if item['state']!='request' or not 0<=time.time()-item['stamp']<15:return {}
-                choice=self.pause_choice(now,checking=item['h'])
-                if not choice or choice[0]['h']!=item['h'] or choice[1]!=item['replacement']:return dict(proceed=False)
+                if item['replacement']!='link-switch':
+                    choice=self.pause_choice(now,checking=item['h'])
+                    if not choice or choice[0]['h']!=item['h'] or choice[1]!=item['replacement']:return dict(proceed=False)
                 db.execute("UPDATE thunder_pauses SET state='armed' WHERE h=? AND state='request'",(item['h'],))
                 return dict(proceed=True)
             if p['result']=='paused' and item['state']=='armed':
-                db.execute("UPDATE thunder_pauses SET state='paused',stamp=? WHERE h=?",(int(time.time()),item['h']))
+                state='manual' if item['replacement']=='link-switch' else 'paused'
+                db.execute("UPDATE thunder_pauses SET state=?,stamp=? WHERE h=?",(state,int(time.time()),item['h']))
                 self.samples.pop(item['h'],None)
                 self.app.note(item,'已确认迅雷暂停，保留原任务和断点')
             elif p['result']=='running' and item['state']=='resume':
@@ -533,6 +544,12 @@ class Thunder:
                 (slow['h'],slow['nonce'],slow['tid'],int(time.time()),replacement,token))
             self.app.note(slow,'新任务等待名额，正在核对最慢一路')
             return dict(action='pause',h=slow['h'],tid=slow['tid'],nonce=slow['nonce'],code=slow['code'],token=token)
+        if item['state']=='switch':
+            if not 0<=time.time()-item['stamp']<15:
+                db.execute('DELETE FROM thunder_pauses WHERE h=?',(item['h'],))
+                return {}
+            db.execute("UPDATE thunder_pauses SET state='request' WHERE h=?",(item['h'],))
+            return dict(action='pause',**{k:item[k] for k in ('h','tid','nonce','code','token')})
         if item['state']=='paused':return {}
         # A repeated poll may only verify a lost pause result. Never toggle
         # blindly, even after a service restart.
@@ -574,7 +591,10 @@ class Thunder:
     def can_yield(self,h,limit,received):
         # A confirmed move belongs to a previous claim. Never retry an
         # unresolved or declined deletion, or delete without a replacement.
-        if self.env.get('SLOW_REQUEUE')!='yes' or self.slot_count()!=limit:return False
+        # A low-speed rotation must never erase an existing download.  The
+        # persisted high-water counter also protects against a reset or stale
+        # zero from the client; only an explicit integer zero qualifies.
+        if type(received)!=int or received!=0 or self.env.get('SLOW_REQUEUE')!='yes' or self.slot_count()!=limit:return False
         db=self.app.db
         if db.execute("SELECT 1 FROM thunder_yields WHERE (state='issued' AND confirmed=0) OR (h=? AND state NOT IN ('moved','protected')) LIMIT 1",(h,)).fetchone():return False
         candidate=db.execute("""SELECT b.estimate FROM tasks t JOIN thunder_jobs j USING(h)
@@ -592,7 +612,7 @@ class Thunder:
             AND NOT EXISTS(SELECT 1 FROM thunder_pauses p WHERE p.h=j.h)
             AND j.pct<100 AND j.detail='迅雷下载中' AND b.finished=0 AND s.ack=0 AND s.authorized=0
             AND NOT EXISTS(SELECT 1 FROM thunder_yields y WHERE y.h=t.h AND y.confirmed=1)""").fetchall()
-        if len(active)!=limit or not any(x['h']==h and received>=x['received'] for x in active):return False
+        if len(active)!=limit or not any(x['h']==h and x['received']==0 for x in active):return False
         if self.share:
             # Do not count bytes that might be released by the pending deletion.
             try:budget=self.local_free()-int(self.env.get('SSD_RESERVE_GIB','20'))*2**30
@@ -612,9 +632,16 @@ class Thunder:
         old=self.samples.get(h)
         policy=self.slow_policy()
         n=p.get('received')
+        # The second direct detail request is also evidence, even when it
+        # fails the permit conditions. Persist its high-water before refusal
+        # so a later stale zero cannot silently lose this protection.
+        if type(n)==int and 0<n<2**50 and p.get('protocol')=='requeue-v2':
+            self.app.db.execute('''UPDATE thunder_space SET received=MAX(received,?)
+                WHERE h=? AND EXISTS(SELECT 1 FROM thunder_jobs WHERE h=? AND nonce=? AND tid=? AND tid!='')''',
+                (n,h,h,p['nonce'],p['tid']))
         if (p.get('protocol')!='requeue-v2' or not policy or not old or old['identity']!=(p['nonce'],p['tid'],policy)
                 or old['rate'] is None or not 0<=now-old['at']<=5 or not old['total']
-                or type(n)!=int or n<old['last'] or n-old['base']>=policy[1]*max(.1,now-old['at'])
+                or type(n)!=int or n!=0 or old['last']!=0 or old['base']!=0
                 or n>=old['total'] or p.get('total',old['total'])!=old['total']):return {}
         # The final detail read can cross the progress floor after the
         # previous speed sample. Re-evaluate before granting deletion.
@@ -633,16 +660,10 @@ class Thunder:
             (h,p['nonce'],p['tid'],token,int(time.time()),n)).rowcount
         if not changed:return {}
         self.samples.pop(h,None)
-        cap=old['total']-1
-        if now-old['start']<policy[5]:
-            cap=min(cap,old['total']*policy[4]//100)
-        if not n and now-old['start']<self.slow_wait(policy,1,old['total'],old['moves']):cap=0
-        # Also protect a crossing between the permit and the Agent's final
-        # detail read. Do not block an already eligible, unprotected lane.
-        floor=self.guard_floor(old['total'],policy,old['moves'])
-        if policy[2]>1 and n<floor and old['advancing'] is not None and 0<=now-old['advancing']<90:
-            cap=min(cap,floor-1)
-        return dict(permit=token,limit=policy[1],maxReceived=cap)
+        # Even one byte crossing between approval and the Agent's final
+        # authoritative detail read invalidates the permission. Older Agents
+        # already honor maxReceived, so deploying this side is protective.
+        return dict(permit=token,limit=policy[1],maxReceived=0)
 
     def slow_progress(self,p,now):
         h=p['h']
@@ -709,6 +730,14 @@ class Thunder:
             return dict(accepted=True)
         require(not item['confirmed'] or p['deleted'])
         if not p['deleted'] and p.get('protectedProgress') is True:
+            # A successful final detail read can uncover positive bytes after
+            # a zero-byte permit. Persist verified receipt evidence even if a
+            # later report or process restart would otherwise show zero.
+            received=p.get('protectedReceived')
+            if type(received)==int and 0<received<2**50:
+                db.execute('''UPDATE thunder_space SET received=MAX(received,?)
+                    WHERE h=? AND EXISTS(SELECT 1 FROM thunder_jobs WHERE h=? AND nonce=? AND tid=?)''',
+                    (received,h,h,p['nonce'],p['tid']))
             # The Agent crossed the boundary before invoking delete. A later
             # permit is safe only after another continuous low-speed interval.
             db.execute("UPDATE thunder_yields SET state='protected' WHERE h=? AND state='issued'",(h,))
@@ -748,6 +777,87 @@ class Thunder:
         return dict(accepted=True)
 
     @staticmethod
+    def remember_retired(db,h,reason):
+        require(reason in ('resubmit-ed2k','requeue-magnet','replace-link','delete-bridge-record'))
+        row=db.execute("""SELECT j.nonce,j.tid,CASE WHEN coalesce(s.uri,'')!='' THEN 1 ELSE 0 END,b.received
+            FROM thunder_jobs j JOIN thunder_source s USING(h) LEFT JOIN thunder_space b USING(h)
+            WHERE j.h=? AND j.tid!=''""",(h,)).fetchone()
+        require(row and re.fullmatch('[0-9a-f]{40}',h) and
+                re.fullmatch('[0-9a-f]{32}',row[0]) and re.fullmatch('[0-9]{1,24}',row[1]))
+        db.execute("""INSERT OR IGNORE INTO thunder_retired_claims
+            (h,nonce,tid,ed2k,received,reason,stamp) VALUES(?,?,?,?,?,?,?)""",
+                   (h,*row,reason,int(time.time())))
+
+    @staticmethod
+    def failure_claims(db):
+        return db.execute("""SELECT j.h,j.nonce,j.tid,CASE WHEN coalesce(s.uri,'')!='' THEN 1 ELSE 0 END AS ed2k,
+            CASE WHEN t.phase IN ('done','cancelled','skipped') THEN 'terminal-error' ELSE 'active-error' END AS scope
+            FROM thunder_jobs j JOIN tasks t USING(h) LEFT JOIN thunder_source s USING(h)
+            WHERE t.error!='' AND j.tid!=''
+            UNION ALL SELECT j.h,j.nonce,j.tid,CASE WHEN coalesce(s.uri,'')!='' THEN 1 ELSE 0 END,'active'
+            FROM thunder_jobs j JOIN tasks t USING(h) LEFT JOIN thunder_source s USING(h)
+            WHERE t.phase='waiting' AND t.error='' AND j.tid!='' AND j.files='' AND j.ready=0
+            UNION ALL SELECT h,nonce,tid,ed2k,'retired' FROM thunder_retired_claims""").fetchall()
+
+    @staticmethod
+    def failure_summary(db):
+        counts={};tracked={};stale={};cut=int(time.time())-900
+        claims={(r[0],r[1],r[2]):r[4] for r in Thunder.failure_claims(db)}
+        for scope in claims.values():tracked[scope]=tracked.get(scope,0)+1
+        for h,nonce,tid,old_scope,status,stamp in db.execute("SELECT h,nonce,tid,scope,status,observed FROM thunder_failure_observations"):
+            scope=claims.get((h,nonce,tid))
+            if scope is None:
+                if old_scope!='unmatched-local-claim':continue
+                scope=old_scope
+            if stamp<cut:stale[scope]=stale.get(scope,0)+1
+            if status in ('error','running','wait','ready','pause','done','missing','unknown','unverified'):
+                group=counts.setdefault(scope,{})
+                group[status]=group.get(status,0)+1
+        return dict(tracked=tracked,observed=counts,stale=stale,staleAfterSeconds=900,scope='bridge-owned-claims-only',readOnly=True,latest=db.execute('SELECT coalesce(max(observed),0) FROM thunder_failure_observations').fetchone()[0])
+
+    def failure_audit_plan(self):
+        db=self.app.db;cut=int(time.time())-120;out=[]
+        claims=self.failure_claims(db)
+        known={tuple(r[:3]) for r in claims}
+        for h,nonce,tid in db.execute("""SELECT f.h,f.nonce,f.tid FROM thunder_failure_observations f
+                WHERE f.scope='unmatched-local-claim' AND f.status!='missing'
+                AND NOT EXISTS(SELECT 1 FROM thunder_jobs j WHERE j.h=f.h AND j.nonce=f.nonce AND j.tid=f.tid)"""):
+            if (h,nonce,tid) not in known:claims.append((h,nonce,tid,0,'unmatched-local-claim'))
+        for row in claims:
+            h,nonce,tid,ed2k,scope=row
+            if not (re.fullmatch('[0-9a-f]{40}',h) and re.fullmatch('[0-9a-f]{32}',nonce) and re.fullmatch('[0-9]{1,24}',tid)):continue
+            previous=db.execute('SELECT observed FROM thunder_failure_observations WHERE h=? AND nonce=? AND tid=? AND scope=?',(h,nonce,tid,scope)).fetchone()
+            if previous and previous[0]>cut:continue
+            out.append((previous[0] if previous else 0,dict(h=h,nonce=nonce,tid=tid,ed2k=bool(ed2k),scope=scope)))
+        out.sort(key=lambda item:item[0])
+        return dict(claims=[claim for _,claim in out[:6]])
+
+    def failure_audit_report(self,p,discover=False):
+        db=self.app.db;h,nonce,tid=p.get('h'),p.get('nonce'),p.get('tid')
+        require(isinstance(h,str) and re.fullmatch('[0-9a-f]{40}',h) and isinstance(nonce,str) and re.fullmatch('[0-9a-f]{32}',nonce) and
+                isinstance(tid,str) and re.fullmatch('[0-9]{1,24}',tid))
+        status=p.get('status');received=p.get('received')
+        require(status in ('error','running','wait','ready','pause','done','missing','unknown','unverified'))
+        require(received is None or type(received)==int and 0<=received<2**50)
+        require(status not in ('unknown','unverified','missing') or received is None)
+        row=next((r for r in self.failure_claims(db) if (r[0],r[1],r[2])==(h,nonce,tid)),None)
+        if row:scope=row[4]
+        else:
+            if not discover:
+                known=db.execute("SELECT 1 FROM thunder_failure_observations WHERE h=? AND nonce=? AND tid=? AND scope='unmatched-local-claim'",(h,nonce,tid)).fetchone()
+                if not known:return dict(accepted=False)
+            elif status!='error':return dict(accepted=False)
+            # Never classify an ordinary current claim as unmatched. A stale
+            # audit reply is not allowed to change the active task.
+            if db.execute('SELECT 1 FROM thunder_jobs WHERE h=? AND nonce=? AND tid=?',(h,nonce,tid)).fetchone():return dict(accepted=False)
+            scope='unmatched-local-claim'
+            exists=db.execute('SELECT 1 FROM thunder_failure_observations WHERE h=? AND nonce=? AND tid=?',(h,nonce,tid)).fetchone()
+            require(exists or db.execute("SELECT count(*) FROM thunder_failure_observations WHERE scope='unmatched-local-claim'").fetchone()[0]<512)
+        db.execute("""INSERT OR REPLACE INTO thunder_failure_observations (h,nonce,tid,scope,status,received,observed)
+            VALUES(?,?,?,?,?,?,?)""",(h,nonce,tid,scope,status,received,int(time.time())))
+        return dict(accepted=True)
+
+    @staticmethod
     def empty_downloads(db):
         # A displayed 0% is not proof of zero bytes. Only an explicit final
         # failure and matching historical counters qualify for link management.
@@ -779,6 +889,7 @@ class Thunder:
             if not row or row[0]!=tid:return 0
             db.execute('SAVEPOINT new_ed2k_claim')
             try:
+                self.remember_retired(db,h,'resubmit-ed2k')
                 db.execute("UPDATE thunder_jobs SET nonce=?,tid='',detail='' WHERE h=?",
                            (secrets.token_hex(16),h))
                 db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=?",(h,))
@@ -1142,6 +1253,7 @@ class Thunder:
         except (OSError,ValueError,RuntimeError):return False
         db.execute('SAVEPOINT empty_magnet')
         try:
+            self.remember_retired(db,h,'requeue-magnet')
             require(db.execute("""UPDATE thunder_jobs SET nonce=?,tid='',detail=''
                 WHERE h=? AND nonce=? AND tid=?""",(secrets.token_hex(16),h,*failed)).rowcount==1)
             require(db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND error!=''",(h,)).rowcount==1)
@@ -1432,6 +1544,9 @@ class Thunder:
         now=time.monotonic()
         if self.share:
             require(p['op'] not in ('next','chunk','verify','worker','reserve','fallback') and not data)
+        if p['op']=='failureAuditPlan':return self.failure_audit_plan()
+        if p['op']=='failureAuditReport':return self.failure_audit_report(p)
+        if p['op']=='failureAuditDiscover':return self.failure_audit_report(p,True)
         if p['op']=='reserve':return self.reservations(p,now)
         if p['op']=='worker':
             self.worker_seen=now
@@ -1541,7 +1656,7 @@ class Thunder:
                 job=dict(h=row['h'],nonce=row['nonce'],tid=row['tid'],ed2k=row['uri'])
                 if self.share and not row['uri']:job['probeClips']=True
                 jobs.append(job)
-            if many:return dict(jobs=jobs)
+            if many:return dict(jobs=jobs,failureAudit=True) if p.get('failureAudit') is True else dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']
         row=self.row(h)
@@ -1604,7 +1719,17 @@ class Thunder:
                 if (src and src['uri'] and src['received']==0 and row['pct']==0 and
                         p.get('total') in (None,0,int(src['uri'].split('|')[3]))):
                     msg=EMPTY_ED2K.removeprefix('错误：')
-            db.execute("UPDATE thunder_jobs SET detail=? WHERE h=?",('错误：'+msg,h))
+            # Publish the failure before acknowledging it, even while the
+            # importer is busy. Never overwrite a separate indexing error.
+            detail='错误：'+msg
+            db.execute("UPDATE thunder_jobs SET detail=? WHERE h=?",(detail,h))
+            if db.execute("UPDATE tasks SET error=? WHERE h=? AND phase='waiting' AND error=''",(detail,h)).rowcount:
+                if hasattr(self.app,'note'):
+                    self.app.note(db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone(),detail,level='error')
+                if reason in ('ed2k','torrent') and row['tid']:
+                    db.execute("""INSERT OR REPLACE INTO thunder_failure_observations
+                        VALUES(?,?,?,'active-error','error',?,?)""",
+                        (h,row['nonce'],row['tid'],received if known else None,int(time.time())))
             self.app.wake.set()
             return {}
         require(re.fullmatch(r'[0-9]{1,24}',tid))

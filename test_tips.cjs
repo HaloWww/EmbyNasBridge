@@ -18,14 +18,11 @@ for(const [k,label] of Object.entries(fields)){
  button.onclick();button.onclick();assert(tip.hidden);
 }
 console.log('PASS',Object.keys(fields).length,'tips: hover, leave, toggle, Esc, accessible descriptions');
-assert.match(tips.SLOW_MINUTES,/2 倍、4 倍、8 倍/);
-assert.match(tips.SLOW_MINUTES,/0 字节/);
-assert.match(tips.SLOW_REQUEUE,/暂缓删除/);
-assert.match(tips.SLOW_REQUEUE,/至少 2 次.*32 MiB 或 1%.*重新计时/);
-assert.match(tips.SLOW_REQUEUE,/让位 3 次.*最低保护速度.*2 分钟/);
-assert.match(tips.SLOW_KIB,/分钟均速.*十分之一.*8 KiB\/s/);
-assert.match(tips.MAX_DOWNLOADS,/留一路可让位/);
-assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
+assert.match(tips.SLOW_MINUTES,/0 字节.*有下载进度时不删除/);
+assert.match(tips.SLOW_REQUEUE,/任何已下载字节或进度读取不确定时均保留原迅雷任务/);
+assert.match(tips.SLOW_REQUEUE,/默认建议关闭/);
+assert.match(tips.SLOW_KIB,/不允许低速删除任何已有下载字节/);
+assert.match(tips.MAX_DOWNLOADS,/不减少正常下载名额/);
 
 ;(async()=>{
  const nodes={},timers=[],polls=[];
@@ -33,8 +30,8 @@ assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
    return {...node(),tag,isConnected:true,dataset:{},get firstChild(){return this.children[0]},
      replaceChildren(...items){this.children=items},querySelectorAll(){return []}};
  }
- const data={now:100,watch:'OK',events:[{level:'info',code:'TEST-771',detail:'step',stamp:99}],
-   tasks:[{code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',created:90,progress:{detail:'copy',pct:43,since:90}},
+ const data={nativeErrors:[{code:'TEST-OLD',tid:'123',kind:'old'}],now:100,watch:'OK',failureAudit:{scope:'bridge-owned-claims-only',tracked:{'active-error':4,'terminal-error':4,retired:2},observed:{'active-error':{wait:4},'terminal-error':{error:3,done:1},retired:{unverified:1},'unmatched-local-claim':{error:1}},stale:{retired:1},latest:99},events:[{level:'info',code:'TEST-771',detail:'step',stamp:99}],
+   tasks:[{origin:'https://javdb.com/v/AbC12',code:'TEST-771',h:'h',mode:'inbox',src:'LTX',phase:'local',created:90,progress:{detail:'copy',pct:43,since:90}},
           {code:'TEST-771',h:'j',mode:'new',src:'JavDB',phase:'waiting',created:80,createdEstimated:true,speedKiB:0,slowSeconds:301,moves:3,slowMinutes:12,retryMinutes:12},
           {code:'TEST-772',h:'k',mode:'new',src:'JavDB',phase:'queued',created:null,rotation:'moved',moves:2,slowMinutes:3,retryMinutes:6}],total:24};
  const pageTwo={code:'TEST-773',h:'l',mode:'new',src:'JavDB',phase:'done',created:40,moves:3,protectedMinutes:30};
@@ -54,6 +51,18 @@ assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
  vm.runInNewContext(js+';state={tasks:[]};show()',dom);
  await new Promise(r=>setImmediate(r));
  function flat(n){return [n,...(n.children||[]).flatMap(flat)]}
+ const auditLabel=flat(nodes.log).find(n=>n.textContent?.startsWith('Bridge 当前失败绑定'));
+ assert(auditLabel&&!auditLabel.hidden);
+ assert.match(auditLabel.textContent,/当前失败绑定 4（迅雷最近观测：等待 4）/);
+ assert.match(auditLabel.textContent,/终态历史绑定 4（错误 3、完成 1）/);
+ assert.match(auditLabel.textContent,/旧尝试 2（未核实 1、尚未观测 1）/);
+ assert.match(auditLabel.textContent,/本机未关联观测（错误 1）/);
+ assert.match(auditLabel.textContent,/超过15分钟未重新核对 1/);
+ assert.match(auditLabel.textContent,/等待不代表故障恢复/);
+ console.log('PASS audited native wait/done, unmatched, unverified, missing coverage and stale states are distinct');
+
+ assert(flat(nodes.log).some(n=>n.href==='https://javdb.com/v/AbC12'&&n.rel==='noopener noreferrer'));
+ assert(flat(nodes.log).some(n=>n.textContent?.includes('TEST-OLD #123')));
  assert(flat(nodes.log).some(n=>n.tag==='progress'&&n.value===43));
  const list=nodes.log.children.at(-1),trace=nodes.log.children.find(n=>n.tag==='details');
  const [first,second,unknown]=list.children;
@@ -68,7 +77,11 @@ assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
  delete data.tasks[1].guarding;delete data.tasks[1].protectedMinutes;
  await timers.shift()();
  assert(flat(second).some(n=>n.textContent==='已让位 3 次 · 低速等待 3 分钟'));
- console.log('PASS stalled rate, repeated moves, waiting thresholds and progress protection');
+ Object.assign(data.tasks[1],{preserveProgress:true});
+ await timers.shift()();
+ assert(flat(second).some(n=>n.textContent==='已让位 3 次 · 已有下载字节，保留原任务（不会因低速删除）'));
+ delete data.tasks[1].preserveProgress;
+ console.log('PASS stalled rate, repeated moves, waiting thresholds and hard progress protection');
  assert.equal(first.firstChild.tag,'time');
  assert.equal(first.firstChild.dateTime,new Date(90000).toISOString());
  assert.match(first.firstChild.firstChild.textContent,/^\d\d:\d\d:\d\d$/);
@@ -121,7 +134,7 @@ assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
  assert(flat(list).some(n=>n.textContent==='TEST-772'));
  data.tasks=[{code:'TEST-999',h:'x',emptyId:'77',src:'JavDB',mode:'new',phase:'waiting',error:'zero'}];
  data.emptyCount=1;
- flat(nodes.log).find(n=>n.textContent==='待补链接 (0)').onclick();
+ flat(nodes.log).find(n=>n.textContent==='零字节失败（待核对） (0)').onclick();
  await timers.shift()();
  assert(polls.at(-1).onlyEmpty);
  const draft=flat(list).find(n=>n.type==='text');
@@ -134,7 +147,7 @@ assert.match(tips.MAX_DOWNLOADS,/连续两分钟.*让出保护名额/);
  await flat(nodes.log).find(n=>n.textContent==='提交已填链接').onclick();
  assert.equal(action.action,'replace');assert.equal(action.items[0].link,draft.value);
  flat(list).find(n=>n.type==='checkbox').checked=true;
- await flat(nodes.log).find(n=>n.textContent==='删除勾选任务').onclick();
+ await flat(nodes.log).find(n=>n.textContent==='只删除 Bridge 记录').onclick();
  assert.equal(action.action,'delete');assert.equal(action.items[0].tid,'77');assert(!action.items[0].link);
  console.log('PASS zero-byte filter, persistent draft and selected operations');
  console.log('PASS local/estimated/unknown trigger times, independent inline logs, progress, reorder, paging and in-flight filter changes');
