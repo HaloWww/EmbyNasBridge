@@ -113,6 +113,13 @@ class PageTest(unittest.TestCase):
             name='550'+code+'-LTX.mp4'
             item=dict(code=code,src='LTX',ed2k='ed2k://|file|'+name+'|12345|'+'b'*32+'|/')
             self.assertEqual(bridge.Bridge.download_link(item)[0],code)
+            canonical=bridge.Bridge.download_link(item)
+            for suffix in ['h='+'A2'*16,'H='+'z7'*16]:
+                extended=dict(item,ed2k=item['ed2k'].replace('|/','|'+suffix+'|/'))
+                self.assertEqual(bridge.Bridge.download_link(extended),canonical)
+            for suffix in ['h='+'A'*31,'h='+'0'*32,'h='+'B'*32+'|s=example.com']:
+                with self.assertRaises(bridge.Stop):
+                    bridge.Bridge.download_link(dict(item,ed2k=item['ed2k'].replace('|/','|'+suffix+'|/')))
             self.b.check_title(item,bridge.Path(name))
             self.assertTrue(bridge.ltx_subtitle('https://subtitlecat.com/subs/123/550'+code+'-zh-CN.srt',code))
             for wrong in ['551'+code+'.mp4','550ENE-019.mp4','550'+code+'0.mp4']:

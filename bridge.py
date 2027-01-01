@@ -886,7 +886,7 @@ class Bridge:
         ed=p.get('ed2k')
         if ed is not None:
             from urllib.parse import quote
-            m=re.fullmatch(r'ed2k://\|file\|([^|]{1,2048})\|([1-9]\d{0,11})\|([0-9a-fA-F]{32})\|/',ed if isinstance(ed,str) else '')
+            m=re.fullmatch(r'ed2k://\|file\|([^|]{1,2048})\|([1-9]\d{0,11})\|([0-9a-fA-F]{32})\|(?:[hH]=[A-Za-z2-7]{32}\|)?/',ed if isinstance(ed,str) else '')
             if not m or p.get('magnet') or int(m[2])>=120*2**30:raise Stop('ED2K 链接格式或大小错误')
             name=unquote(m[1],errors='strict')
             pattern=resource_pattern(c)

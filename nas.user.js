@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.29
+// @version      0.7.30
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -31,7 +31,9 @@ function ed2k(raw,match){
     // A whole encoded URI and an encoded filename are separate layers.
     let uri=raw.trim();
     if(/^ed2k(?:%3a%2f%2f|:\/\/)%7cfile%7c/i.test(uri))uri=decodeURIComponent(uri);
-    const m=uri.match(/^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d{0,15})\|([a-f0-9]{32})\|\/$/i);
+    // Accept a single optional AICH field. Forward the canonical ED2K URI
+    // used by Thunder, retaining the original file hash and exact byte count.
+    const m=uri.match(/^ed2k:\/\/\|file\|([^|]+)\|([1-9]\d{0,15})\|([a-f0-9]{32})\|(?:h=[a-z2-7]{32}\|)?\/$/i);
     if(!m||Number(m[2])>=120*2**30)return;
     let name=decodeURIComponent(m[1]);
     if(/[\u0000-\u001f\u007f"<>|:*/?\\]|%[a-f0-9]{2}/i.test(name)||!match.test(name))return;
@@ -362,7 +364,7 @@ function embeddedFiles(text,match,files){
   if(!text||text.length>4000000||!/ed2k/i.test(text))return;
   const source=text.replace(/\\u(002f|003a|007c|0020|0025|002b|002e|002d)/gi,(_,h)=>String.fromCharCode(parseInt(h,16)))
     .replace(/\\\//g,'/');
-  for(const token of source.matchAll(/ed2k(?:[:]|%3a)(?:\/|%2f){2}(?:\||%7c)file(?:\||%7c)[^<>"\r\n]{1,4096}?(?:\||%7c)\d{1,16}(?:\||%7c)[a-f0-9]{32}(?:\||%7c)(?:\/|%2f)(?=$|[\s"'`,;)\]}<])/gi)){
+  for(const token of source.matchAll(/ed2k(?:[:]|%3a)(?:\/|%2f){2}(?:\||%7c)file(?:\||%7c)[^<>"\r\n]{1,4096}?(?:\||%7c)\d{1,16}(?:\||%7c)[a-f0-9]{32}(?:\||%7c)(?:h(?:=|%3d)[a-z2-7]{32}(?:\||%7c))?(?:\/|%2f)(?=$|[\s"'`,;)\]}<])/gi)){
     const uri=ed2k(token[0],match);
     addFile(files,uri);
   }
