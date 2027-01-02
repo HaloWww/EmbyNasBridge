@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.33
+// @version      0.7.34
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -814,7 +814,13 @@ if(!field||document.getElementById('nasBridgeStatus'))return;
 function pageCode(){
   if(field.isConnected===false||location.pathname!==path)return '';
   if(onLtx)return codeMatch(path.slice(7)).test((field.textContent||'')+' '+document.title)?path.slice(7):'';
-  return field.innerText.normalize('NFKC').trim().toUpperCase().replace(/\s*[-_]\s*/g,'-');
+  const value=field.innerText.normalize('NFKC').trim().toUpperCase().replace(/\s*[-_]\s*/g,'-');
+  // Normalize only the complete JavDB identifier, never a title or filename.
+  // Keep the serial as text so leading zeroes survive all status and add calls.
+  const compact=/^([A-Z]{2,12})\s*(\d{2,6})$/.exec(value);
+  if(compact&&!/^(UHD|HEVC|AVC|HDD|HDR|ISO|IMG|VID|MOV|MP|DVD)$/.test(compact[1]))
+    return compact[1]+'-'+compact[2];
+  return value;
 }
 function rowSize(row){
   const meta=row?.querySelector?.('.meta')?.textContent||row?.innerText||'';

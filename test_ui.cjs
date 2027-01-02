@@ -6,8 +6,8 @@ async function run(type,ene){
   const fc=type.startsWith('fcrow'),jq=type.startsWith('jqrow');
   const sample=type==='padded'?['CWPBD-99','CWPBD-099-C-4K.60帧.mp4']:
     type==='iso'?['MKBD-S77','av4ch.com@MKBD-S77.iso']:null;
-  const negative=!!sample||fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
-  const code=ene?ene:type==='mismatch'?'LEGSJAPAN-1147':sample?sample[0]:fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
+  const negative=type==='compact'||!!sample||fc||type.startsWith('submit')||['under','wish','wishOnly','absent','late'].includes(type);
+  const code=type==='compact'?'RED-056':ene?ene:type==='mismatch'?'LEGSJAPAN-1147':sample?sample[0]:fc?'FC2-4901244':jq?'JQJ-016':type==='under'?'043026-100':type.startsWith('page')?'TEST-334':negative?'SONE-890':type==='missing'||type==='different'?'YMDD-504':'SONE-892';
   // Public JavDB metadata: bK9m1d has a category; mOyWN5 only has a request button with a counter.
   const marker={textContent:'LTX破解',getAttribute:()=>'/tags?c7=390'};
   let marked=!negative,watch;
@@ -19,6 +19,11 @@ async function run(type,ene){
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
   const calls=[],prompts=[],alerts=[],items=[row(code+'-HD','a'),row('B','b')];
+  if(type==='compact'){
+    const names=['Red Hot RED056 - Kokoro Wakaba','RED056-AVI','site@RED056-AVI.torrent',
+      'Tokyo-hot-red056.torrent','RED056(DVD).torrent','RED056(DVD).torrent'];
+    items.splice(0,items.length,...names.map((n,i)=>row(n,'abcdef'[i])));
+  }
   const hashes=[];
   let switchHash='1'.repeat(40),switchReads=0;
   if(type==='switchlinkBase32'){
@@ -124,7 +129,7 @@ async function run(type,ene){
       if(type==='submitconflicttoken')data.token='z'.repeat(32);
       return type==='jqrowcancel'?null:type.startsWith('submitconflict')?'1':'2';
     },
-    document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
+    document:{getElementById:()=>null,querySelector:q=>q.includes('first-block')?{innerText:type==='compact'?'RED056':type==='under'?'043026_100':code,closest:q=>q==='.video-meta-panel'?panel:null,after(b){bar=b}}:null,
       querySelectorAll:q=>{reads++;if(q.includes('magnet:'))return items;if(q.includes('ed2k:'))return type==='pageempty'?[]:local;assert.fail(q)},createElement:tag=>tag==='template'?{content:{
         textContent:type==='missing'?'未找到与「'+code+'」匹配的作品':'',
         querySelectorAll:q=>q.includes('ed2k')?(type==='ed'?[{dataset:{ed2k:rawEd}}]:[]):
@@ -211,6 +216,18 @@ async function run(type,ene){
     await items[0].button.onclick(event);
     assert.equal(warned,1);
     assert.equal(calls[1].body.magnet,'magnet:?xt=urn:btih:'+'a'.repeat(40));
+    return;
+  }
+  if(type==='compact'){
+    assert.equal(items.length,6);
+    assert(items.every(i=>i.button));
+    assert.equal(calls[0].body.code,'RED-056');
+    await items[0].button.onclick(event);
+    const added=calls.filter(c=>c.path.endsWith('/add'));
+    assert.equal(added.length,1);
+    assert.equal(added[0].body.code,'RED-056');
+    assert.equal(added[0].body.src,'JavDB');
+    console.log('PASS compact page RED056, six magnets, canonical status and payload');
     return;
   }
   if(sample){
@@ -463,6 +480,11 @@ async function testLinkHelpers(){
   assert(codeMatch('TEST-012').test('test00012hhb.mp4'));
   for(const bad of ['00214hhb','002130hhb','00213hhb2','00213other'])
     assert(!snos.test(compact.replace('00213hhb',bad)));
+  const readCode=value=>vm.runInNewContext(source.slice(source.indexOf('function pageCode()'),source.indexOf('function rowSize('))+';pageCode()',
+    {field:{innerText:value},path:'/v/item',location:{pathname:'/v/item'},onLtx:false});
+  for(const value of ['RED056','red 056','ＲＥＤ０５６','RED_056'])assert.equal(readCode(value),'RED-056');
+  assert.equal(readCode('ABC0123'),'ABC-0123');
+  for(const value of ['FC2-PPV-1234567','043026-100','HDR10','RED056 DVD','RED0560X'])assert.equal(readCode(value),value);
   const jac=codeMatch('JAC-150');
   assert.equal(ed2k(uri('390JAC-150.ltx.mp4'),jac),uri('390JAC-150.ltx.mp4'));
   assert(namedMagnet('magnet:?xt=urn:btih:'+'a'.repeat(40)+'&dn=[javdb.com]390JAC-150.torrent',jac));
@@ -574,7 +596,7 @@ async function testLinkHelpers(){
   await run('switchlinkBusy');
   await run('switchlinkTimeout');
   console.log('PASS link change: single request, explicit busy retry, no replay on timeout');
-  for(const k of ['mismatch','padded','iso','fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
+  for(const k of ['compact','mismatch','padded','iso','fcrow0','fcrow1','fcrow2','fcrow3','fcrowstale0','jqrow','jqrowplain','jqrowinline','jqrowstale','jqrowmultiple',
     'jqrowcancel','jqrowduplicate','jqrowhidden','jqrowlate','jqrowpending','jqrowafter'])await run(k);
   for(const k of ['abort','denied','failed','timeout','conflict','conflictrow','conflictpath','conflictserver','conflicttoken'])await run('submit'+k);
   for(const kind of ['json','escaped','encoded','empty','wrong','challenge'])await probe(kind);
