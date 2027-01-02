@@ -198,6 +198,26 @@ class PageTest(unittest.TestCase):
         ad.unlink()
         self.assertTrue(b.remove_task(self.delete_request(h))['deleted'])
 
+    def test_purge_delayed_unlink(self):
+        b=self.b
+        h=self.submit()['h']
+        b.thunder.share=str(self.root/'downloads')
+        folder=Path(b.thunder.share)/h
+        (folder/'nested').mkdir(parents=True)
+        pending=folder/'nested'/'old.txt'
+        pending.touch()
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='452'")
+        self.assertTrue(b.remove_task(self.delete_request(h))['pending'])
+        claim=dict(b.db.execute('SELECT * FROM thunder_deletions').fetchone())
+        b.thunder.dispatch(dict(claim,op='deleteReceipt',result='deleted'),None)
+        b.finish_removals()
+        self.assertTrue(pending.exists())
+        pending.unlink()
+        b.finish_removals()
+        self.assertFalse(folder.exists())
+        self.assertFalse(b.db.execute('SELECT 1 FROM tasks WHERE h=?',(h,)).fetchone())
+
     def test_origin_and_verified_switch(self):
         import time
         b=self.b

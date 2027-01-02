@@ -175,6 +175,8 @@ class Thunder:
         # A poll response may be lost after Thunder creates the download. Never
         # lend a slot that this server has already offered, even after restart.
         app.db.execute("CREATE TABLE IF NOT EXISTS thunder_offers(h TEXT,nonce TEXT,PRIMARY KEY(h,nonce))")
+        app.db.execute('CREATE TABLE IF NOT EXISTS thunder_variants(h TEXT PRIMARY KEY,nonce TEXT,tid TEXT,token TEXT,inventory TEXT)')
+        app.db.execute('CREATE TRIGGER IF NOT EXISTS forget_variants AFTER DELETE ON tasks BEGIN DELETE FROM thunder_variants WHERE h=OLD.h; END')
         app.db.execute('CREATE TABLE IF NOT EXISTS thunder_creations(h TEXT PRIMARY KEY,nonce TEXT,stamp INTEGER)')
         self.hold_time=None
         self.worker_signal=threading.Event()
@@ -952,6 +954,9 @@ class Thunder:
 
     def deletion(self,p):
         db=self.app.db
+        variant=db.execute('SELECT * FROM thunder_variants WHERE h=? AND nonce=? AND tid=? AND token=?',
+            (p.get('h'),p.get('nonce'),p.get('tid'),p.get('token'))).fetchone()
+        if variant:return self.variant_cleanup(p,variant)
         r=db.execute("SELECT * FROM thunder_deletions WHERE token=? AND h=? AND tid=? AND nonce=?",
             (p.get('token'),p.get('h'),p.get('tid'),p.get('nonce'))).fetchone()
         require(r)
@@ -1586,6 +1591,138 @@ class Thunder:
             db.execute("UPDATE thunder_jobs SET detail='NAS SSD 已预留空间，等待迅雷接单' WHERE h=?",(h,))
         self.local_dirty=bool(plan)
 
+    def variant_inventory(self,h):
+        require(re.fullmatch('[0-9a-f]{40}',h))
+        root=self.local_root()/h
+        require(root.is_dir() and root.resolve()==root)
+        def fail(exc):raise exc
+        files={}
+        for folder,dirs,names in os.walk(root,onerror=fail):
+            require(len(Path(folder).relative_to(root).parts)<=3 and len(files)+len(names)<=128)
+            for name in dirs:require(not (Path(folder)/name).is_symlink())
+            for name in names:
+                f=Path(folder)/name
+                st=f.lstat()
+                files[str(f.relative_to(root))]=[self.stat_signature(st),st.st_ctime_ns,st.st_size]
+        return files
+
+    def verify_variants(self,h,code,total):
+        import subprocess
+        require(re.fullmatch(r'\d{6}-\d{3}|[A-Z]{2,10}-\d{3,5}',code))
+        files=self.variant_inventory(h)
+        videos={}
+        size=0
+        for rel,entry in files.items():
+            f=Path(rel)
+            if f.name.lower()==h+'.torrent':continue
+            size+=entry[2]
+            match=re.fullmatch('('+re.escape(code)+r'(?:-carib)?)-(720|1080)p\.mp4',f.name,re.I)
+            if not match:
+                require(f.suffix.lower() in ('.txt','.mht','.url','.jpg','.png','.nfo') and entry[2]<2**22)
+                continue
+            height=int(match[2])
+            require(height not in videos)
+            videos[height]=(rel,match[1],entry)
+        require(size==total and set(videos)=={720,1080})
+        hi,lo=videos[1080],videos[720]
+        require(hi[1]==lo[1] and Path(hi[0]).parent==Path(lo[0]).parent and hi[2][2]>lo[2][2])
+        durations=[]
+        for height,(rel,_,entry) in videos.items():
+            with self.local_open(self.local_root()/h,[rel,*entry[:2]]) as stream:
+                fd=stream.fileno()
+                data=subprocess.check_output(['ffprobe','-v','error','-protocol_whitelist','file','-f','mov',
+                    '-select_streams','v:0','-show_entries','stream=height,width,duration:format=duration',
+                    '-of','json','/proc/self/fd/'+str(fd)],pass_fds=(fd,),timeout=6,stderr=subprocess.DEVNULL)
+                meta=json.loads(data)
+                video=meta['streams'][0]
+                duration=float(video['duration'])
+                require(video['height']==height and video['width']==height*16//9 and
+                        300<=duration<=86400 and abs(float(meta['format']['duration'])-duration)<2)
+                durations.append(duration)
+        require(abs(durations[0]-durations[1])<=min(35,min(durations)*.02))
+        # Two independent samples must align at the same offset. Duration
+        # alone cannot distinguish alternate cuts or two unrelated parts.
+        self.compare_editions(h,hi,lo,min(durations))
+        return files,dict(name=Path(hi[0]).name,size=hi[2][2])
+
+    def compare_editions(self,h,hi,lo,length):
+        import array,math,subprocess
+        def envelope(source,start,seconds):
+            rel,_,entry=source
+            with self.local_open(self.local_root()/h,[rel,*entry[:2]]) as stream:
+                fd=stream.fileno()
+                data=subprocess.check_output(['ffmpeg','-v','error','-protocol_whitelist','file','-f','mov',
+                    '-ss',str(start),'-i','/proc/self/fd/'+str(fd),'-t',str(seconds),'-vn','-ac','1',
+                    '-ar','4000','-f','s16le','-'],pass_fds=(fd,),timeout=8,stderr=subprocess.DEVNULL)
+            samples=array.array('h',data)
+            require(len(samples)>=seconds*4000-400)
+            return [math.log1p(sum(map(abs,samples[i:i+200]))) for i in range(0,len(samples)-199,200)]
+        def norm(a):
+            mean=sum(a)/len(a)
+            scale=sum((x-mean)**2 for x in a)**.5
+            return [(x-mean)/(scale or 1) for x in a]
+        offsets=[]
+        for start in (int(length/3),int(length*2/3)):
+            a=norm(envelope(hi,start,12))
+            b=envelope(lo,start-36,84)
+            score,offset=max((sum(x*y for x,y in zip(a,norm(b[i:i+len(a)]))),i)
+                             for i in range(len(b)-len(a)+1))
+            require(score>=.85)
+            offsets.append(offset)
+        require(abs(offsets[0]-offsets[1])<=2)
+
+    def retry_variants(self,h):
+        # Only a deliberate panel retry on a completed SMB torrent. Keep the
+        # entire source tree pinned until Emby has verified the published file.
+        if not self.share:return False
+        db=self.app.db
+        sql="""SELECT t.code,j.nonce,j.tid,f.received FROM tasks t JOIN thunder_jobs j USING(h)
+            JOIN thunder_source s USING(h) JOIN thunder_failure_observations f USING(h,nonce,tid)
+            WHERE t.h=? AND t.phase='waiting' AND t.error=j.detail AND j.detail=?
+            AND j.tid!='' AND j.files='' AND j.ready=0 AND f.status='done' AND f.received>0
+            AND coalesce(s.uri,'')='' AND s.ack=0 AND s.authorized=0
+            AND NOT EXISTS(SELECT 1 FROM thunder_parts WHERE h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_local WHERE h=t.h)
+            AND NOT EXISTS(SELECT 1 FROM thunder_yields WHERE h=t.h AND state='issued')"""
+        args=(h,'错误：未找到唯一可回传的完整主视频，请检查文件列表')
+        job=db.execute(sql,args).fetchone()
+        if not job:return False
+        import subprocess
+        try:files,main=self.verify_variants(h,job[0],job[3])
+        except (OSError,ValueError,KeyError,IndexError,TypeError,subprocess.SubprocessError):return False
+        with self.lock:
+            require(db.execute(sql,args).fetchone()==job and self.variant_inventory(h)==files)
+            db.execute('SAVEPOINT variant_retry')
+            try:
+                db.execute("INSERT INTO thunder_variants VALUES(?,?,?,?,?)",
+                           (h,job[1],job[2],secrets.token_hex(16),json.dumps(files,sort_keys=True)))
+                self.receive(dict(op='plan',files=[main],mainOnly=True),None,self.row(h),time.monotonic(),None)
+                db.execute("UPDATE tasks SET error='' WHERE h=?",(h,))
+                db.execute("UPDATE thunder_space SET finished=? WHERE h=?",(time.time_ns(),h))
+            except BaseException:
+                db.execute('ROLLBACK TO variant_retry')
+                raise
+            finally:db.execute('RELEASE variant_retry')
+        self.app.wake.set()
+        return True
+
+    def variant_cleanup(self,p,variant):
+        db=self.app.db
+        h=variant['h']
+        job=db.execute("""SELECT s.authorized FROM tasks t JOIN thunder_jobs j USING(h)
+             JOIN thunder_source s USING(h) JOIN thunder_variants v USING(h,nonce,tid)
+             WHERE t.h=? AND t.phase='cleanup' AND t.error='' AND j.ready=1 AND s.ack=0
+             AND s.authorized>0 AND NOT EXISTS(SELECT 1 FROM thunder_jobs WHERE tid=j.tid AND h<>j.h)""",(h,)).fetchone()
+        if not job:return {}
+        if p['op']=='deleteCheck':
+            if p.get('switchDelete') is not True or not 0<=time.time()-job[0]<45:return {}
+            if self.variant_inventory(h)!=json.loads(variant['inventory']):return {}
+            return dict(allowed=True,wholeTask=True)
+        cleared=p.get('result') in ('deleted','missing') and self.cleared_folder(h)
+        db.execute("UPDATE thunder_source SET ack=? WHERE h=?",(1 if cleared else -1,h))
+        self.app.wake.set()
+        return dict(accepted=True)
+
     def verify_companions(self,folder,entries):
         import subprocess
         # Probe open descriptors only. Never follow paths from a container.
@@ -1690,6 +1827,8 @@ class Thunder:
             if not row['files'] or not self.writer.acquire(False):return
         try:
             files=json.loads(row['files'])
+            variant=self.app.db.execute('SELECT inventory FROM thunder_variants WHERE h=?',(h,)).fetchone()
+            if variant:require(self.variant_inventory(h)==json.loads(variant[0]))
             folder,entries=self.local_sources(h,files)
             # A restart can land between persisting a plan and creating its
             # receive directory. Never recreate a path that held signed data.
@@ -1814,6 +1953,13 @@ class Thunder:
                     try:self.local_sources(item['h'],files)
                     except (ValueError,OSError):files=[]
                     if files and item['authorized']<stamp-45:continue
+                variant=db.execute('SELECT token FROM thunder_variants WHERE h=? AND nonce=? AND tid=?',
+                    (item['h'],item['nonce'],item['tid'])).fetchone()
+                if variant:
+                    if many and p.get('switchDelete') is True and p.get('deleteV1') is True:
+                        jobs.append(dict(action='deleteV1',h=item['h'],nonce=item['nonce'],tid=item['tid'],
+                                         historical=2,wholeTask=True,ed2k=0,token=variant[0]))
+                    continue
                 job=dict(action='cleanup',h=item['h'],nonce=item['nonce'],tid=item['tid'],files=files)
                 if not files:job['receiptOnly']=True
                 jobs.append(job)

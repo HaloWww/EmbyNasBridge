@@ -1020,6 +1020,12 @@ class Bridge:
             finally:db.execute('RELEASE remove_request')
         else:
             if db.execute('SELECT 1 FROM partials WHERE h=?',(h,)).fetchone():self.discard_part(t)
+            if ticket and self.thunder.share:
+                root=self.thunder.local_root()/h
+                if root.is_dir() and root.resolve()==root:
+                    for folder,_,_ in os.walk(root,topdown=False):
+                        try:Path(folder).rmdir()
+                        except OSError:pass
             if stage.is_dir():stage.rmdir()
             for folder,entries in work:
                 for path,sig in entries:
@@ -1088,9 +1094,12 @@ class Bridge:
         # A crash or lost HTTP reply must not issue a second native delete.
         jobs=self.db.execute("""SELECT d.token,t.h,t.code,t.phase,t.src,j.tid,i.ticket FROM thunder_deletions d
             JOIN thunder_jobs j USING(h,nonce,tid) JOIN tasks t USING(h) JOIN task_identity i USING(h)
-            WHERE d.historical=3 AND d.state IN ('deleted','missing') AND t.phase='cancelled'""").fetchall()
+            WHERE d.historical=3 AND (d.state IN ('deleted','missing') OR
+                (d.state='residue' AND d.stamp>=strftime('%s','now')-120)) AND t.phase='cancelled'""").fetchall()
         for job in jobs:
-            try:self.remove_task(dict(job,confirm=True))
+            try:
+                if self.thunder.share and not self.thunder.cleared_folder(job['h']):continue
+                self.remove_task(dict(job,confirm=True))
             except (Stop,ValueError,RuntimeError,OSError,sqlite3.Error):
                 self.db.execute("UPDATE thunder_deletions SET state='residue' WHERE token=?",(job['token'],))
 
@@ -3178,8 +3187,13 @@ class API(BaseHTTPRequestHandler):
             elif self.path in ('/retry','/settings/retry'):
                 app.db.execute("DELETE FROM index_wait WHERE h=? AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))
                 app.db.execute("UPDATE deferred SET due=0 WHERE h=?",(p['h'],))
+                requeued=False
+                if self.path=='/settings/retry' and app.db.execute('SELECT 1 FROM tasks WHERE h=? AND error LIKE ?', (p['h'],'错误：未找到唯一可回传%')).fetchone():
+                    if not app.apply_lock.acquire(False):raise Stop('正在处理，请稍后再试')
+                    try:requeued=app.thunder.retry_variants(p['h'])
+                    finally:app.apply_lock.release()
                 with app.thunder.lock:
-                    requeued=self.path=='/settings/retry' and app.thunder.requeue_empty_magnet(p['h'])
+                    if not requeued:requeued=self.path=='/settings/retry' and app.thunder.requeue_empty_magnet(p['h'])
                 if not requeued:app.thunder.retry(p['h'])
                 if requeued:
                     result={'retried':1}

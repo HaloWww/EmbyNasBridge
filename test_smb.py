@@ -32,6 +32,43 @@ class SharedDiskTests(unittest.TestCase):
         self.t.assign(h,estimate=4096)
         self.t.prepare(h,self.dest)
 
+    def test_completed_resolution_pair(self):
+        import json,time
+        db=self.app.db
+        db.execute("ALTER TABLE tasks ADD COLUMN code TEXT")
+        msg='错误：未找到唯一可回传的完整主视频，请检查文件列表'
+        db.execute("UPDATE tasks SET code='041916-140',error=?",(msg,))
+        db.execute("UPDATE thunder_jobs SET tid='44',detail=?",(msg,))
+        folder=self.share/self.h
+        folder.mkdir()
+        for height in (720,1080):
+            (folder/f'041916-140-carib-{height}p.mp4').write_bytes(b'a'*height)
+        nonce=self.t.row(self.h)['nonce']
+        self.assertFalse(self.t.retry_variants(self.h))
+        db.execute("INSERT INTO thunder_failure_observations VALUES(?,?,'44','active-error','done',1800,1)",(self.h,nonce))
+        def probe(cmd,**kw):
+            height=int(os.readlink(cmd[-1]).split('-')[-1].split('p')[0])
+            return json.dumps(dict(streams=[dict(height=height,width=height*16//9,duration=1850)],format=dict(duration=1850)))
+        with patch('subprocess.check_output',probe),patch.object(self.t,'compare_editions'):
+            self.assertTrue(self.t.retry_variants(self.h))
+        self.assertEqual(json.loads(self.t.row(self.h)['files'])[0]['size'],1080)
+        req=dict(db.execute('SELECT * FROM thunder_variants').fetchone(),op='deleteCheck',switchDelete=True)
+        self.assertFalse(self.t.deletion(req))
+        db.execute("UPDATE tasks SET phase='cleanup'")
+        db.execute("UPDATE thunder_jobs SET ready=1")
+        db.execute("UPDATE thunder_source SET authorized=?",(int(time.time()),))
+        self.assertTrue(self.t.deletion(req)['wholeTask'])
+        (folder/'other.mp4').touch()
+        self.assertFalse(self.t.deletion(req))
+        (folder/'other.mp4').unlink()
+        self.assertFalse(self.t.deletion(dict(req,switchDelete=False)))
+        self.assertEqual(db.execute('SELECT ack FROM thunder_source').fetchone()[0],0)
+        for f in folder.iterdir():f.unlink()
+        receipt=dict(req,op='deleteReceipt',result='deleted')
+        self.assertTrue(self.t.deletion(receipt)['accepted'])
+        self.assertEqual(db.execute('SELECT ack FROM thunder_source').fetchone()[0],1)
+        self.assertFalse(self.t.deletion(req))
+
     def test_original_link_retry(self):
         db=self.app.db
         folder=self.share/self.h
