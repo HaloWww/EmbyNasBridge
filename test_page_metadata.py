@@ -64,6 +64,140 @@ class PageTest(unittest.TestCase):
         h=self.b.enqueue(self.payload)['h']
         return dict(self.b.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone())
 
+    def delete_request(self,h):
+        row=self.b.db.execute("""SELECT t.h,t.code,t.src,t.phase,i.ticket,coalesce(j.tid,'') AS tid
+            FROM tasks t JOIN task_identity i USING(h) LEFT JOIN thunder_jobs j USING(h) WHERE t.h=?""",(h,)).fetchone()
+        return dict(row,confirm=True)
+
+    def test_remove_download_confirm_then_receipt(self):
+        b=self.b
+        h=self.submit()['h']
+        other='2'*40
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='42',pct=99")
+        b.db.execute("UPDATE thunder_space SET received=12345")
+        b.db.execute("INSERT INTO tasks VALUES(?,'TEST-222','LTX','new','waiting','')",(other,))
+        b.thunder.assign(other)
+        b.db.execute("UPDATE thunder_jobs SET tid='73' WHERE h=?",(other,))
+        b.db.execute("UPDATE thunder_space SET received=88 WHERE h=?",(other,))
+        cache=b.state/h
+        cache.mkdir(exist_ok=True)
+        (cache/'movie.nfo').write_bytes(b'test')
+        request=self.delete_request(h)
+        for changes in (dict(tid='73'),dict(phase='queued'),dict(ticket='old'),dict(code='TEST-222'),dict(confirm=False)):
+            with self.assertRaises(bridge.Stop):b.remove_task(dict(request,**changes))
+        self.assertFalse(b.db.execute('select 1 from thunder_deletions').fetchone())
+        self.assertTrue(b.remove_task(request)['pending'])
+        live=bridge.panel.live(b,bridge.env,status='active')
+        self.assertEqual(live['tasks'][0]['stageLabel'],'删除中')
+        self.assertTrue(cache.exists())
+        self.assertEqual(b.thunder.row(h)['tid'],'42')
+        self.assertTrue(b.remove_task(self.delete_request(h))['pending'])
+        self.assertEqual(b.db.execute('SELECT count(*) FROM thunder_deletions').fetchone()[0],1)
+        def poll():
+            jobs=b.thunder.dispatch(dict(op='poll',many=True,deleteV1=True,switchDelete=True),None)['jobs']
+            return next(j for j in jobs if j.get('action')=='deleteV1')
+        claim=poll()
+        self.assertTrue(claim['wholeTask'])
+        self.assertEqual((claim['tid'],claim['h']),('42',h))
+        self.assertFalse(b.thunder.dispatch(dict(claim,op='deleteCheck'),None))
+        self.assertTrue(b.thunder.dispatch(dict(claim,op='deleteCheck',switchDelete=True),None)['wholeTask'])
+        b.thunder.dispatch(dict(claim,op='deleteReceipt',result='refused'),None)
+        self.assertEqual(bridge.panel.live(b,bridge.env,status='failed')['tasks'][0]['stageLabel'],'删除未完成')
+        b.finish_removals()
+        self.assertTrue(cache.exists())
+        self.assertTrue(b.remove_task(self.delete_request(h))['pending'])
+        retry=poll()
+        self.assertNotEqual(claim['token'],retry['token'])
+        with self.assertRaises(ValueError):b.thunder.dispatch(dict(claim,op='deleteReceipt',result='deleted'),None)
+        for _ in range(2):b.thunder.dispatch(dict(retry,op='deleteReceipt',result='deleted'),None)
+        b.finish_removals()
+        b.finish_removals()
+        self.assertFalse(cache.exists())
+        self.assertEqual(b.thunder.row(other)['tid'],'73')
+        self.assertEqual(b.db.execute("SELECT received FROM thunder_space WHERE h=?",(other,)).fetchone()[0],88)
+        for name in ('tasks','task_identity','events','page_metadata','ltx_subtitles','thunder_jobs','thunder_space'):
+            self.assertFalse(b.db.execute('SELECT 1 FROM '+name+' WHERE h=?',(h,)).fetchone(),name)
+
+    def test_remove_unstarted_and_stale_resubmission(self):
+        b=self.b
+        h=self.submit()['h']
+        request=self.delete_request(h)
+        b.db.execute('INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs')
+        with self.assertRaises(bridge.Stop):b.remove_task(request)
+        b.db.execute('DELETE FROM thunder_offers')
+        self.assertTrue(b.remove_task(request)['deleted'])
+        self.assertEqual(h,self.submit()['h'])
+        with self.assertRaises(bridge.Stop):b.remove_task(request)
+        self.assertTrue(b.thunder.row(h))
+
+    def test_signed_receiving_files_and_staging_guards(self):
+        b=self.b
+        t=self.submit()
+        h=t['h']
+        request=self.delete_request(h)
+        folder=b.thunder.folder(h)
+        folder.mkdir(parents=True)
+        part=folder/'.part-0'
+        part.write_bytes(b'partial')
+        b.db.execute("UPDATE thunder_jobs SET files=?",('[{"name":"test.mp4"}]',))
+        with self.assertRaises(bridge.Stop):b.remove_task(request)
+        b.db.execute("INSERT INTO thunder_parts VALUES(?,?,?)",(h,0,b.thunder.signature(part)))
+        stage=b.stage_dir(t)
+        stage.mkdir()
+        original=stage/'unknown.mp4'
+        original.write_bytes(b'test')
+        with self.assertRaises(bridge.Stop):b.remove_task(request)
+        self.assertTrue(part.exists() and original.exists())
+        original.unlink()
+        self.assertTrue(b.remove_task(request)['deleted'])
+        self.assertFalse(folder.exists() or stage.exists())
+
+    def test_remove_inbox_keeps_original_and_library(self):
+        b=self.b
+        h='4'*64
+        b.db.execute("INSERT INTO tasks VALUES(?,'TEST-222','JavDB','inbox','done','')",(h,))
+        source=self.root/'original.mp4'
+        source.write_bytes(b'original')
+        b.db.execute('INSERT INTO imports VALUES(?,?,?)',(h,str(source),b.identity(source)))
+        movie=b.lib/'published.mp4'
+        movie.write_bytes(b'published')
+        folder=b.state/h
+        folder.mkdir()
+        (folder/'poster.jpg').symlink_to(movie)
+        request=self.delete_request(h)
+        with self.assertRaises(bridge.Stop):b.remove_task(request)
+        self.assertTrue((folder/'poster.jpg').is_symlink())
+        (folder/'poster.jpg').unlink()
+        shared=self.root/'other.srt'
+        shared.write_bytes(b'shared')
+        (folder/('subtitle-'+'a'*64+'.srt')).hardlink_to(shared)
+        self.assertTrue(b.remove_task(request)['deleted'])
+        self.assertEqual(shared.read_bytes(),b'shared')
+        self.assertTrue(b.db.execute('SELECT 1 FROM ignored_imports WHERE h=?',(h,)).fetchone())
+        self.assertEqual(source.read_bytes(),b'original')
+        self.assertEqual(movie.read_bytes(),b'published')
+
+    def test_purge_shared_residue_never_reports_success(self):
+        b=self.b
+        h=self.submit()['h']
+        b.thunder.share=str(self.root/'downloads')
+        folder=Path(b.thunder.share)/h
+        folder.mkdir(parents=True)
+        ad=folder/'unverified.txt'
+        ad.write_bytes(b'ad')
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='452'")
+        self.assertTrue(b.remove_task(self.delete_request(h))['pending'])
+        claim=dict(b.db.execute('SELECT * FROM thunder_deletions').fetchone())
+        b.thunder.dispatch(dict(claim,op='deleteReceipt',result='deleted'),None)
+        b.finish_removals()
+        self.assertTrue(ad.exists())
+        self.assertEqual(b.db.execute('SELECT state FROM thunder_deletions').fetchone()[0],'residue')
+        with self.assertRaises(bridge.Stop):b.remove_task(self.delete_request(h))
+        ad.unlink()
+        self.assertTrue(b.remove_task(self.delete_request(h))['deleted'])
+
     def test_origin_and_verified_switch(self):
         import time
         b=self.b
@@ -173,6 +307,41 @@ class PageTest(unittest.TestCase):
         b.db.execute('UPDATE thunder_jobs SET ready=1')
         with self.assertRaises(bridge.Stop):b.enqueue(req)
         self.assertFalse(b.db.execute('SELECT 1 FROM thunder_deletions').fetchone())
+
+    def test_direct_add_never_revives_retired_link(self):
+        b=self.b
+        old=self.submit()['h']
+        req=dict(self.payload,replace=old,replaceTid='',magnet='magnet:?xt=urn:btih:'+'2'*40,
+                 origin='https://javdb.com/v/Ab_123')
+        new=b.enqueue(req)['h']
+        b.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(new,))
+        with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
+            b.enqueue(self.payload)
+        self.assertEqual(b.db.execute("SELECT phase FROM tasks WHERE h=?",(old,)).fetchone()[0],'cancelled')
+        # A regular cancellation can still resume its own original claim.
+        nonce=b.thunder.row(new)['nonce']
+        self.assertEqual(b.enqueue(dict(self.payload,magnet=req['magnet']))['phase'],'queued')
+        self.assertEqual(b.thunder.row(new)['nonce'],nonce)
+
+    def test_conflicting_magnet_does_not_retire_active_download(self):
+        import time
+        b=self.b
+        old=self.submit()['h']
+        b.db.execute("UPDATE tasks SET phase='waiting'")
+        b.db.execute("UPDATE thunder_jobs SET tid='47'")
+        b.db.execute("UPDATE thunder_space SET received=987654")
+        b.thunder.switch_agent=time.monotonic()
+        magnet='magnet:?xt=urn:btih:'+'3'*40
+        for hint in ['&dn=TEST-456.mp4','&dn=TEST-123&dn=%5Bexample%5DTEST-999.mp4']:
+            with self.assertRaisesRegex(bridge.Stop,'番号不符'):
+                b.manual_link(dict(h=old,tid='47',src='LTX',previous='LTX',code=CODE,
+                                   link=magnet+hint,discardOld=True))
+        self.assertEqual(b.thunder.row(old)['tid'],'47')
+        self.assertEqual(b.db.execute('SELECT received FROM thunder_space').fetchone()[0],987654)
+        self.assertFalse(b.db.execute('SELECT 1 FROM thunder_deletions').fetchone())
+        for code,name in [('ENE-015','550ENE-015-LTX.mp4'),('MIUM-1462','300MIUM-1462'),
+                          (CODE,'TEST-0123'),(CODE,'video-001.mp4'),(CODE,'unknown')]:
+            self.assertEqual(b.download_link(dict(code=code,magnet=magnet+'&dn='+name),replacement=True)[1],'3'*40)
 
     def test_delete_is_bound_to_failed_claim(self):
         b=self.b

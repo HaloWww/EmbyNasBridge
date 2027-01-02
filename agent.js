@@ -361,13 +361,17 @@ async function deleteClaim(p,slot,path){
   }
   if(localStorage.getItem(slot)==='removed:'+p.token)return ack('deleted');
   if(localStorage.getItem(slot)!==p.tid)return ack('claim');
-  if(!(await api({...request,op:'deleteCheck'})).allowed)return ack('blocked');
+  const grant=await api({...request,op:'deleteCheck'});
+  if(!grant.allowed)return ack('blocked');
+  const whole=switching&&p.wholeTask===true&&grant.wholeTask===true;
   let d;
   try{d=await xunlei.tasks.detail({id:p.tid})}
   catch(e){if(errorIs(e,/\b(?:task_)?not_found\b/i))return ack('missing');throw e}
   if(!d||String(d.id)!==p.tid||localStorage.getItem(slot)!==p.tid||
      !inTaskFolder(d.meta?.opts?.path,path,!p.ed2k))return ack('identity');
-  if(switching){
+  if(whole){
+    if(!['running','downloading','wait','pause','paused','error','ready','done'].includes(d.status))return ack('active');
+  }else if(switching){
     const n=d.progress?.downloaded;
     if(!['running','downloading','wait','pause','paused','error','ready'].includes(d.status)||
        !Number.isSafeInteger(n)||n<0||(d.size>0&&n>=d.size)||attachmentsOnly(d))return ack('active');
@@ -375,7 +379,7 @@ async function deleteClaim(p,slot,path){
     return ack('active');
   const list=d.meta?.res?.files;
   if(list!=null&&(!Array.isArray(list)||!list.every(safeFile)))return ack('files');
-  if(switching&&list?.some(f=>f.status==='done'&&video.test(f.name)&&f.download!==false))return ack('active');
+  if(switching&&!whole&&list?.some(f=>f.status==='done'&&video.test(f.name)&&f.download!==false))return ack('active');
   const result=await xunlei.tasks.delete({id:p.tid,deleteFiles:true});
   if(result?.deleted!==true)return ack('refused');
   localStorage.setItem(slot,'removed:'+p.token);

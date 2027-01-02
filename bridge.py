@@ -433,6 +433,23 @@ class Bridge:
         # Register each timestamp in the same statement as the task, even for
         # skipped or offline jobs which may have no progress log for a long time.
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS task_identity(h TEXT PRIMARY KEY,ticket TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ignored_imports(h TEXT PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS identity_insert AFTER INSERT ON tasks BEGIN
+                INSERT OR REPLACE INTO task_identity VALUES(NEW.h,lower(hex(randomblob(16))));
+            END;
+            CREATE TRIGGER IF NOT EXISTS identity_relink AFTER UPDATE OF h ON tasks WHEN OLD.h!=NEW.h BEGIN
+                DELETE FROM task_identity WHERE h=OLD.h;
+                INSERT OR REPLACE INTO task_identity VALUES(NEW.h,lower(hex(randomblob(16))));
+            END;
+            CREATE TRIGGER IF NOT EXISTS identity_resubmit AFTER UPDATE OF phase ON tasks
+                WHEN OLD.phase='cancelled' AND NEW.phase!='cancelled' BEGIN
+                UPDATE task_identity SET ticket=lower(hex(randomblob(16))) WHERE h=NEW.h;
+            END;
+            CREATE TRIGGER IF NOT EXISTS identity_delete AFTER DELETE ON tasks BEGIN
+                DELETE FROM task_identity WHERE h=OLD.h;
+            END;
+            INSERT OR IGNORE INTO task_identity SELECT h,lower(hex(randomblob(16))) FROM tasks;
             CREATE TABLE IF NOT EXISTS task_times(h TEXT PRIMARY KEY,created INTEGER,estimated INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS task_time_insert AFTER INSERT ON tasks BEGIN
                 INSERT OR REPLACE INTO task_times VALUES(NEW.h,CAST(strftime('%s','now') AS INTEGER),0);
@@ -826,6 +843,7 @@ class Bridge:
         # Key the cache to both the task and the exact link, including on retry.
         if not re.fullmatch('[a-f0-9]{40}',h) or not ltx_subtitle(url,code):raise ValueError()
         with self.subtitle_locks[int(h[0],16)]:
+            if not self.db.execute("SELECT 1 FROM tasks WHERE h=? AND phase!='cancelled'",(h,)).fetchone():raise ValueError('task removed')
             d=self.state/h
             d.mkdir(exist_ok=True)
             if d.is_symlink():raise ValueError()
@@ -881,7 +899,7 @@ class Bridge:
         if cues<20:self.note(t,'字幕条数较少，可能只包含部分对白，请核对时间轴',level='warn')
 
     @staticmethod
-    def download_link(p):
+    def download_link(p,*,replacement=False):
         c=code_of(p['code'])
         ed=p.get('ed2k')
         if ed is not None:
@@ -896,8 +914,162 @@ class Bridge:
                 raise Stop('ED2K 文件名或番号不匹配')
             ed='ed2k://|file|'+quote(name,safe='')+'|'+m[2]+'|'+m[3].lower()+'|/'
             h=hashlib.sha256(('ed2k:'+m[3].lower()+':'+m[2]).encode()).hexdigest()[:40]
-        else:h=infohash(p['magnet'])
+        else:
+            h=infohash(p['magnet'])
+            if replacement or 'replace' in p:
+                # A bare infohash is valid. Reject contradictory display names
+                # before authorizing removal of an existing download.
+                for name in parse_qs(urlsplit(p['magnet']).query).get('dn',[]):
+                    name=unicodedata.normalize('NFKC',name)
+                    if re.search(r'(?i)(?<![a-z0-9])'+resource_pattern(c)+r'(?![a-z0-9])',name):continue
+                    if re.fullmatch(r'(?i)(?:movie|video|part|disc|cd|sample)[- _]\d+(?:\.\w+)?',name):continue
+                    if not filename_code(name) and not re.fullmatch(r'\d{6}-\d{3}',c):continue
+                    try:Bridge.check_title({'code':c},Path(name+'.mp4'))
+                    except Stop:raise Stop('磁力链接名称与任务番号不符，请核对后再换链')
         return c,h,ed
+
+    def remove_task(self,p):
+        """Called under apply_lock. Only the exact task shown in the panel may be removed."""
+        h=p.get('h')
+        if not isinstance(h,str) or not re.fullmatch('[0-9a-f]{40}(?:[0-9a-f]{24})?',h):
+            raise Stop('任务标识无效')
+        with gate,self.thunder.lock:
+            if getattr(self,'running_h',None)==h or not self.thunder.writer.acquire(False):
+                raise Stop('正在写入文件，请稍后再删除')
+            try:
+                lock=self.subtitle_locks[int(h[0],16)]
+                if not lock.acquire(False):raise Stop('正在保存字幕，请稍后再删除')
+                try:return self._remove_task(p,h)
+                finally:lock.release()
+            finally:self.thunder.writer.release()
+
+    def _remove_task(self,p,h):
+        db=self.db
+        t=db.execute("""SELECT t.*,i.ticket,j.nonce,j.tid,j.files,s.uri,s.authorized,s.ack
+            FROM tasks t JOIN task_identity i USING(h)
+            LEFT JOIN thunder_jobs j USING(h) LEFT JOIN thunder_source s USING(h)
+            WHERE t.h=?""",(h,)).fetchone()
+        if (not t or p.get('confirm') is not True or
+            any(p.get(k)!=t[k] for k in ('ticket','phase','code','src')) or p.get('tid')!=(t['tid'] or '')):
+            raise Stop('任务已变化，请刷新后重新确认删除')
+        if db.execute("SELECT 1 FROM thunder_yields WHERE h=? AND state='issued'",(h,)).fetchone() or db.execute(
+                "SELECT 1 FROM thunder_pauses WHERE h=? AND state NOT IN ('manual','paused')",(h,)).fetchone():
+            raise Stop('正在确认让位或恢复，请稍后再删除')
+        if t['authorized'] and t['ack'] in (0,2):raise Stop('正在等待入库清理回执，请稍后再删除')
+        if not t['tid'] and t['nonce'] and db.execute(
+                'SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(h,t['nonce'])).fetchone():
+            raise Stop('迅雷创建结果尚未确认，已保留任务以免丢失下载记录')
+        # A library backup or a moved source must never be mistaken for disposable work.
+        if t['phase'] not in ('done','skipped') and any(db.execute('SELECT 1 FROM '+name+' WHERE h=?',(h,)).fetchone()
+                for name in ('moves','retirement','retired_files','thunder_merge_pending')):
+            raise Stop('存在尚未核对的原片、合并或迁移记录，先完成恢复再删除')
+        ticket=db.execute("SELECT * FROM thunder_deletions WHERE h=? AND nonce=? AND tid=?",
+                          (h,t['nonce'],t['tid'])).fetchone()
+        if ticket and ticket['state']=='pending':return dict(pending=True)
+        if ticket and ticket['state']=='residue' and (not self.thunder.share or not self.thunder.cleared_folder(h)):
+            raise Stop('迅雷已移除任务，但下载目录仍有文件，请先核对残留文件')
+        native=bool(t['tid'] and t['ack']!=1 and (not ticket or ticket['state'] not in ('deleted','missing','residue')))
+        if native and (not self.thunder.key or t['ack'] is None):
+            raise Stop('缺少迅雷绑定信息，无法安全删除下载')
+        if not native and self.thunder.share and t['nonce'] and not self.thunder.cleared_folder(h):
+            raise Stop('下载目录仍有文件，无法确认所属迅雷任务，已保留')
+        if db.execute("SELECT 1 FROM thunder_jobs WHERE tid=? AND h<>?",(t['tid'] or None,h)).fetchone():
+            raise Stop('迅雷任务编号与其他记录冲突，已保留')
+        # Validate the entire disposable set before requesting any deletion.
+        stage=self.stage_dir(t)
+        if os.path.lexists(stage):
+            if stage.resolve()!=stage or not stage.is_dir() or any(x.name!='.part' for x in stage.iterdir()):
+                raise Stop('存在未核对的发布文件或原版备份，已保留')
+            if os.path.lexists(stage/'.part') and not db.execute('SELECT 1 FROM partials WHERE h=?',(h,)).fetchone():
+                raise Stop('存在无归属断点，已保留')
+        work=self.removal_files(t)
+        if native:
+            db.execute('SAVEPOINT remove_request')
+            try:
+                Thunder.remember_retired(db,h,'delete-bridge-record')
+                db.execute("UPDATE tasks SET phase='cancelled',error='' WHERE h=?",(h,))
+                db.execute("DELETE FROM thunder_pauses WHERE h=?",(h,))
+                db.execute("DELETE FROM thunder_deletions WHERE h=? AND nonce=? AND tid=?",(h,t['nonce'],t['tid']))
+                Thunder.queue_delete(db,h,t['nonce'],t['tid'],t['code'],bool(t['uri']),historical=3)
+            except BaseException:
+                db.execute('ROLLBACK TO remove_request')
+                raise
+            finally:db.execute('RELEASE remove_request')
+        else:
+            if db.execute('SELECT 1 FROM partials WHERE h=?',(h,)).fetchone():self.discard_part(t)
+            if stage.is_dir():stage.rmdir()
+            for folder,entries in work:
+                for path,sig in entries:
+                    if path.resolve()!=path or self.removal_signature(path,h)!=sig:raise Stop('临时文件已变化，停止清理')
+                    path.unlink()
+                folder.rmdir()
+            db.execute('SAVEPOINT remove_record')
+            try:
+                if t['mode']=='inbox':db.execute('INSERT OR IGNORE INTO ignored_imports VALUES(?)',(h,))
+                if ticket and ticket['state']=='residue':
+                    db.execute("UPDATE thunder_deletions SET state='deleted' WHERE token=?",(ticket['token'],))
+                # Keep retirement receipts and link history for stale-ID and duplicate protection.
+                for name in ('thunder_pauses','thunder_yields','thunder_offers','thunder_creations',
+                        'thunder_sizes','thunder_jobs','thunder_space','thunder_source','thunder_targets',
+                        'thunder_local','thunder_parts','thunder_merges','thunder_merge_pending','thunder_separate',
+                        'replacements','retirement','retired_files','clips','coexist','keep_both','events',
+                        'imports','inbox_copies','moves','segment_copies','qb_copies','qb_manifest',
+                        'index_wait','deferred','checkpoints','partials','tasks'):
+                    db.execute('DELETE FROM '+name+' WHERE h=?',(h,))
+            except BaseException:
+                db.execute('ROLLBACK TO remove_record')
+                raise
+            finally:db.execute('RELEASE remove_record')
+        self.progress.pop(h,None)
+        self.thunder.samples.pop(h,None)
+        self.thunder.leases.pop(h,None)
+        self.thunder.holds.discard(h)
+        self.thunder.local_dirty=True
+        self.thunder.agent_signal.set()
+        self.wake.set()
+        return dict(pending=native,deleted=not native)
+
+    def removal_signature(self,path,h):
+        # Relinking can leave a second hard link to the same cached subtitle.
+        # Unlink only this entry inside the private cache. Receive files stay single-link.
+        if (path.parent==self.state/h and path.is_file() and not path.is_symlink()
+                and re.fullmatch('subtitle-[a-f0-9]{64}[.]srt',path.name)):
+            return self.identity(path)
+        return self.thunder.signature(path)
+
+    def removal_files(self,t):
+        h=t['h']
+        result=[]
+        def check(root,identify):
+            if not os.path.lexists(root):return
+            if root.resolve()!=root or not root.is_dir():raise Stop('临时目录异常，已保留')
+            entries=[]
+            for path in root.iterdir():
+                if path.is_symlink() or not path.is_file():raise Stop('临时目录有未识别文件，已保留')
+                sig=self.removal_signature(path,h)
+                if not identify(path,sig):raise Stop('临时文件与清单不匹配，已保留')
+                entries.append((path,sig))
+            result.append((root,entries))
+        check(self.state/h,lambda p,s:p.name in (*ART,'ready','empty.toml') or re.fullmatch('subtitle-[a-f0-9]{64}[.]srt',p.name))
+        if t['nonce']:
+            signed={r[0]:r[1] for r in self.db.execute('SELECT idx,sig FROM thunder_parts WHERE h=?',(h,))}
+            files=json.loads(t['files'] or '[]')
+            names={name:signed.get(i) for i,f in enumerate(files) for name in (f['name'],'.part-'+str(i))}
+            def owned(path,sig):
+                if path.name=='.ignore':return path.stat().st_size==0
+                return names.get(path.name)==sig
+            check(self.thunder.folder(h),owned)
+        return result
+
+    def finish_removals(self):
+        # A crash or lost HTTP reply must not issue a second native delete.
+        jobs=self.db.execute("""SELECT d.token,t.h,t.code,t.phase,t.src,j.tid,i.ticket FROM thunder_deletions d
+            JOIN thunder_jobs j USING(h,nonce,tid) JOIN tasks t USING(h) JOIN task_identity i USING(h)
+            WHERE d.historical=3 AND d.state IN ('deleted','missing') AND t.phase='cancelled'""").fetchall()
+        for job in jobs:
+            try:self.remove_task(dict(job,confirm=True))
+            except (Stop,ValueError,RuntimeError,OSError,sqlite3.Error):
+                self.db.execute("UPDATE thunder_deletions SET state='residue' WHERE token=?",(job['token'],))
 
     def resolve_empty(self,p):
         action=p.get('action')
@@ -936,7 +1108,7 @@ class Bridge:
                     else:
                         link=item.get('link','').strip()
                         try:
-                            _,new,ed=self.download_link({'code':code,'ed2k':link} if link.startswith('ed2k://') else {'code':code,'magnet':link})
+                            _,new,ed=self.download_link({'code':code,'ed2k':link} if link.startswith('ed2k://') else {'code':code,'magnet':link},replacement=True)
                         except (Stop,ValueError,KeyError):raise Stop(code+' 的链接格式、大小或番号不匹配')
                         if new==h:raise Stop(code+' 仍是原来的资源，请换一个链接')
                         if new in pending or db.execute('SELECT 1 FROM tasks WHERE h=? UNION ALL SELECT 1 FROM thunder_jobs WHERE h=?',(new,new)).fetchone():
@@ -985,6 +1157,9 @@ class Bridge:
 
     @staticmethod
     def check_previous(db,code,h):
+        if db.execute("""SELECT 1 FROM thunder_deletions d JOIN thunder_jobs j USING(h,nonce,tid)
+                WHERE d.h=? AND d.historical=3""",(h,)).fetchone():
+            raise Stop('任务尚未完成删除，请在面板核对')
         if db.execute('SELECT 1 FROM thunder_link_history WHERE code=? AND h=?',(code,h)).fetchone():
             raise Stop('该资源之前已经换掉，请选择其他链接')
         if db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state NOT IN ('missing','deleted')",(h,)).fetchone():
@@ -1102,8 +1277,9 @@ class Bridge:
         # Targeted, live lookup. Publishing and retirement still recheck identity.
         hits=self.matches(c,rows=self.candidates(c).values())
         with gate:
-            if self.db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state NOT IN ('missing','deleted')",(h,)).fetchone():
-                raise Stop('迅雷旧任务清理未完成，暂不能重新提交')
+            # A retired link is not a normal cancellation. Its Thunder task may
+            # already have been deleted, even when the replacement has ended.
+            self.check_previous(self.db,c,h)
             old=self.db.execute('SELECT * FROM tasks WHERE h=?',(h,)).fetchone()
             if old:
                 if old['code']!=c: raise Stop('相同种子已关联其他番号')
@@ -2596,7 +2772,7 @@ class Bridge:
                     continue
                 source='JavDB' if normal else 'LTX' if env.get('WATCH_LTX')=='yes' or re.search(r'(?i)(?<![a-z0-9])ltx(?![a-z0-9])',name) else 'JavDB'
                 with gate:
-                    if (h in known or self.db.execute('SELECT 1 FROM tasks WHERE h=?',(h,)).fetchone()
+                    if (h in known or self.db.execute('SELECT 1 FROM tasks WHERE h=? UNION ALL SELECT 1 FROM ignored_imports WHERE h=?',(h,h)).fetchone()
                             or self.db.execute('SELECT 1 FROM moves JOIN imports USING(h) WHERE restored=? AND path=? LIMIT 1',(signature,str(path))).fetchone()):
                         known.add(h)
                         duplicates+=1
@@ -2768,6 +2944,7 @@ class Bridge:
         while True:
             with self.apply_lock:
                 try:
+                    self.finish_removals()
                     self.thunder.copy_local(seconds=20)
                     self.cycle()
                     self.start_artwork()
@@ -2800,7 +2977,7 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path=='/thunder':return self.server.app.thunder.handle(self)
-        admin=self.path in ('/settings/manual-link','/settings/yield','/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
+        admin=self.path in ('/settings/delete-task','/settings/manual-link','/settings/yield','/settings/resolve-empty','/settings/keep-download','/settings/history','/settings/quarantine','/settings/preview','/settings/check-cookie','/settings/read','/settings/live','/settings/import-ltx','/settings/save','/settings/verify','/settings/retry','/settings/cancel','/settings/resubmit-ed2k','/settings/restart-copy','/settings/keep-both','/settings/discard')
         key=env.get('PANEL_KEY','') if admin else env['TOKEN']
         auth=self.headers.get('Authorization','')
         if admin:auth=unquote(auth)
@@ -2826,7 +3003,8 @@ class API(BaseHTTPRequestHandler):
                     elif self.path=='/settings/preview':result=reader.preview_mode(p)
                     elif self.path=='/settings/live':
                         result=panel.live(reader,cfg,p.get('h'),p.get('page',0),p.get('search',''),
-                                          opened=p.get('opened'),show_all=p.get('showAll') is True,only_empty=p.get('onlyEmpty') is True)
+                                          opened=p.get('opened'),show_all=p.get('showAll') is True,
+                                          only_empty=p.get('onlyEmpty') is True,status=p.get('status','all'))
                     elif self.path=='/settings/read':result=panel.view(reader,cfg)
                     elif self.path=='/settings/verify':result=reader.verify_item(p['h'])
                     elif self.path=='/status':result=reader.status(code_of(p['code']),p.get('refresh') is True)
@@ -2835,16 +3013,11 @@ class API(BaseHTTPRequestHandler):
                         result=panel.queue_overview(reader,p.get('page',0) if p['view']=='queue' else None)
                     elif self.path=='/tasks' and (p.get('h') or 'code' in p):
                         if p.get('h'):
-                            where,arg='t.h=?',p['h']
+                            where,arg='tasks.h=?',p['h']
                         else:
                             # Same exclusion as submit(): failed tasks still block a new download.
-                            where,arg="t.code=? AND t.phase NOT IN ('done','cancelled','skipped') ORDER BY t.rowid DESC LIMIT 1",code_of(p['code'])
-                        rows=reader.db.execute('''SELECT t.h,t.code,t.src,t.phase,t.error,j.detail,j.pct,s.received,j.tid AS replaceTid,
-                            j.h IS NOT NULL AS thunder FROM tasks t LEFT JOIN thunder_jobs j USING(h)
-                            LEFT JOIN thunder_space s ON s.h=t.h
-                            WHERE '''+where,(arg,))
-                        result=[dict(x,online=app.thunder.online()) for x in rows]
-                        for task in result:panel.task_context(reader.db,task)
+                            where,arg="tasks.code=? AND tasks.phase NOT IN ('done','cancelled','skipped') ORDER BY tasks.rowid DESC LIMIT 1",code_of(p['code'])
+                        result=panel.paired_task(reader,where,arg)
                     else:result=[dict(x) for x in reader.db.execute('SELECT * FROM tasks ORDER BY rowid DESC LIMIT 100')]
             elif self.path=='/settings/preview':
                 if not app.apply_lock.acquire(False):raise Stop('正在处理任务，请稍后再试')
@@ -2858,6 +3031,10 @@ class API(BaseHTTPRequestHandler):
                 finally:app.apply_lock.release()
             elif self.path=='/settings/check-cookie':
                 result=app.check_cookie(p.get('value',env.get('JAVDB_COOKIE','')),p.get('manual') is True)
+            elif self.path=='/settings/delete-task':
+                if not app.apply_lock.acquire(timeout=1):raise Stop('后台正在处理文件，请稍后重试')
+                try:result=app.remove_task(p)
+                finally:app.apply_lock.release()
             elif self.path=='/settings/yield':
                 if not isinstance(p.get('h'),str) or not isinstance(p.get('tid'),str):raise Stop('任务标识无效')
                 if not app.apply_lock.acquire(False):raise Stop('任务处理中，请稍后再试')
@@ -2908,7 +3085,12 @@ class API(BaseHTTPRequestHandler):
                             try:app.discard_part(task)
                             except (OSError,Stop,requests.RequestException) as exc:
                                 app.note(task,'无法确认断点安全，保留待核对：'+type(exc).__name__,level='warn')
-                        app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=?",(h,))
+                        # A late creation receipt can clear the error while a cancellation
+                        # is being prepared. Never cancel the newly recovered download.
+                        with app.thunder.lock:
+                            if not app.db.execute("UPDATE tasks SET phase='cancelled' WHERE h=? AND phase=? AND error=?",
+                                                  (h,task['phase'],task['error'])).rowcount:
+                                raise Stop('任务状态已变化，请刷新后核对')
                         app.db.execute('DELETE FROM deferred WHERE h=?',(h,))
                         app.progress.pop(h,None)
                     result={'cancelled':int(task is not None)}

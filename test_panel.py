@@ -30,7 +30,8 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
     unavailable='http://127.0.0.1:'+str(guard.getsockname()[1])
     client=requests.Session()
     client.trust_env=False
-    env=dict(PATH=os.environ.get('PATH',''),JAVDB_COOKIE='',EMBY=unavailable+'/emby',EMBY_KEY='SECRET-EMBY',
+    env=dict(PATH=os.environ.get('PATH',''),PYTHONPATH=os.environ.get('PYTHONPATH',''),PYTHONDONTWRITEBYTECODE='1',
+             JAVDB_COOKIE='',EMBY=unavailable+'/emby',EMBY_KEY='SECRET-EMBY',
              TOKEN='a'*64,PANEL_KEY='panel-pass-123',
              ALLOW_SHARED_DEVICE='yes',EMBY_LIBRARY='/movies',
              BIND='127.0.0.1',PORT=str(free()))
@@ -38,6 +39,14 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         folder=Path(tmp)/k
         folder.mkdir(mode=0o700)
         env[k]=str(folder)
+    share=Path(tmp)/'SMB'/'Downloads'
+    share.mkdir(parents=True)
+    (share/'sub').mkdir()
+    env['THUNDER_SMB_ROOT']=str(share)
+    agent_key=Path(env['STATE'])/'thunder.key'
+    key_text='bc'*32
+    agent_key.write_text(key_text+'\n')
+    agent_key.chmod(0o600)
     url='http://127.0.0.1:'+env['PORT']
     p=launch()
     try:
@@ -114,14 +123,27 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         (normal/'sub').mkdir()
         for path in (normal,normal/'sub'):
             call('save',400,revision=rev,changes={'WATCH_DIR':str(normal),'WATCH_NORMAL_DIR':str(path)})
+        for path in (share,share/'sub',share.parent):
+            call('save',400,revision=rev,changes={'WATCH_NORMAL_DIR':str(path)})
         rev=call('save',revision=rev,changes={'WATCH_NORMAL_DIR':str(normal)})['revision']
         assert call()['values']['WATCH_NORMAL_DIR']==str(normal)
         dest=Path(tmp)/'migrated'
         dest.mkdir(mode=0o700)
+        agent_key.write_text('cd'*32)
+        call('save',400,revision=rev,changes={'STATE':str(dest)})
+        assert not list(dest.iterdir()) and call()['revision']==rev
+        agent_key.write_text(key_text+'\n')
+        with socket.socket() as occupied:
+            occupied.bind(('127.0.0.1',0));occupied.listen()
+            call('save',400,revision=rev,changes={'STATE':str(dest),'PORT':str(occupied.getsockname()[1])})
+        assert not list(dest.iterdir()) and call()['revision']==rev
         port=free()
         x=call('save',revision=rev,changes={'PORT':str(port),'STATE':str(dest),'MAX_DOWNLOADS':'3','POLL':'3'})
         url='http://127.0.0.1:'+str(port)
         assert call()['values']['MAX_DOWNLOADS']=='3' and (dest/'tasks.db').exists()
+        assert agent_key.read_bytes()==(dest/'thunder.key').read_bytes()
+        assert (dest/'thunder.key').stat().st_mode&0o777==0o600
+        assert key_text not in str(x)
         call('save',400,revision=rev,changes={'POLL':'4'})
         assert client.post(url+'/tasks',json={},headers={'Authorization':'Bearer '+env['TOKEN']}).json()==[]
         # Real client menu and panel HTTP against a migrated temporary DB: an old active
@@ -142,7 +164,18 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert summary['scope']=='bridge_all' and summary['total']==127 and summary['activeErrors']==summary['terminalWithError']==1
         assert 'TEST' not in str(summary) and 'synthetic' not in str(summary) and bad not in str(summary)
         page=paired(view='queue',page=0)
-        detailed=call('live',opened=[bad],page=0)['tasks']
+        overview=call('live',opened=[bad],page=0)
+        detailed=overview['tasks']
+        assert overview['counts']==dict(active=0,queued=0,failed=1,done=125)
+        assert not overview['thunderOnline']
+        assert detailed[0]['stageLabel']=='待处理' and not detailed[0]['canSwitch']
+        assert call('live',status='failed')['total']==1
+        assert call('live',status='done',page=100)['page']==6
+        assert call('live',status='active')['total']==call('live',status='queued')['total']==0
+        filtered=call('live',status='failed',search='test-ok')
+        assert filtered['total']==0 and filtered['counts']==overview['counts']
+        call('live',400,status='unknown')
+        call('live',400,status=[])
         assert [r['h'] for r in page['rows']]==[r['h'] for r in detailed] and page['rows'][0]['h']==bad
         assert detailed[0]['error']==detailed[0]['events'][0]['detail'] and detailed[0]['events'][0]['ref']==bad[:12]
         ids=[r['h'] for n in range(7) for r in paired(view='queue',page=n)['rows']]
@@ -151,11 +184,23 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert client.post(url+'/tasks',json={'view':'summary'}).status_code==401
         assert client.post(url+'/tasks',json={'view':'queue','page':-1},headers={'Authorization':'Bearer '+env['TOKEN']}).status_code==400
         assert paired(h=bad)[0]['error']=='synthetic failure'
+        assert 'ticket' not in paired(h=bad)[0]
+        erase={k:detailed[0][k] for k in ('h','ticket','code','src','phase')}
+        call('delete-task',401,key=env['TOKEN'],confirm=True,tid='',**erase)
+        call('delete-task',400,confirm=False,tid='',**erase)
+        assert call('delete-task',confirm=True,tid='',**erase)['deleted']
+        assert not paired(h=bad)
+        assert call('live',status='failed')['total']==0
+        call('delete-task',400,confirm=True,tid='',**erase)
+        print('PASS admin-only single task deletion, stale and missing confirmation refused')
         print('PASS actual HTTP full-queue summary, legacy 100, pagination, log correlation, historical errors, redaction and auth')
         assert (Path(env['STATE'])/'panel.json').stat().st_mode&0o077==0
     finally:p.terminate();p.wait()
     p=launch()
-    try:assert call()['values']['POLL']=='3' and call()['values']['WATCH_NORMAL_DIR']==str(normal)
+    try:
+        assert call()['values']['POLL']=='3' and call()['values']['WATCH_NORMAL_DIR']==str(normal)
+        probe=json.dumps(dict(op='failureAuditPlan',key=key_text))+'\n'
+        assert client.post(url+'/thunder',data=probe,timeout=4).ok
     finally:p.terminate();p.wait()
     print('PASS auth isolation, redaction, rejected updates, port rebind, DB migration, stale edits, single port, persistence')
 
@@ -225,6 +270,7 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
                 db.execute("INSERT INTO ltx_subtitles VALUES(?,'https://example.invalid/test.srt')",(h,))
         result=call('live',opened=[],onlyEmpty=True)
         assert result['emptyCount']==2 and set(by_id(result))=={first,second}
+        assert set(by_id(call('live',onlyEmpty=True,status='failed',search='TEST-201')))=={first}
         assert by_id(result)[first]['emptyId']=='1'
         assert by_id(result)[first]['sizeBytes']==123456 and by_id(result)[first]['resourceKind']=='ED2K'
         assert by_id(result)[second]['sizeKind']=='estimate'
@@ -241,8 +287,11 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         assert db.execute('SELECT count(*) FROM thunder_deletions').fetchone()[0]==1
         assert tuple(db.execute('SELECT tid,code,state FROM thunder_deletions').fetchone())==('2','TEST-202','pending')
         assert call('live')['deletions'][0]['state']=='pending'
+        prior=db.execute('SELECT ticket FROM task_identity WHERE h=?',(first,)).fetchone()[0]
         new='4'*40
         assert call('resolve-empty',action='replace',items=[dict(items[0],link='magnet:?xt=urn:btih:'+new)])['changed']==1
+        assert not db.execute('SELECT 1 FROM task_identity WHERE h=?',(first,)).fetchone()
+        assert db.execute('SELECT ticket FROM task_identity WHERE h=?',(new,)).fetchone()[0]!=prior
         old=db.execute('SELECT nonce,tid,received,reason FROM thunder_retired_claims WHERE h=?',(first,)).fetchone()
         assert tuple(old)==(first[:32],'1',0,'replace-link')
         assert db.execute('SELECT count(*) FROM thunder_deletions').fetchone()[0]==1
@@ -300,3 +349,35 @@ with socket.socket() as guard, tempfile.TemporaryDirectory() as tmp:
         db.execute("UPDATE tasks SET phase='done' WHERE h=?",(h,))
         assert 'moves' not in snapshot()
         print('PASS queued and active slow limits, sustained progress, high progress and stale samples')
+        app.thunder.key=key_text
+        app.thunder.assign(h)
+        db.execute("UPDATE tasks SET phase='queued' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='排队中' and snapshot()['canSwitch']
+        db.execute("UPDATE tasks SET phase='waiting' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='助手离线'
+        app.thunder.last=time.monotonic()
+        assert snapshot()['stageLabel']=='等待接单'
+        db.execute("INSERT INTO thunder_offers SELECT h,nonce FROM thunder_jobs WHERE h=?",(h,))
+        assert not snapshot()['canSwitch']
+        db.execute("UPDATE thunder_jobs SET tid='77',detail='迅雷已接单，等待开始下载' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='已接单' and not snapshot()['canSwitch']
+        app.thunder.switch_agent=time.monotonic()
+        assert snapshot()['canSwitch']
+        db.execute("UPDATE thunder_jobs SET detail='迅雷下载中' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='下载中'
+        app.running_h=h
+        assert not snapshot()['canSwitch']
+        app.running_h=None
+        db.execute("UPDATE thunder_jobs SET detail='迅雷已暂停，保留下载进度' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='已暂停'
+        db.execute("UPDATE thunder_space SET finished=1 WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='等待写入' and not snapshot()['canSwitch']
+        db.execute("UPDATE thunder_jobs SET files='[]' WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='顺序写入'
+        db.execute("UPDATE thunder_jobs SET ready=1 WHERE h=?",(h,))
+        assert snapshot()['stageLabel']=='等待刮削'
+        for phase,status in [('waiting','active'),('indexing','active'),('cleanup','active'),('deferred','queued')]:
+            db.execute('UPDATE tasks SET phase=? WHERE h=?',(phase,h))
+            assert panel.live(app,cfg,search='TEST-909',status=status)['total']==1
+        assert not any(name.startswith('_') for name in snapshot())
+        print('PASS live stage labels, global buckets, status filtering and link eligibility')

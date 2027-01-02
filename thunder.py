@@ -11,6 +11,7 @@ BATCH=8*MAX
 VIDEO={'.mp4','.mkv','.avi','.mov','.wmv','.ts','.m4v','.webm','.iso','.m2ts','.mts','.vob','.flv','.rmvb','.mpg','.mpeg','.3gp','.asf','.m2v','.divx','.ogv','.mxf'}
 SUB={'.srt','.ass','.ssa','.vtt','.sub','.idx'}
 EMPTY_ED2K='错误：迅雷报告 ED2K 下载失败，已确认下载量为 0 字节'
+CREATE_PENDING='错误：迅雷创建结果未确认，请核对迅雷。重试只复查原任务，不会重复创建'
 def require(ok):
     if not ok:raise ValueError('invalid request')
 
@@ -782,14 +783,44 @@ class Thunder:
                 db.execute('SELECT 1 FROM thunder_offers WHERE h=? AND nonce=?',(h,nonce)).fetchone())
         old=db.execute('SELECT nonce,stamp FROM thunder_creations WHERE h=?',(h,)).fetchone()
         if old and old[0]==nonce:
-            # Another window may still be creating. Never retry an ambiguous create.
-            if time.time()-old[1]>60 and not row['detail'].startswith('创建结果未确认'):
-                db.execute("UPDATE thunder_jobs SET detail='创建结果未确认，请核对迅雷任务，已阻止重复下载' WHERE h=?",(h,))
+            if time.time()-old[1]>60:self.expire_creation(row)
             return {}
         if not self.creation_clear(h):
             return dict(residue=True)
         db.execute("INSERT OR REPLACE INTO thunder_creations VALUES(?,?,?)",(h,nonce,int(time.time())))
         return dict(allowed=True)
+
+    def expire_creation(self,row):
+        # A lost permit response and an interrupted SDK call look identical.
+        # Free the queue slot, but never release the permit on a timeout.
+        self.dispatch(dict(op='error',h=row['h'],nonce=row['nonce'],reason='pending'),None)
+
+    def late_creation(self,row,p):
+        # Only a reply for the same unresolved claim may clear this specific
+        # error. A cancellation, another failure, or any other ID wins.
+        db=self.app.db
+        h,nonce=row['h'],row['nonce']
+        tid=str(p.get('tid',''))
+        progress=p['op']=='progress'
+        require(self.share and not row['tid'] and not row['files'] and
+                db.execute("SELECT 1 FROM thunder_creations JOIN thunder_offers USING(h,nonce) WHERE h=? AND nonce=?",
+                           (h,nonce)).fetchone())
+        if progress:
+            require(re.fullmatch(r'[0-9]{1,24}',tid) and type(p.get('pct'))==int and 0<=p['pct']<=100)
+            require(not db.execute("""SELECT 1 FROM thunder_jobs WHERE tid=?
+                UNION ALL SELECT 1 FROM thunder_retired_claims WHERE tid=?
+                UNION ALL SELECT 1 FROM thunder_yields WHERE tid=?""",(tid,tid,tid)).fetchone())
+        else:
+            require(p['op']=='error' and p.get('reason')=='storage' and not tid)
+        db.execute('SAVEPOINT reconcile_creation')
+        try:
+            require(db.execute("UPDATE tasks SET error='' WHERE h=? AND phase='waiting' AND error=?",
+                               (h,CREATE_PENDING)).rowcount==1)
+            db.execute("UPDATE thunder_jobs SET tid=?,detail='' WHERE h=?",(tid,h))
+        except BaseException:
+            db.execute('ROLLBACK TO reconcile_creation')
+            raise
+        finally:db.execute('RELEASE reconcile_creation')
 
     def cleared_folder(self,h):
         # Only look at directory entries. An unavailable share, unexpected file
@@ -915,6 +946,13 @@ class Thunder:
         require(r)
         if p['op']=='deleteCheck':
             if r['state']!='pending':return {}
+            if r['historical']==3:
+                # Explicit admin deletion is scoped to this exact cancelled claim.
+                if p.get('switchDelete') is not True or not db.execute("""SELECT 1 FROM thunder_jobs j
+                    JOIN tasks t USING(h) JOIN thunder_source s USING(h)
+                    WHERE j.h=? AND j.nonce=? AND j.tid=? AND t.code=? AND t.phase='cancelled'
+                    AND s.ack!=1 AND NOT EXISTS(SELECT 1 FROM thunder_yields WHERE h=t.h AND state='issued')""",
+                    (r['h'],r['nonce'],r['tid'],r['code'])).fetchone():return {}
             if r['historical']==2:
                 # A switch only authorizes the exact retired download.
                 if p.get('switchDelete') is not True:return {}
@@ -938,7 +976,7 @@ class Thunder:
                     def fail(exc):raise exc
                     for root,dirs,files in os.walk(folder,onerror=fail):
                         if any((Path(root)/k).is_symlink() for k in dirs+files):return {}
-            return dict(allowed=True)
+            return dict(allowed=True,wholeTask=True) if r['historical']==3 else dict(allowed=True)
         if r['state']!='pending':return dict(accepted=True)
         result=p.get('result')
         require(result in ('deleted','missing','active','identity','claim','files','refused','blocked'))
@@ -947,6 +985,7 @@ class Thunder:
             db.execute("""UPDATE thunder_failure_observations SET status='missing',received=NULL,observed=?
                 WHERE h=? AND nonce=? AND tid=?""",(int(time.time()),r['h'],r['nonce'],r['tid']))
         db.execute("UPDATE thunder_deletions SET state=?,stamp=? WHERE token=?",(result,int(time.time()),r['token']))
+        if r['historical']==3:self.app.wake.set()
         return dict(accepted=True)
 
     def failure_audit_plan(self):
@@ -1412,6 +1451,13 @@ class Thunder:
     def retry(self,h):
         db=self.app.db
         with self.lock:
+            # Offer one more status check after manual retry or cancellation.
+            # A fresh timestamp never grants a second create for this nonce.
+            db.execute("""UPDATE thunder_creations SET stamp=? WHERE h=? AND EXISTS(
+                SELECT 1 FROM thunder_jobs j JOIN tasks t USING(h)
+                WHERE j.h=thunder_creations.h AND j.nonce=thunder_creations.nonce
+                  AND j.tid='' AND (t.phase='cancelled' OR (t.phase='waiting' AND t.error!='')))""",
+                (int(time.time()),h))
             db.execute("""UPDATE thunder_jobs SET detail='' WHERE h=? AND ready=0 AND detail LIKE '错误%'
                 AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND (phase='cancelled' OR (phase='waiting' AND error!='')))""",(h,h))
             # Never reuse a previous deletion permit. A positive acknowledgement
@@ -1755,10 +1801,11 @@ class Thunder:
                 if not files:job['receiptOnly']=True
                 jobs.append(job)
                 if not many:return jobs[0]
-            rows=db.execute('''SELECT j.*,s.uri,coalesce(b.finished,0) AS finished
+            rows=db.execute('''SELECT j.*,s.uri,coalesce(b.finished,0) AS finished,c.stamp AS issued_at
                 FROM thunder_jobs j JOIN tasks t USING(h)
                 LEFT JOIN thunder_source s USING(h)
                 LEFT JOIN thunder_space b USING(h)
+                LEFT JOIN thunder_creations c ON c.h=j.h AND c.nonce=j.nonce AND j.tid=''
                 WHERE t.phase='waiting' AND t.error='' AND j.ready=0 AND j.detail NOT LIKE '错误%'
                 ORDER BY t.rowid''').fetchall()
             # Once a download is complete the NAS knows its write order. Don't
@@ -1776,6 +1823,9 @@ class Thunder:
                         jobs.append(dict(action='yieldReceipt',h=item['h'],nonce=item['nonce'],tid=item['tid'],permit=item['permit']))
                     continue
                 if self.share and row['files']:continue
+                if self.share and row['issued_at'] is not None and stamp-row['issued_at']>60:
+                    self.expire_creation(row)
+                    continue
                 if many and row['tid']:
                     lease=self.leases.get(row['h'])
                     if lease and now<lease[1]:continue
@@ -1821,9 +1871,15 @@ class Thunder:
                 jobs.append(job)
             if many and p.get('deleteV1') is True:
                 request=db.execute("""SELECT h,nonce,tid,ed2k,token,historical FROM thunder_deletions
-                    WHERE state='pending' AND (historical!=2 OR ?)
+                    WHERE state='pending' AND (historical NOT IN (2,3) OR ?)
                     ORDER BY stamp,rowid LIMIT 1""",(int(p.get('switchDelete') is True),)).fetchone()
-                if request:jobs.insert(0,dict(request,action='deleteV1'))
+                if request:
+                    job=dict(request,action='deleteV1')
+                    if job['historical']==3:
+                        # Older agents can delete running tasks via the guarded switch
+                        # path, but will decline an already completed main file.
+                        job.update(historical=2,wholeTask=True)
+                    jobs.insert(0,job)
             if many:return dict(jobs=jobs,failureAudit=True) if p.get('failureAudit') is True else dict(jobs=jobs)
             return jobs[0] if jobs else {}
         h=p['h']
@@ -1848,7 +1904,9 @@ class Thunder:
                 db.execute('UPDATE thunder_jobs SET detail=? WHERE h=?',('清理未通过 · '+reason,h))
             self.app.wake.set()
             return {}
-        require(row and not row['ready'] and row['nonce']==p['nonce'] and not row['detail'].startswith('错误'))
+        require(row and not row['ready'] and row['nonce']==p['nonce'])
+        if row['detail']==CREATE_PENDING:self.late_creation(row,p)
+        else:require(not row['detail'].startswith('错误'))
         require(db.execute("SELECT 1 FROM tasks WHERE h=? AND phase='waiting' AND error=''",(h,)).fetchone())
         tid=str(p.get('tid',''))
         require(not row['tid'] or tid==row['tid'])
@@ -1881,7 +1939,7 @@ class Thunder:
                       'path':'迅雷下载路径与任务目录不符，已停止回传',
                       'files':'未找到唯一可回传的完整主视频，请检查文件列表',
                       'storage':'迅雷无法创建下载目录，请检查下载盘空间和目录权限',
-                      'pending':'迅雷创建结果未确认，请检查任务是否存在，避免重复下载'}
+                      'pending':CREATE_PENDING.removeprefix('错误：')}
             msg=messages.get(reason if isinstance(reason,str) else '', '迅雷任务异常或文件不明确，请核对后重试')
             if reason=='torrent' and known and received==0 and row['tid'] and row['pct']==0:
                 if db.execute("""SELECT 1 FROM thunder_source JOIN thunder_space USING(h)

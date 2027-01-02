@@ -19,6 +19,18 @@ async function run(type,ene){
   }};
   const data={url:'http://localhost:8765',token:'x'.repeat(32)};
   const calls=[],prompts=[],alerts=[],items=[row(code+'-HD','a'),row('B','b')];
+  const hashes=[];
+  let switchHash='1'.repeat(40),switchReads=0;
+  if(type==='switchlinkBase32'){
+    items[0].href=items[0].href.replace('a'.repeat(40),'CEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIR');
+  }
+  if(type==='switchlinkEd'){
+    switchHash=require('node:crypto').createHash('sha256').update('ed2k:'+'a'.repeat(32)+':19575436860').digest('hex').slice(0,40);
+    const raw='ed2k://|file|'+code+'.mp4|19575436860|'+'A'.repeat(32)+'|h='+'Z7'.repeat(16)+'|/';
+    items[0].href=raw;
+    items.push({...row(code,'a'),href:raw.replace('.mp4','-renamed.mp4')});
+    items.push({...row(code,'a'),href:raw.replace('19575436860','19575436861')});
+  }
   if(type==='mismatch'){
     items[0]=row('legsjapan-1147.mp4','a');
     items[1]=row('HarukaSuzuno-504.mp4','b');
@@ -78,7 +90,14 @@ async function run(type,ene){
       assert.equal(r.headers.Authorization,'Bearer '+data.token);
       if(r.url.endsWith('/tasks')){
         const query=JSON.parse(r.data);
-        if(type.startsWith('switchlink'))return r.onload({status:200,responseText:JSON.stringify([{code,h:'1'.repeat(40),phase:'waiting',replaceTid:'123',src:'JavDB',error:'stalled',sizeBytes:19575436860,sizeKind:'exact',received:462493107}])});
+        if(type.startsWith('switchlink')){
+          const task={code,h:switchHash,phase:'waiting',replaceTid:'123',src:'JavDB',error:'stalled',sizeBytes:19575436860,sizeKind:'exact',received:462493107};
+          if(!switchReads++&&['switchlinkQueued','switchlinkRace','switchlinkComplete'].includes(type)){
+            Object.assign(task,{phase:'queued',replaceTid:'',error:'',thunder:true,received:0,sizeBytes:1000,sizeKind:'page'});
+          }else if(type==='switchlinkComplete')task.pct=100;
+          if(type==='switchlinkBlocked')task.canSwitch=false;
+          return r.onload({status:200,responseText:JSON.stringify([task])});
+        }
         assert(query.code===code||query.h==='existing');
         return r.onload({status:200,responseText:'[]'});
       }
@@ -125,12 +144,35 @@ async function run(type,ene){
         click:()=>type==='copyfallbacked'?copyListener({preventDefault(){prevented=true}}):clipboard.writeText(type==='copyed'?rawEd:row(type==='copywrong'?code+'0':code,'c').href)}]:[]:q==='h1,h2'||type==='ed'||type.startsWith('copy')?[]:[row(type==='wrong'?code+'0':code,'c')]})}});
     return {close(){closed++}};
   };
+  if(type==='switchlinkEd')ctx.crypto.subtle={digest(...args){
+    const promise=require('node:crypto').webcrypto.subtle.digest(...args);
+    hashes.push(promise);return promise;
+  }};
   await vm.runInNewContext(source,ctx);
   if(type.startsWith('switchlink')){
     const change=bar.children[2].children.find(x=>x.textContent==='换链接');
+    if(type==='switchlinkBlocked'){assert(!change);return}
     assert(change);let comparison;ctx.confirm=message=>{comparison=message;return true};
+    if(type==='switchlinkQueued'||type==='switchlinkComplete'){
+      await new Promise(r=>setImmediate(r));
+      assert.equal(switchReads,2);
+      if(type==='switchlinkComplete'){assert(!change.isConnected);return}
+    }
     change.onclick(event);
     await new Promise(r=>setImmediate(r));
+    if(type==='switchlinkEd'){
+      await Promise.all(hashes);
+      await new Promise(r=>setImmediate(r));
+      assert.equal(hashes.length,2,'same ED2K hash + size checked once despite renamed file');
+      assert(items[2].button.disabled);
+      assert(!items[3].button.disabled);
+    }
+    if(type==='switchlinkEd'||type==='switchlinkBase32'){
+      assert(items[0].button.disabled);
+      assert.match(items[0].button.textContent,/当前链接/);
+      await items[0].button.onclick(event);
+      assert(!calls.some(c=>c.path.endsWith('/add')));
+    }
     assert(items[1].button,'alternate link control');
     await items[1].button.onclick(event);
     const a=calls.filter(c=>c.path.endsWith('/add'));
@@ -144,7 +186,7 @@ async function run(type,ene){
     assert(comparison.includes('删除旧迅雷任务'));
     assert(comparison.includes('原资源 总大小 18.231 GiB')&&comparison.includes('新资源 总大小'));
     assert(!comparison.includes('441.07'));
-    assert.equal(a[0].body.replace,'1'.repeat(40));
+    assert.equal(a[0].body.replace,switchHash);
     assert.equal(a[0].body.replaceTid,'123');
     assert.equal(a[0].body.discardOld,true);
     assert.equal(a[0].body.origin,'https://javdb.com/v/AbC12');
@@ -511,6 +553,7 @@ async function testLinkHelpers(){
   await testNasBoundary();
   await testSubmissionStatus();
   await run('switchlink');
+  for(const type of ['Queued','Race','Complete','Base32','Ed','Blocked'])await run('switchlink'+type);
   await run('switchlinkBusy');
   await run('switchlinkTimeout');
   console.log('PASS link change: single request, explicit busy retry, no replay on timeout');

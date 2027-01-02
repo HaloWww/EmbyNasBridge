@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.30
+// @version      0.7.31
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -74,6 +74,39 @@ function namedMagnet(raw,match,label){
 function fileKey(uri){
   const [,,,size,hash]=uri.split('|');
   return hash.toLowerCase()+':'+size;
+}
+// Match Bridge.download_link and infohash without sending private URLs back to the page.
+function sameDownload(swap,item){
+  if(!swap||!item)return false;
+  if(item.uri){
+    const key=fileKey(item.uri);
+    swap.identities??=new Map();
+    if(!swap.identities.has(key)){
+      const match=(async()=>{
+        try{
+          const bytes=new TextEncoder().encode('ed2k:'+key);
+          const digest=await crypto.subtle.digest('SHA-256',bytes);
+          return Array.from(new Uint8Array(digest,0,20),x=>x.toString(16).padStart(2,'0')).join('')===swap.h;
+        }catch{return false} // The server still checks identity without Web Crypto.
+      })();
+      swap.identities.set(key,match);
+    }
+    return swap.identities.get(key);
+  }
+  const id=item.magnet&&magnetId(item.magnet);
+  if(!id)return false;
+  if(id.length===40)return id.toLowerCase()===swap.h;
+  // A 32-character base32 BTIH is another spelling of the same 20 bytes.
+  let bits=0,value=0,hex='';
+  for(const ch of id.toUpperCase()){
+    value=(value<<5)|'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(ch);
+    bits+=5;
+    if(bits>=8){
+      bits-=8;
+      hex+=((value>>>bits)&255).toString(16).padStart(2,'0');
+    }
+  }
+  return hex===swap.h;
 }
 function addFile(files,uri){
   if(!uri)return;
@@ -756,8 +789,48 @@ const make=(tag,text='')=>{const e=document.createElement(tag);e.textContent=tex
 const bar=make('div'),library=make('span'),ltx=make('span'),actions=make('span'),refresh=make('button','重新检查');
 bar.id='nasBridgeStatus';
 bar.title='Emby NAS Bridge '+(typeof GM_info==='object'?GM_info.script?.version||'':'');
-bar.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;font-size:14px';
-bar.setAttribute('aria-live','polite');
+// Scope every selector to Bridge controls. JavDB and LTXLib may switch themes
+// independently of the system, so let the host supply text and surface colors.
+const styles=make('style',`
+#nasBridgeStatus,.nas-bridge-send{
+ --bridge-blue:#0065cc;--bridge-neutral:rgba(128,132,149,.13);
+ font:normal 14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+ box-sizing:border-box;max-width:100%;min-width:0
+}
+#nasBridgeStatus{
+ display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;
+ padding:12px 14px;margin:10px 0;border:1px solid rgba(130,135,150,.23);border-radius:15px;
+ background:rgba(128,132,149,.065);color:inherit;overflow-wrap:anywhere;white-space:normal;text-align:left
+}
+#nasBridgeStatus .bridge-library{font-weight:600}
+#nasBridgeStatus .bridge-source{flex:1 1 135px}
+#nasBridgeStatus .bridge-actions{display:flex;flex-wrap:wrap;align-items:center;gap:7px;flex:1 0 100%;min-width:0}
+#nasBridgeStatus .bridge-actions:empty{display:none}
+#nasBridgeStatus button.button,.nas-bridge-send.button.button{
+ display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;
+ font:inherit;font-weight:550;line-height:1.4;border:0;box-shadow:none;text-decoration:none;
+ color:inherit;background:var(--bridge-neutral);border-radius:11px;cursor:pointer;
+ min-height:44px;min-width:44px;max-width:100%;height:auto;white-space:normal;overflow-wrap:anywhere;
+ padding:8px 13px;margin:0;flex-shrink:1
+}
+#nasBridgeStatus button.button.is-primary:not(:disabled){color:#fff;background:var(--bridge-blue)}
+#nasBridgeStatus>button.button{background:none;padding:7px 5px;font-size:13px;text-decoration:underline;text-underline-offset:4px}
+.nas-bridge-send.button.button{margin:4px 6px;background:rgba(64,144,252,.16);font-size:14px;max-width:calc(100% - 12px)}
+#nasBridgeStatus button.button[hidden]{display:none}
+#nasBridgeStatus button.button:disabled,.nas-bridge-send.button.button:disabled{opacity:.82;cursor:default}
+#nasBridgeStatus button.button:focus-visible,.nas-bridge-send.button.button:focus-visible{outline:3px solid #3592ff;outline-offset:2px}
+#nasBridgeStatus button.button:enabled:hover,.nas-bridge-send.button.button:enabled:hover{box-shadow:inset 0 0 0 2px #479dff}
+#nasBridgeStatus button.button:enabled:active,.nas-bridge-send.button.button:enabled:active{filter:brightness(.87)}
+@media(max-width:600px){
+ #nasBridgeStatus{padding:10px;column-gap:8px}
+ #nasBridgeStatus .bridge-actions>button:only-child{width:100%}
+ .nas-bridge-send.button.button{font-size:13px;padding:8px}
+}`);
+document.head?.append(styles);
+bar.setAttribute('role','group');
+bar.setAttribute('aria-label','NAS Bridge');
+library.className='bridge-library';ltx.className='bridge-source';actions.className='bridge-actions';
+for(const status of [library,ltx])status.setAttribute('role','status');
 refresh.type='button';refresh.className='button is-small is-light';
 const verify=make('button','只读核对 LTXLib');
 verify.type='button';verify.className='button is-small is-light';
@@ -854,6 +927,7 @@ function showThunder(rows,source,metadata){
     const remote=action('LTX',{...rows[i],uri,source,metadata},
       '发送文件 '+(i+1)+' · '+(Number(size)/2**30).toFixed(2)+' GiB');
     remote.title=decodeURIComponent(name);
+    remote.setAttribute('aria-label',remote.textContent+' · '+remote.title);
     actions.append(remote);
   });
 }
@@ -888,7 +962,7 @@ function taskState(t){
   }
   return phaseText(t.phase);
 }
-async function trackSubmission(button,h,server,prefix='',restored=false){
+async function trackSubmission(button,h,server,prefix='',restored=false,onTask){
   const current=()=>button.isConnected&&pageCode()===code;
   let failures=0;
   // A reopened tab already knows the current progress. Back off on long downloads.
@@ -907,6 +981,7 @@ async function trackSubmission(button,h,server,prefix='',restored=false){
     }
     if(!current())return;
     const t=rows.find(row=>row.h===h);
+    onTask?.(t);
     if(!t){button.textContent='未查到任务，请核对中转面板';return}
     const label=prefix+taskLabel(t);
     if(button.textContent!==label)button.textContent=label;
@@ -928,6 +1003,12 @@ async function activeTask(server){
   if(!['done','cancelled','skipped'].includes(detail.phase))return {...t,...detail};
 }
 let switching=null;
+function canSwitch(t){
+  return t?.h&&t.canSwitch!==false&&typeof t.replaceTid==='string'&&['queued','waiting'].includes(t.phase)&&Number(t.pct||0)<100;
+}
+function switchSnapshot(t,server){
+  return {h:t.h,tid:t.replaceTid,src:t.src,server,size:t.sizeBytes,kind:t.sizeKind};
+}
 function showTask(t,server,button,restored=false){
   switching=null;
   // Keep a single disabled indicator in the stable header even when JavDB
@@ -937,22 +1018,34 @@ function showTask(t,server,button,restored=false){
   clearActions(button);
   button.type='button';button.className='button is-small is-primary';
   button.disabled=true;
+  button.setAttribute('aria-live','off');
   const prefix=t.src==='LTX'?'LTX · ':t.src==='JavDB'?'普通版 · ':'';
   button.textContent=prefix+(restored?taskLabel(t):'中转已接收 · '+phaseText(t.phase));
   buttons.add(button);
   if(![...actions.children].includes(button))actions.append(button);
-  if(t.h&&typeof t.replaceTid==='string'&&['queued','waiting'].includes(t.phase)&&Number(t.pct||0)<100){
-    const change=make('button','换链接');
+  // A queued job gets its Thunder ID later. Keep the control in place and use
+  // the newest total and ID rather than closing over the first /add response.
+  let change,latest;
+  function updateChange(next){
+    latest=next;
+    if(!canSwitch(next)){
+      if(change){change.remove();buttons.delete(change);change=null}
+      return;
+    }
+    if(change)return;
+    change=make('button','换链接');
     change.type='button';change.className='button is-small';
     change.onclick=e=>{
       if(!e.isTrusted||busy||target!==server||pageCode()!==code)return;
-      switching={h:t.h,tid:t.replaceTid,src:t.src,server,size:t.sizeBytes,kind:t.sizeKind};
+      if(!canSwitch(latest))return;
+      switching=switchSnapshot(latest,server);
       inspect();
     };
     buttons.add(change);actions.append(change);
   }
+  updateChange(t);
   if(!t.h||t.error||['done','skipped','cancelled'].includes(t.phase))return;
-  trackSubmission(button,t.h,server,prefix,restored).then(phase=>{
+  trackSubmission(button,t.h,server,prefix,restored,updateChange).then(phase=>{
     if(phase&&button.isConnected&&pageCode()===code&&!busy&&!refresh.disabled&&!switching)return inspect();
   }).catch(()=>{
     if(button.isConnected&&pageCode()===code)button.textContent='中转已接收 · 查询失败，请查看面板';
@@ -1014,6 +1107,9 @@ async function send(event,button,src,item){
     const swap=switching;
     if(swap){
       if(swap.server!==server||src!==swap.src)throw Error('请选择和原任务相同的版本');
+      const same=await sameDownload(swap,item);
+      if(!current()||target!==server||switching!==swap)return;
+      if(same){ltx.textContent='已是当前下载资源，请选择其他链接';return}
       if(!confirm('确认替换 '+code+' 的下载链接？\n原资源 '+resourceTotal(swap.size,swap.kind)+' · '+swap.h.slice(0,10)+'\n新资源 '+resourceTotal(p.sizeBytes,p.ed2k?'exact':'page')+(swap.tid?'\n确认后删除旧迅雷任务和已下载的文件，新链接从头下载。':'\n直接替换排队链接，保留原排队位置。'))||!current())return;
       p.replace=swap.h;p.replaceTid=swap.tid;p.discardOld=!!swap.tid;
     }
@@ -1088,9 +1184,20 @@ async function send(event,button,src,item){
 function action(src,item,label){
   const b=make('button',label);
   b.type='button';b.className='button is-small is-primary';
-  b.style.cssText='margin: 3px 5px;flex-shrink:0';
+  if(item?.row)b.className='button is-small nas-bridge-send';
   b.onclick=e=>{e.preventDefault();e.stopPropagation();return send(e,b,src,item)};
   buttons.add(b);
+  const swap=switching;
+  if(swap&&(item?.magnet||item?.uri)){
+    const mark=same=>{
+      if(switching!==swap||!buttons.has(b))return;
+      b.disabled=same;
+      if(same)b.textContent='当前链接 · '+resourceTotal(swap.size,swap.kind);
+    };
+    const same=sameDownload(swap,item);
+    if(typeof same==='boolean')mark(same);
+    else{b.disabled=true;same.then(mark)}
+  }
   return b;
 }
 const added=new Map();
@@ -1106,10 +1213,8 @@ function manual(){
     for(const [a,item] of rows){
       if(added.has(a)||switching&&item.src!==switching.src)continue;
       const prefix=item.conflict?'⚠ 番号不符 · 发送到':item.src==='LTX'?'发送 LTX 到':'发送到';
-      const currentLink=switching&&item.magnet&&magnetId(item.magnet)?.toLowerCase()===switching.h;
       const candidate=switching?resourceTotal(item.uri?Number(item.uri.split('|')[3]):rowSize(item.row),item.uri?'exact':'page'):'';
-      const btn=action(item.src,item,switching?(currentLink?'当前链接 · '+resourceTotal(switching.size,switching.kind):'换成此链接 · '+candidate):prefix+(item.uri?'虚拟机迅雷':' NAS'));
-      if(currentLink)btn.disabled=true;
+      const btn=action(item.src,item,switching?'换成此链接 · '+candidate:prefix+(item.uri?'虚拟机迅雷':' NAS'));
       btn.title=item.conflict?'文件名提示 '+item.conflict+'，与当前番号 '+code+' 不符，请核对':(item.src==='LTX'?'LTX 版':'普通版')+' · 仅发送本行'+(item.uri?' ED2K':'磁力');
       const host=a.closest('.magnet-name')||a;
       host.after(btn);
@@ -1181,8 +1286,10 @@ async function inspect(force=false){
   try{
     const t=await activeTask(server);
     if(!current())return;
-    if(switching&&t?.h===switching.h&&t.replaceTid===switching.tid&&server.url===switching.server.url&&server.token===switching.server.token){
-      switching.server=server;
+    if(switching&&canSwitch(t)&&t.h===switching.h&&t.src===switching.src&&server.url===switching.server.url&&server.token===switching.server.token){
+      // Recheck immediately before listing candidates. Consent is requested
+      // later for this snapshot, and the server must still match its exact ID.
+      switching=switchSnapshot(t,server);
     }else switching=null;
     if(t&&!switching){
       blocked=true;

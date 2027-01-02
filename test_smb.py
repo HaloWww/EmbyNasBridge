@@ -192,6 +192,60 @@ class SharedDiskTests(unittest.TestCase):
         self.t.dispatch(dict(job,op='error',reason='storage'),None)
         self.assertFalse(db.execute('SELECT 1 FROM thunder_creations').fetchone())
 
+    def test_unconfirmed_creation_expires_retaining_permit_and_accepts_late_id(self):
+        db=self.app.db
+        job,=self.poll()
+        check=dict(job,op='createCheck')
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+        db.execute('UPDATE thunder_creations SET stamp=stamp-61')
+        # A lost reply must free the lane even without a second createCheck.
+        self.t=thunder.Thunder(self.app,self.cfg)
+        self.assertFalse(self.poll())
+        self.assertEqual(self.t.slot_count(),0)
+        self.assertEqual(db.execute('SELECT error FROM tasks').fetchone()[0],thunder.CREATE_PENDING)
+        self.assertEqual(db.execute('SELECT nonce FROM thunder_creations').fetchone()[0],job['nonce'])
+        ack=dict(job,op='progress',tid='42',pct=8,received=325)
+        for invalid in [dict(nonce='e'*32),dict(tid=''),dict(pct=None),dict(op='finish')]:
+            with self.assertRaises(ValueError):self.t.dispatch(dict(ack,**invalid),None)
+        self.assertEqual(self.t.slot_count(),0)
+        self.t.dispatch(ack,None)
+        self.assertEqual(self.t.slot_count(),1)
+        self.assertEqual(self.poll()[0]['tid'],'42')
+        self.assertEqual(db.execute('SELECT received FROM thunder_space').fetchone()[0],325)
+        with self.assertRaises(ValueError):self.t.dispatch(check,None)
+
+    def test_pending_retry_never_creates_twice_or_revives_cancelled(self):
+        db=self.app.db
+        job,=self.poll()
+        check=dict(job,op='createCheck')
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+        db.execute('UPDATE thunder_creations SET stamp=stamp-61')
+        self.assertFalse(self.t.dispatch(check,None))
+        self.assertEqual(self.t.slot_count(),0)
+        self.t.retry(self.h)
+        db.execute("UPDATE tasks SET error=''")
+        self.assertEqual(self.poll()[0]['nonce'],job['nonce'])
+        self.assertFalse(self.t.dispatch(check,None))
+        self.t.dispatch(dict(job,op='error',reason='pending'),None)
+        db.execute("UPDATE tasks SET phase='cancelled'")
+        with self.assertRaises(ValueError):self.t.dispatch(dict(job,op='progress',tid='99',pct=0),None)
+        self.assertFalse(self.t.row(self.h)['tid'])
+        self.assertEqual(db.execute('SELECT count(*) FROM thunder_creations').fetchone()[0],1)
+
+    def test_late_storage_rejection_allows_explicit_retry(self):
+        db=self.app.db
+        job,=self.poll()
+        check=dict(job,op='createCheck')
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+        db.execute('UPDATE thunder_creations SET stamp=stamp-61')
+        self.assertFalse(self.poll())
+        self.t.dispatch(dict(job,op='error',reason='storage'),None)
+        self.assertIn('无法创建下载目录',db.execute('SELECT error FROM tasks').fetchone()[0])
+        self.assertFalse(db.execute('SELECT 1 FROM thunder_creations').fetchone())
+        self.t.retry(self.h)
+        db.execute("UPDATE tasks SET error=''")
+        self.assertTrue(self.t.dispatch(check,None)['allowed'])
+
     def test_accepted_is_not_running(self):
         job,=self.poll()
         for active,paused,msg in [(False,False,'迅雷已接单，等待开始下载'),

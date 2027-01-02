@@ -61,6 +61,18 @@ def audit_delta(app,before,delta):
     audit(app,'面板保存成功 · '+'；'.join(parts))
 
 TERMINAL = ('done', 'cancelled', 'skipped')
+# Counts and filters use the same disjoint buckets. Terminal history (including
+# previously failed cancellations) must never inflate the current error count.
+STATUS_FILTERS = {
+    'active': "(error='' AND phase NOT IN ('queued','deferred','done','cancelled','skipped') OR "
+              "phase='cancelled' AND EXISTS (SELECT 1 FROM thunder_deletions r JOIN thunder_jobs a USING(h,nonce,tid) "
+              "WHERE r.h=tasks.h AND r.historical=3 AND r.state IN ('pending','deleted','missing')))",
+    'queued': "error='' AND phase IN ('queued','deferred')",
+    'failed': "(error!='' AND phase NOT IN ('done','cancelled','skipped') OR "
+              "phase='cancelled' AND EXISTS (SELECT 1 FROM thunder_deletions r JOIN thunder_jobs a USING(h,nonce,tid) "
+              "WHERE r.h=tasks.h AND r.historical=3 AND r.state NOT IN ('pending','deleted','missing')))",
+    'done': "phase='done'",
+}
 QUEUE_ORDER = """ ORDER BY CASE WHEN tasks.h=? THEN 0
         WHEN phase IN ('done','cancelled','skipped') THEN 4
         WHEN error!='' THEN 1 WHEN phase IN ('indexing','notify','cleanup','waiting') THEN 2 ELSE 3 END,
@@ -116,7 +128,84 @@ def queue_overview(app, page=None):
         result.update(page=page,rows=[dict(row) for row in rows])
     return result
 
-def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty=False):
+TASK_JOB = """
+        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState,
+        coalesce(y.moves,0) AS moves,
+        j.tid AS workerTid,j.detail AS _detail,j.pct AS _pct,j.ready AS _ready,j.files!='' AS _files,
+        b.finished AS _finished,b.finished=0 AND s.ack=0 AND s.authorized=0 AS _releasable,
+        EXISTS(SELECT 1 FROM thunder_offers o WHERE o.h=j.h AND o.nonce=j.nonce) AS _offered
+        FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
+        LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
+        LEFT JOIN thunder_jobs j ON j.h=tasks.h LEFT JOIN thunder_space b ON b.h=tasks.h
+        LEFT JOIN thunder_source s ON s.h=tasks.h
+"""
+
+def paired_task(app,where,arg):
+    """The paired script gets the same eligibility checks, never an admin deletion ticket."""
+    rows=app.db.execute("""SELECT tasks.h,tasks.code,src,mode,phase,error,
+        j.detail,j.pct,b.received,j.tid AS replaceTid,j.h IS NOT NULL AS thunder,
+        """+TASK_JOB+' WHERE '+where,(arg,))
+    out=[]
+    for row in rows:
+        task={k:row[k] for k in ('h','code','src','phase','error','detail','pct','received','replaceTid','thunder')}
+        task_context(app.db,task)
+        task['online']=app.thunder.online()
+        context=dict(row)
+        if task['error'] and task['phase']=='waiting' and task['replaceTid']:
+            context['emptyId']=app.thunder.empty_downloads(app.db).get(task['h'])
+        task['canSwitch']=can_switch(app,context,row,getattr(app,'running_h',None))
+        out.append(task)
+    return out
+
+def stage_label(task,job,online,running):
+    phase=task['phase']
+    if task.get('deleteState'):
+        return '删除中' if task['deleteState'] in ('pending','deleted','missing') else '删除未完成'
+    if phase in TERMINAL:return {'done':'已完成','skipped':'已跳过','cancelled':'已取消'}[phase]
+    if task['error']:return '待处理'
+    if phase!='waiting':
+        return {'queued':'排队中','deferred':'等待刮削','local':'本地导入','notify':'通知 Emby',
+                'indexing':'等待收录','cleanup':'清理中'}.get(phase,'处理中')
+    if task.get('pauseState') in ('manual','paused'):return '已暂停'
+    if task.get('pauseState') in ('request','armed'):return '正在让位'
+    if task.get('pauseState')=='resume':return '恢复中'
+    if task.get('rotation') in ('issued','residue'):return '清理中'
+    detail=(task.get('progress') or {}).get('detail','')
+    if job['_ready']:
+        return '刮削中' if task['h']==running else '等待刮削'
+    if job['_files']:return '顺序写入'
+    if job['_finished']:return '等待写入'
+    if not online:return '助手离线'
+    if not task.get('workerTid'):return '等待接单'
+    if detail.startswith('迅雷已暂停'):return '已暂停'
+    if detail=='迅雷下载中':return '下载中'
+    if detail.startswith('迅雷已接单'):return '已接单'
+    if detail=='迅雷等待中':return '等待中'
+    return '待核对'
+
+def can_switch(app,task,row,running):
+    # A view hint only. switch_link still checks identity and ownership under
+    # its write lock, including a task that advanced while the dialog was open.
+    if (task['phase'] not in ('queued','waiting') or task['mode']=='inbox'
+            or running==task['h'] or row['_files'] or row['_ready'] or row['_finished']
+            or row['_pct'] is None or row['_pct']>=100 or row['_releasable']!=1
+            or task['rotation'] in ('issued','residue') or task['pauseState'] not in (None,'manual','paused')
+            or (task['error'] and not task.get('emptyId')) or not getattr(app.thunder,'key',None)):
+        return False
+    if task['workerTid']:
+        if not app.thunder.switch_agent_online():return False
+    elif row['_offered']:return False
+    return not app.db.execute("""SELECT 1 FROM thunder_parts WHERE h=?1
+        UNION ALL SELECT 1 FROM thunder_local WHERE h=?1
+        UNION ALL SELECT 1 FROM checkpoints WHERE h=?1
+        UNION ALL SELECT 1 FROM partials WHERE h=?1
+        UNION ALL SELECT 1 FROM moves WHERE h=?1
+        UNION ALL SELECT 1 FROM retirement WHERE h=?1
+        UNION ALL SELECT 1 FROM thunder_merges WHERE h=?1
+        UNION ALL SELECT 1 FROM thunder_merge_pending WHERE h=?1
+        UNION ALL SELECT 1 FROM imports WHERE h=?1 LIMIT 1""",(task['h'],)).fetchone()
+
+def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty=False,status='all'):
     import time
     if opened is not None:
         if not isinstance(opened,list) or len(opened)>20 or any(not isinstance(x,str) or not 0<len(x)<=64 for x in opened):
@@ -129,31 +218,38 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
     term=str(search).strip().upper()[:64]
     running=getattr(app,'running_h',None)
     pending=app.thunder.empty_downloads(app.db) if hasattr(app,'thunder') else {}
-    condition='instr(code,?)>0'
-    params=[term]
+    if not isinstance(status,str) or (status!='all' and status not in STATUS_FILTERS):
+        raise ValueError('无效的任务状态')
+    counts=app.db.execute("SELECT count(*),"+','.join('COUNT(CASE WHEN '+condition+' THEN 1 END)'
+                           for condition in STATUS_FILTERS.values())+" FROM tasks").fetchone()
+    total_all=counts[0]
+    counts=dict(zip(STATUS_FILTERS,counts[1:]))
+    online=bool(hasattr(app,'thunder') and app.thunder.online())
+    condition=STATUS_FILTERS.get(status,'1')
+    params=[]
+    if term:
+        condition+=' AND instr(tasks.code,?)>0'
+        params.append(term)
     if only_empty:
         condition+=' AND tasks.h IN (SELECT value FROM json_each(?))'
         params.append(json.dumps(list(pending)))
-    total=app.db.execute('SELECT count(*) FROM tasks WHERE '+condition,params).fetchone()[0]
+    total=(counts[status] if status in counts else total_all) if not params else app.db.execute('SELECT count(*) FROM tasks WHERE '+condition,params).fetchone()[0]
     page=min(page,max(0,(total-1)//20))
-    query="""SELECT tasks.h,code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
-        CASE WHEN y.confirmed=1 THEN 'residue' ELSE y.state END AS rotation,p.state AS pauseState,
-        coalesce(y.moves,0) AS moves,
-        (SELECT tid FROM thunder_jobs j WHERE j.h=tasks.h) AS workerTid
-        FROM tasks LEFT JOIN deferred USING(h) LEFT JOIN task_times USING(h)
-        LEFT JOIN thunder_yields y ON y.h=tasks.h LEFT JOIN thunder_pauses p ON p.h=tasks.h
-        WHERE """+condition+""" """+QUEUE_ORDER+"""        LIMIT 20 OFFSET ?"""
+    query="""SELECT tasks.h,tasks.code,mode,src,phase,error,due,reason,created,estimated AS createdEstimated,
+        i.ticket,d.state AS deleteState,"""+TASK_JOB+"""
+        LEFT JOIN task_identity i ON i.h=tasks.h
+        LEFT JOIN thunder_deletions d ON d.h=j.h AND d.nonce=j.nonce AND d.tid=j.tid AND d.historical=3
+        WHERE """+condition+" "+QUEUE_ORDER.replace("ORDER BY ","ORDER BY d.state IS NULL, ",1)+" LIMIT 20 OFFSET ?"
     disks,sizes=app.storage()
     tasks=[]
     policy=app.thunder.slow_policy() if hasattr(app,'thunder') else None
     for row in app.db.execute(query,(*params,running,20*page)):
-        task=dict(row)
+        task={k:row[k] for k in row.keys() if not k.startswith('_')}
         task_context(app.db,task)
         if task['h'] in pending:task['emptyId']=pending[task['h']]
         if task['phase'] not in ('queued','waiting'):task.pop('moves')
         else:
-            recorded=app.db.execute('SELECT received FROM thunder_space WHERE h=?',(task['h'],)).fetchone()
-            if recorded and recorded[0]>0:task['preserveProgress']=True
+            if task.get('receivedBytes',0)>0:task['preserveProgress']=True
             elif task['phase']=='queued' and policy and policy[3] and not task['error']:
                 task['slowMinutes']=policy[0]//60
         if task['phase']=='waiting' and not task['error']:
@@ -178,10 +274,10 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
         if task['phase']=='skipped' and task['mode']=='inbox':task['normalOnly']=app.normal_inbox(task['h'])
         if task['phase'] not in ('done','skipped','cancelled') and not task['error']:
             task['progress']=app.progress.get(task['h'])
-            if task['phase']=='waiting' and app.thunder.online():
+            if task['phase']=='waiting' and online:
                 # The worker may still be copying another video. Do not show
                 # stale percentages or overwrite a live scraper stage.
-                job=app.db.execute('SELECT detail,pct,ready FROM thunder_jobs WHERE h=?',(task['h'],)).fetchone()
+                job=(row['_detail'],row['_pct'],row['_ready']) if row['_pct'] is not None else None
                 previous=task['progress'] or {}
                 if job and job[2] and previous.get('detail','') in ('','迅雷下载中','NAS 正在从共享 SSD 顺序写入','下载完成，等待 NAS 顺序写入'):
                     task['progress']=dict(detail='写入完成，等待刮削入库',pct=100,level='info',extra='',since=None)
@@ -192,6 +288,8 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
                         label={'wait':'迅雷等待中','pause':'迅雷已暂停','error':'迅雷报告失败，等待核对','missing':'迅雷未找到任务'}.get(native.get('status'),label)
                     task['progress']=dict(detail=label,pct=job[1],level='info',extra='',
                         since=previous.get('since') if previous.get('detail')==job[0] else None)
+        task['canSwitch']=can_switch(app,task,row,running)
+        task['stageLabel']=stage_label(task,row,online,running)
         tasks.append(task)
     audit=getattr(getattr(app,'thunder',None),'failure_summary',None)
     failures=[dict(r) for r in app.db.execute("""SELECT t.code,f.tid,f.observed,
@@ -203,7 +301,8 @@ def live(app,env,h=None,page=0,search='',*,opened=None,show_all=False,only_empty
     removals=[dict(r) for r in app.db.execute("""SELECT code,tid,state FROM thunder_deletions
         WHERE state NOT IN ('deleted','missing') OR stamp>=? ORDER BY stamp DESC LIMIT 50""",(int(time.time())-600,))] if audit else []
     return dict(deletions=removals,nativeErrors=failures,failureAudit=audit(app.db) if audit else None,tasks=tasks,page=page,emptyCount=len(pending),total=total,running=running,disks=disks,events=logs(h) if opened is None or show_all else [],
-                now=int(time.time()),watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
+                totalAll=total_all,counts=counts,thunderOnline=online,now=int(time.time()),
+                watch=app.watch_info if env.get('WATCH_DIR') or env.get('WATCH_NORMAL_DIR') else '未启用')
 
 def view(app,env):
     data=current(env)
@@ -261,6 +360,25 @@ def update(server,p,env,Stop):
     with server.app.config_lock:
         return update_locked(server,p,env,Stop)
 
+def migrate_key(app,destination,Stop):
+    source=app.state/'thunder.key'
+    key=app.thunder.key
+    if not key and not os.path.lexists(source):return None
+    if (source.is_symlink() or not source.is_file() or not re.fullmatch('[a-fA-F0-9]{64}',key)
+            or source.read_text().strip()!=key):
+        raise Stop('迅雷助手密钥缺失、格式无效或已变更，请先核对后再迁移状态目录')
+    target=destination/'thunder.key'
+    with target.open('x',encoding='ascii') as out:
+        try:
+            os.fchmod(out.fileno(),0o600)
+            out.write(key+'\n')
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return target
+
 def update_locked(server,p,env,Stop):
     app=server.app
     if p.get('revision')!=app.revision:raise Stop('配置已更新，请刷新后重试')
@@ -284,7 +402,8 @@ def update_locked(server,p,env,Stop):
         audit_delta(app,before,delta)
         app.wake.set()
         return view(app,env)
-    newserver=db=lock=None
+    newserver=db=lock=new_key=None
+    agent_locked=False
     try:
         if (paths|{'EMBY','EMBY_FOLDER_ID'}) & delta.keys():
             if app.db.execute("SELECT 1 FROM tasks WHERE phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
@@ -292,18 +411,33 @@ def update_locked(server,p,env,Stop):
         if {'WATCH_DIR','WATCH_NORMAL_DIR'} & delta.keys() and app.db.execute("SELECT 1 FROM tasks WHERE mode='inbox' AND phase NOT IN ('done','cancelled','skipped') LIMIT 1").fetchone():
             raise Stop('请先完成或取消未结束的目录导入任务')
         dirs=app.check_paths(candidate)
+        # The SMB download root is a service setting, outside panel.current().
+        # Check changed paths, not the underlying volume; sibling roots are fine.
+        changed_paths=delta.keys() & {'WATCH_DIR','WATCH_NORMAL_DIR','STATE','SSD','SCRATCH','LIBRARY'}
+        if changed_paths and env.get('THUNDER_SMB_ROOT'):
+            share=Path(env['THUNDER_SMB_ROOT']).resolve()
+            for k in changed_paths:
+                if not candidate[k]:continue
+                path=Path(candidate[k]).resolve()
+                if share==path or path in share.parents or share in path.parents:
+                    raise Stop('新目录不能与迅雷共享下载目录相同或互相包含')
         if any(not os.access(x,os.W_OK|os.X_OK) for x in dirs):raise Stop('目录没有写入权限')
         if 'STATE' in delta and dirs[0]!=app.state:
-            if any(dirs[0].iterdir()) or dirs[0].stat().st_mode&0o077:raise Stop('新状态目录必须为空，权限 700')
+            if any(dirs[0].iterdir()) or dirs[0].stat().st_mode&0o777!=0o700:raise Stop('新状态目录必须为空，权限 700')
+            agent_locked=app.thunder.lock.acquire(False)
+            if not agent_locked:raise Stop('迅雷助手正在同步，请稍后再迁移状态目录')
             lock=(dirs[0]/'writer.lock').open('x')
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            new_key=migrate_key(app,dirs[0],Stop)
             db=sqlite3.connect(dirs[0]/'tasks.db',check_same_thread=False,isolation_level=None)
             db.row_factory=sqlite3.Row
             app.db.backup(db)
         if {'PORT','BIND'} & delta.keys():
             try:newserver=type(server)((candidate['BIND'],int(candidate['PORT'])),server.RequestHandlerClass)
             except OSError:raise Stop('监听地址不可用或端口被占用，未保存')
+        # panel.json remains anchored to the original startup directory.
         persist(app,candidate)
+        new_key=None
         env.update(candidate)
         app.state,app.ssd,app.lib,app.tmp=dirs
         if db:
@@ -336,6 +470,8 @@ def update_locked(server,p,env,Stop):
         app.wake.set()
         return view(app,env)
     finally:
+        if agent_locked:app.thunder.lock.release()
+        if new_key:new_key.unlink(missing_ok=True)
         if newserver:newserver.server_close()
         if db:
             db.close()
