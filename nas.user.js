@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.32
+// @version      0.7.33
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -47,9 +47,13 @@ function ed2k(raw,match){
 }
 function codeMatch(code){
   const base=bridgeCode(code),alias=ltxCode(base);
-  if(alias!==base){
-    const [studio,num]=base.split('-');
-    return new RegExp('(^|[^A-Z0-9])(?:'+alias.slice(0,-base.length)+')?'+studio+'[-_. ]*0*'+num.replace(/^0+(?=\d)/,'')+'(?![A-Z0-9])','i');
+  const series=/^([A-Z]{2,12})-(\d{2,5})$/.exec(base);
+  if(series){
+    const [,studio,num]=series;
+    const prefix=alias===base?'':'(?:'+alias.slice(0,-base.length)+')?';
+    // Compact catalog filenames attach the HHB edition to a five-digit serial.
+    const serial='(?:[-_. ]*0*'+num.replace(/^0+(?=\d)/,'')+'|'+num.padStart(5,'0')+'hhb)';
+    return new RegExp('(^|[^A-Z0-9])'+prefix+studio+serial+'(?![A-Z0-9])','i');
   }
   const fc2=/^FC2-(?:PPV-)?(\d{5,9})$/.exec(code);
   const serial=/^([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})$/.exec(code);
@@ -217,7 +221,7 @@ async function buttonMagnet(button,match,wait=4500,detailCode,temporary=false,di
       // Only inspect the single plain-text item created in this click, not
       // unrelated clipboard calls made while the Blob is being resolved.
       const item=items?.length===1&&items[0];
-      if(!clicking||settled||waitingBlob||item?.types?.length!==1||item.types[0]!=='text/plain')return write(items);
+      if((!clicking&&!temporary)||settled||waitingBlob||item?.types?.length!==1||item.types[0]!=='text/plain')return write(items);
       waitingBlob=true;
       try{
         const blob=await item.getType('text/plain');
@@ -230,11 +234,11 @@ async function buttonMagnet(button,match,wait=4500,detailCode,temporary=false,di
     });
     document.addEventListener('copy',onCopy,true);
     try{button.click()}finally{clicking=false}
-    // Allow extra time only for a pending Blob created by this click.
+    // Only a dedicated temporary tab may wait for a delayed clipboard call.
     timer=setTimeout(()=>{
-      diagnostic.error=waitingBlob?'复制按钮正在加载链接，等待超时':'复制按钮未返回链接，请重试';
+      diagnostic.error||=waitingBlob?'复制按钮正在加载链接，等待超时':'复制按钮未返回链接，请重试';
       finish();
-    },waitingBlob?wait:Math.min(wait,5000));
+    },waitingBlob||temporary?wait:Math.min(wait,5000));
     return await ready;
   }finally{
     settled=true;
@@ -275,8 +279,19 @@ function copyCaption(button){
 async function readMovie(key,req){
   const temporary=initialHash==='#bridge='+key.slice('lookup:'.length);
   let result={error:'LTXLib 详情页未出现同番号的复制按钮或链接'};
-  for(let i=0;i<60&&Date.now()<req.expires;i++){
-    if(i)await sleep(100);
+  // Background timers may fire only once per second. Wake on hydration and
+  // leave time for the opener to receive a diagnostic before closing the tab.
+  const deadline=Math.min(req.expires-1800,Date.now()+8500);
+  for(let i=0;i<90&&Date.now()<deadline;i++){
+    if(i)await new Promise(resolve=>{
+      let observer;
+      const done=()=>{clearTimeout(timer);observer?.disconnect();resolve()};
+      const timer=setTimeout(done,250);
+      if(typeof MutationObserver==='function'&&document.body){
+        observer=new MutationObserver(done);
+        observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['title','disabled','data-ed2k','href']});
+      }
+    });
     if(!GM_getValue(key))return;
     if(location.pathname!='/movie/'+req.code) return;
     const page=document.querySelector('main')||document.body;
@@ -319,7 +334,7 @@ async function readMovie(key,req){
         if(location.pathname!='/movie/'+req.code||!GM_getValue(key)||Date.now()>req.expires)return;
         try{
           const context=detail(button)?req.code:undefined;
-          const budget=Math.min(copies.length===1?12000:5000,req.expires-Date.now()-500);
+          const budget=Math.min(copies.length===1?12000:5000,req.expires-Date.now()-1800);
           if(budget<=0)break;
           const magnet=await buttonMagnet(button,codePattern,budget,context,temporary,diagnostic);
           if(magnet?.startsWith('ed2k:'))addFile(files,magnet);

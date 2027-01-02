@@ -254,6 +254,17 @@ class PageTest(unittest.TestCase):
         with self.assertRaises(bridge.Stop):b.check_title(item,video)
         with self.assertRaises(bridge.Stop):b.check_title(item,bridge.Path('789TEST-124.mp4'),alias)
 
+    def test_compact_restored_edition(self):
+        name='avfan09.com@snos00213hhb_60fps_restored-LTX.mp4'
+        item=dict(code='SNOS-213',src='LTX',ed2k='ed2k://|file|'+name+'|7227714459|'+'b'*32+'|/')
+        self.assertEqual(bridge.Bridge.download_link(item)[0],'SNOS-213')
+        self.b.check_title(item,bridge.Path(name))
+        for other in ('00214hhb','002130hhb','00213hhb2','00213other'):
+            with self.assertRaises(bridge.Stop):
+                bridge.Bridge.download_link(dict(item,ed2k=item['ed2k'].replace('00213hhb',other)))
+        with self.assertRaises(bridge.Stop):
+            self.b.check_title(item,bridge.Path(name.replace('00213','00214')))
+
     def test_jac_alias_scope(self):
         for serial in ('150','033'):
             code='JAC-'+serial

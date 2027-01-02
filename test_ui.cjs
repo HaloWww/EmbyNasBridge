@@ -457,6 +457,12 @@ async function testLinkHelpers(){
   assert(!inferAlias('TEST-123',[aliasRow('789TEST-124')]));
   assert(!inferAlias('TEST-123',[aliasRow('789TEST-123'),aliasRow('780TEST-123')]));
   assert(!inferAlias('TEST-123',[{...aliasRow('789TEST-124'),innerText:'789TEST-123'}]));
+  const compact='avfan09.com@snos00213hhb_60fps_restored.mp4 LTX';
+  const snos=codeMatch('SNOS-213');
+  assert.equal(ed2k(uri(encodeURIComponent(compact)),snos),uri(encodeURIComponent(compact.replace('.mp4 LTX','-LTX.mp4'))));
+  assert(codeMatch('TEST-012').test('test00012hhb.mp4'));
+  for(const bad of ['00214hhb','002130hhb','00213hhb2','00213other'])
+    assert(!snos.test(compact.replace('00213hhb',bad)));
   const jac=codeMatch('JAC-150');
   assert.equal(ed2k(uri('390JAC-150.ltx.mp4'),jac),uri('390JAC-150.ltx.mp4'));
   assert(namedMagnet('magnet:?xt=urn:btih:'+'a'.repeat(40)+'&dn=[javdb.com]390JAC-150.torrent',jac));
@@ -549,6 +555,8 @@ async function testLinkHelpers(){
   assert.deepEqual(writes.slice(2),Array(4).fill('background text'));
   const hashOnly='magnet:?xt=urn:btih:'+'8'.repeat(40);
   const delayed=value=>({title:'',click(){setTimeout(()=>clip.writeText(value),1)}});
+  const asyncBlob={click(){setTimeout(()=>clip.write([pending(uri(compact),3)]),2)}};
+  assert.equal(await buttonMagnet(asyncBlob,snos,150,'SNOS-213',true),uri(encodeURIComponent(compact.replace('.mp4 LTX','-LTX.mp4'))));
   assert.equal(await buttonMagnet(delayed(hashOnly),match,150,'SONE-892',true),hashOnly);
   assert.equal(await buttonMagnet(delayed(hashOnly+'&dn=SONE-8920.mp4'),match,150,'SONE-892',true),undefined);
   assert.equal(await buttonMagnet(delayed(hashOnly),match,35,'SONE-892',false),undefined);

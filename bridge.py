@@ -166,8 +166,12 @@ def resource_pattern(code,alias=None):
     if re.fullmatch(r'FC2-\d{5,9}',code):return r'FC2[-_. ]*(?:PPV[-_. ]*)?'+code[4:]
     m=re.fullmatch(r'([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})',code)
     alias=alias or catalog_alias(code)
-    if m and alias!=code:return r'(?:'+re.escape(alias[:-len(code)])+')?'+m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
-    if m:return m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
+    if m:
+        prefix='(?:'+re.escape(alias[:-len(code)])+')?' if alias!=code else ''
+        serial=r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
+        if re.fullmatch(r'[A-Z]{2,12}-\d{2,5}',code):
+            serial='(?:'+serial+'|'+m[2].zfill(5)+'HHB)'
+        return prefix+m[1]+serial
     return r'[-_. ]*'.join(code.split('-'))
 
 def ltx_subtitle(url,code):
@@ -1394,6 +1398,10 @@ class Bridge:
             serial=code.split('-')[1].lstrip('0') or '0'
             stem=re.sub(r'(?i)(?<![a-z0-9])CWPBD[-_ ]+0*'+serial+
                         r' +CATWALK +POISON +0*'+serial+r'(?![a-z0-9])',code,stem)
+        # Do not treat a contradictory compact edition as a nameless file.
+        for compact in re.findall(r'(?i)(?<![a-z0-9])\d{0,4}[a-z]{2,12}\d{5}hhb(?![a-z0-9])',stem):
+            if not re.fullmatch(resource_pattern(code,alias),compact,re.I):
+                raise Stop('下载影片番号与任务不符，未入库，请核对')
         actual=filename_code(stem)
         # No name hint is common; contradictory identifiers must not be treated as no hint.
         tokens=re.findall(r'(?i)(?<![a-z0-9])(?:fc2[-_ ]*(?:ppv[-_ ]*)?\d{5,9}|\d{0,4}[a-z]{2,12}[-_ ]+\d{2,9})(?![a-z0-9])',stem)
