@@ -787,7 +787,19 @@ function taskView(root){
     controls.append(verify);
    }
    if(t.phase==='deferred'&&t.reason)extra.append(make('small',t.reason+' · '+(t.due?'下次重试 '+new Date(t.due*1000).toLocaleString():'等待重试')+' '));
-   if(!t.emptyId&&((t.error&&!historicalError)||t.phase==='deferred'||t.phase==='skipped')){
+   if(t.emptyId&&!t.deleteState){
+    const again=make('button','原链接重试');
+    again.onclick=async()=>{
+     if(!confirm('用原链接重新排队 '+t.code+'？保留字幕和刮削资料。'))return;
+     again.disabled=true;
+     try{
+      const r=await api('retry',{h:t.h,emptyId:t.emptyId});
+      if(!r.retried)throw Error('任务状态已变化，请刷新后再试');
+      drafts.delete(t.h);row.snapshot=null;refresh()
+     }catch(e){msg(e.message,true);again.disabled=false}
+    };
+    controls.append(again)
+   }else if(!t.emptyId&&((t.error&&!historicalError)||t.phase==='deferred'||t.phase==='skipped')){
     const removed=t.phase==='waiting'&&t.error==='下载任务已被移除';
     if(t.failedEd2kId){
      const again=make('button','重新提交 ED2K');

@@ -32,6 +32,31 @@ class SharedDiskTests(unittest.TestCase):
         self.t.assign(h,estimate=4096)
         self.t.prepare(h,self.dest)
 
+    def test_original_link_retry(self):
+        db=self.app.db
+        folder=self.share/self.h
+        folder.mkdir()
+        for msg,uri in [(thunder.EMPTY_ED2K,'ed2k://fixture'),(thunder.EMPTY_MAGNET,'')]:
+            db.execute("UPDATE tasks SET phase='waiting',error=?",(msg,))
+            db.execute("UPDATE thunder_jobs SET tid='44',detail=?",(msg,))
+            db.execute("UPDATE thunder_source SET uri=?",(uri,))
+            old=self.t.row(self.h)['nonce']
+            self.assertFalse(self.t.retry_empty(self.h,'43'))
+            residue=folder/'file.xlemule.cfg'
+            residue.write_bytes(b'x')
+            self.assertFalse(self.t.retry_empty(self.h,'44'))
+            residue.unlink()
+            if uri:residue.touch()
+            self.assertTrue(self.t.retry_empty(self.h,'44'))
+            self.assertFalse(self.t.retry_empty(self.h,'44'))
+            self.assertNotEqual(old,self.t.row(self.h)['nonce'])
+            self.assertEqual(db.execute("SELECT uri FROM thunder_source").fetchone()[0],uri)
+            self.assertTrue(self.t.creation_clear(self.h))
+            if uri:
+                residue.write_bytes(b'x')
+                self.assertFalse(self.t.creation_clear(self.h))
+                residue.unlink()
+
     def test_empty_retry_requires_unstarted_task_and_no_media(self):
         folder=self.share/self.h
         folder.mkdir()

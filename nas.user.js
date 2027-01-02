@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Emby NAS Bridge
-// @version      0.7.31
+// @version      0.7.32
 // @match        https://javdb.com/v/*
 // @match        https://ltxlib.dpdns.org/movie/*
 // @grant        unsafeWindow
@@ -46,17 +46,42 @@ function ed2k(raw,match){
   }catch{return}
 }
 function codeMatch(code){
-  // Only this catalog uses 550ENE for JavDB's ENE series.
-  if(/^(?:550)?ENE-\d{3}$/.test(code))
-    return new RegExp('(^|[^A-Z0-9])(?:550)?ENE[-_. ]*0*'+code.slice(-3).replace(/^0+(?=\d)/,'')+'(?![A-Z0-9])','i');
+  const base=bridgeCode(code),alias=ltxCode(base);
+  if(alias!==base){
+    const [studio,num]=base.split('-');
+    return new RegExp('(^|[^A-Z0-9])(?:'+alias.slice(0,-base.length)+')?'+studio+'[-_. ]*0*'+num.replace(/^0+(?=\d)/,'')+'(?![A-Z0-9])','i');
+  }
   const fc2=/^FC2-(?:PPV-)?(\d{5,9})$/.exec(code);
   const serial=/^([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})$/.exec(code);
   const pattern=fc2?'FC2[-_. ]*(?:PPV[-_. ]*)?'+fc2[1]:
     serial?serial[1]+'[-_. ]*0*'+serial[2].replace(/^0+(?=\d)/,''):code.replace(/-/g,'[-_. ]*');
   return new RegExp('(^|[^A-Z0-9])'+pattern+'(?![A-Z0-9])','i');
 }
-function ltxCode(code){return String(code).replace(/^ENE-(\d{3})$/,'550ENE-$1')}
-function bridgeCode(code){return String(code).replace(/^550ENE-(\d{3})$/,'ENE-$1')}
+// Scope inferred aliases to this document. Never learn a global studio mapping.
+let pageAlias;
+function ltxCode(code){
+  if(pageAlias&&code===pageAlias.base)return pageAlias.full;
+  return String(code).replace(/^ENE-(\d{3})$/,'550ENE-$1').replace(/^JAC-(\d{3})$/,'390JAC-$1');
+}
+function bridgeCode(code){
+  if(pageAlias&&code===pageAlias.full)return pageAlias.base;
+  return String(code).replace(/^550ENE-(\d{3})$/,'ENE-$1').replace(/^390JAC-(\d{3})$/,'JAC-$1');
+}
+function inferAlias(base,anchors){
+  if(!/^[A-Z]{2,12}-\d{2,6}$/.test(base)||/^(ENE|JAC)-/.test(base))return;
+  const found=new Set();
+  const pattern=new RegExp('(?:^|[^A-Z0-9])([1-9][0-9]{1,3})'+base.replace('-','[-_ ]')+'(?![A-Z0-9])','i');
+  for(const row of anchors){
+    const label=row.querySelector?.('.name')?.textContent||row.innerText||'';
+    const prefix=pattern.exec(label)?.[1];
+    if(!prefix)continue;
+    const raw=row.getAttribute?.('href')||row.href||'';
+    const match=codeMatch(prefix+base);
+    if(ed2k(raw,match)||(/^magnet:\?/i.test(raw)&&new URL(raw).searchParams.has('dn')&&magnetId(raw,match)))
+      found.add(prefix+base);
+  }
+  if(found.size===1)return {base,full:[...found][0]};
+}
 function magnetId(raw,match,label){
   if(!/^magnet:\?/i.test(raw))return;
   const params=new URL(raw).searchParams;
@@ -426,7 +451,7 @@ function ltxSubtitle(root,code,item){
     if(!/^[a-z0-9_.@~() \[\]-]+$/i.test(stem)||stem.includes('..'))continue;
     stem=stem.replace(/^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)/i,'')
       .replace(/(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$/i,'');
-    if(id(stem)===id(code)||(/^550ENE-[0-9]{3}$/.test(code)&&id(stem)===id(bridgeCode(code))))return value;
+    if(id(stem)===id(code)||(id(bridgeCode(code))===id(stem)||id(ltxCode(code))===id(stem)))return value;
   }
 }
 function pageInfo(root,code,source,record=null,linkedData){
@@ -875,7 +900,7 @@ function availabilityLabel(state){
 }
 let busy=false,observer,watch,target;
 const buttons=new Set();
-const matchesCode=codeMatch(code);
+let matchesCode=codeMatch(code);
 const listSelector=['.magnet-links','#magnets-content'].flatMap(root=>
   ['magnet:','ed2k:','ed2k%3a'].map(s=>root+' a[href^="'+s+'" i]')).join(',');
 const ltxName=s=>matchesCode.test(s)&&/(?:^|[^A-Z0-9])LTX(?![A-Z0-9])/i.test(s);
@@ -910,7 +935,13 @@ function sameResource(a,b){
 }
 function listResources(){
   const available=availability()==='available',rows=new Map();
-  for(const a of document.querySelectorAll(listSelector)){
+  const anchors=document.querySelectorAll(listSelector);
+  if(!onLtx){
+    pageAlias=undefined;
+    pageAlias=inferAlias(code,anchors);
+    matchesCode=codeMatch(code);
+  }
+  for(const a of anchors){
     const item=listResource(a,available);
     if(item)rows.set(a,item);
   }
@@ -1103,6 +1134,7 @@ async function send(event,button,src,item){
     if(p.ed2k)p.sizeBytes=Number(p.ed2k.split('|')[3]);
     else if(item.row)p.sizeBytes=rowSize(item.row);
     p.code=bridgeCode(code);
+    if(pageAlias)p.catalogCode=pageAlias.full;
     p.origin=location.origin+location.pathname;
     const swap=switching;
     if(swap){

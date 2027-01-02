@@ -242,6 +242,31 @@ class PageTest(unittest.TestCase):
         with self.assertRaisesRegex(bridge.Stop,'之前已经换掉'):
             bridge.Bridge.check_previous(b.db,CODE,old)
 
+    def test_page_scoped_alias(self):
+        b=self.b
+        item=dict(self.payload,origin='https://javdb.com/v/abc',catalogCode='789TEST-123')
+        for bad in ('789TEST-124','789JAC-123','0TEST-123'):
+            with self.assertRaises(bridge.Stop):b.enqueue(dict(item,catalogCode=bad))
+        h=b.enqueue(item)['h']
+        alias=b.db.execute('SELECT alias FROM task_aliases WHERE h=?',(h,)).fetchone()[0]
+        video=bridge.Path('789TEST-123.mp4')
+        b.check_title(item,video,alias)
+        with self.assertRaises(bridge.Stop):b.check_title(item,video)
+        with self.assertRaises(bridge.Stop):b.check_title(item,bridge.Path('789TEST-124.mp4'),alias)
+
+    def test_jac_alias_scope(self):
+        for serial in ('150','033'):
+            code='JAC-'+serial
+            for prefix in ('390','','391'):
+                name=prefix+code+'.ltx.mp4'
+                item=dict(code=code,src='LTX',ed2k='ed2k://|file|'+name+'|12345|'+'b'*32+'|/')
+                if prefix=='391':
+                    with self.assertRaises(bridge.Stop):bridge.Bridge.download_link(item)
+                    with self.assertRaises(bridge.Stop):self.b.check_title(item,bridge.Path(name))
+                else:
+                    self.assertEqual(bridge.Bridge.download_link(item)[0],code)
+                    self.b.check_title(item,bridge.Path(name))
+
     def test_ene_alias_scope(self):
         for code in ['ENE-015','ENE-022']:
             name='550'+code+'-LTX.mp4'

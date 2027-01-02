@@ -770,11 +770,22 @@ class Thunder:
         return {}
 
     def creation_clear(self,h):
-        # Only a failed magnet retry may reuse its torrent metadata.
-        db=self.app.db
         if self.cleared_folder(h):return True
-        if not db.execute("SELECT 1 FROM thunder_retired_claims WHERE h=? AND reason='requeue-magnet'",(h,)).fetchone():return False
-        return self.magnet_metadata_only(h)
+        retired=self.app.db.execute('SELECT reason FROM thunder_retired_claims WHERE h=? ORDER BY rowid DESC LIMIT 1',(h,)).fetchone()
+        if not retired:return False
+        if retired[0]=='resubmit-ed2k':return self.empty_ed2k_control(h)
+        return retired[0]=='requeue-magnet' and self.magnet_metadata_only(h)
+
+    def empty_ed2k_control(self,h):
+        # Thunder sometimes leaves one empty ED2K control file. Never remove it.
+        try:
+            require(re.fullmatch(r'[0-9a-f]{40}',h))
+            folder=self.local_root()/h
+            if folder.resolve()!=folder:return False
+            cfg,=folder.iterdir()
+            st=cfg.lstat()
+            return cfg.name.endswith('.xlemule.cfg') and stat.S_ISREG(st.st_mode) and st.st_size==0
+        except (OSError,ValueError,RuntimeError):return False
 
     def create_once(self,h,row):
         db=self.app.db
@@ -1055,22 +1066,41 @@ class Thunder:
             AND d.received=0 AND d.finished=0 AND s.authorized=0 AND s.ack=0
             AND NOT EXISTS (SELECT 1 FROM thunder_parts WHERE h=j.h)""",(h,EMPTY_ED2K)).fetchone()
 
-    def resubmit_ed2k(self,h,tid):
+    def retry_empty(self,h,tid):
+        # A claim is single use. Keep its history so the Agent can still
+        # veto a duplicate if the previous download resumed in the meantime.
         db=self.app.db
         with self.lock:
-            row=self.failed_ed2k(db,h)
+            if not tid or self.empty_downloads(db).get(h)!=tid:return 0
+            if db.execute("""SELECT 1 FROM thunder_jobs j JOIN thunder_failure_observations f
+                    USING(h,nonce,tid) WHERE j.h=? AND (f.received>0 OR f.status NOT IN ('missing','error'))""",(h,)).fetchone():return 0
+            ed=self.failed_ed2k(db,h)
+            if not ed and not db.execute("SELECT 1 FROM thunder_source WHERE h=? AND coalesce(uri,'')=''",(h,)).fetchone():return 0
+            if self.share and not self.cleared_folder(h):
+                if not (self.empty_ed2k_control(h) if ed else self.magnet_metadata_only(h)):return 0
+            return self._renew_empty(h,'resubmit-ed2k' if ed else 'requeue-magnet')
+
+    def resubmit_ed2k(self,h,tid):
+        with self.lock:
+            row=self.failed_ed2k(self.app.db,h)
             if not row or row[0]!=tid:return 0
-            db.execute('SAVEPOINT new_ed2k_claim')
-            try:
-                self.remember_retired(db,h,'resubmit-ed2k')
-                db.execute("UPDATE thunder_jobs SET nonce=?,tid='',detail='' WHERE h=?",
-                           (secrets.token_hex(16),h))
-                db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=?",(h,))
-                self.holds.discard(h)
-            except BaseException:
-                db.execute('ROLLBACK TO new_ed2k_claim')
-                raise
-            finally:db.execute('RELEASE new_ed2k_claim')
+            return self._renew_empty(h,'resubmit-ed2k')
+
+    def _renew_empty(self,h,reason):
+        db=self.app.db
+        if db.execute("SELECT 1 FROM thunder_deletions WHERE h=? AND state='pending'",(h,)).fetchone():return 0
+        db.execute('SAVEPOINT new_empty_claim')
+        try:
+            self.remember_retired(db,h,reason)
+            require(db.execute("UPDATE thunder_jobs SET nonce=?,tid='',detail='' WHERE h=?",
+                               (secrets.token_hex(16),h)).rowcount==1)
+            require(db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND error!=''",(h,)).rowcount==1)
+        except BaseException:
+            db.execute('ROLLBACK TO new_empty_claim')
+            raise
+        finally:db.execute('RELEASE new_empty_claim')
+        self.holds.discard(h)
+        self.local_dirty=True
         self.app.wake.set()
         return 1
 
@@ -1433,20 +1463,7 @@ class Thunder:
              '错误：未找到唯一可回传的完整主视频，请检查文件列表')).fetchone()
         if not failed:return False
         if not self.magnet_metadata_only(h):return False
-        db.execute('SAVEPOINT empty_magnet')
-        try:
-            self.remember_retired(db,h,'requeue-magnet')
-            require(db.execute("""UPDATE thunder_jobs SET nonce=?,tid='',detail=''
-                WHERE h=? AND nonce=? AND tid=?""",(secrets.token_hex(16),h,*failed)).rowcount==1)
-            require(db.execute("UPDATE tasks SET phase='queued',error='' WHERE h=? AND phase='waiting' AND error!=''",(h,)).rowcount==1)
-        except BaseException:
-            db.execute('ROLLBACK TO empty_magnet')
-            raise
-        finally:db.execute('RELEASE empty_magnet')
-        self.holds.discard(h)
-        self.local_dirty=True
-        self.app.wake.set()
-        return True
+        return bool(self._renew_empty(h,'requeue-magnet'))
 
     def retry(self,h):
         db=self.app.db

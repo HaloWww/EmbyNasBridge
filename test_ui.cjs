@@ -448,10 +448,19 @@ async function testLinkHelpers(){
     addEventListener(kind,fn,capture){assert.equal(kind,'copy');assert(capture);assert(!handler);handler=fn},
     removeEventListener(kind,fn,capture){assert.equal(kind,'copy');assert(capture);assert.equal(handler,fn);handler=null}
   };
-  const {ed2k,codeMatch,buttonMagnet,namedMagnet,addFile}=vm.runInNewContext(
-    source.slice(start,end)+';({ed2k,codeMatch,buttonMagnet,namedMagnet,addFile})',
+  const {ed2k,codeMatch,buttonMagnet,namedMagnet,addFile,inferAlias}=vm.runInNewContext(
+    source.slice(start,end)+';({ed2k,codeMatch,buttonMagnet,namedMagnet,addFile,inferAlias})',
     {URL,TextEncoder,document:doc,unsafeWindow:{navigator:nav},setTimeout,clearTimeout});
   const match=codeMatch('SONE-892'),uri=name=>'ed2k://|file|'+name+'|9876543210|'+'a'.repeat(32)+'|/';
+  const aliasRow=n=>({innerText:n+'.mp4',href:uri(n+'.mp4')});
+  assert.equal(inferAlias('TEST-123',[aliasRow('789TEST-123')]).full,'789TEST-123');
+  assert(!inferAlias('TEST-123',[aliasRow('789TEST-124')]));
+  assert(!inferAlias('TEST-123',[aliasRow('789TEST-123'),aliasRow('780TEST-123')]));
+  assert(!inferAlias('TEST-123',[{...aliasRow('789TEST-124'),innerText:'789TEST-123'}]));
+  const jac=codeMatch('JAC-150');
+  assert.equal(ed2k(uri('390JAC-150.ltx.mp4'),jac),uri('390JAC-150.ltx.mp4'));
+  assert(namedMagnet('magnet:?xt=urn:btih:'+'a'.repeat(40)+'&dn=[javdb.com]390JAC-150.torrent',jac));
+  for(const bad of ['391JAC-150','390JAC-151','1390JAC-150'])assert(!jac.test(bad));
   const base=uri('550ENE-015.mp4'),suffix='h='+'Z7'.repeat(16);
   const extended=base.replace('|/','|'+suffix+'|/');
   for(const raw of [extended,encodeURIComponent(extended),'ed2k://'+encodeURIComponent(extended.slice(7))]){

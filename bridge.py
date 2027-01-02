@@ -145,12 +145,28 @@ def code_of(s):
         raise Stop('番号格式无效')
     return re.sub(r'^FC2-PPV-(\d{5,9})$',r'FC2-\1',s)
 
-def resource_pattern(code):
+def catalog_alias(code):
+    if re.fullmatch(r'JAC-\d{3}',code):return '390'+code
+    if re.fullmatch(r'ENE-\d{3}',code):return '550'+code
+    return code
+
+def task_alias(p,code):
+    alias=p.get('catalogCode')
+    if alias is None:return None
+    if (not panel.origin(p.get('origin')).startswith('https://javdb.com/v/')
+            or not re.fullmatch(r'[A-Z]{2,12}-\d{2,6}',code)
+            or not isinstance(alias,str) or not re.fullmatch(r'[1-9]\d{1,3}'+code,alias)
+            or catalog_alias(code) not in (code,alias)):
+        raise Stop('页面番号别名与任务不符')
+    return alias
+
+def resource_pattern(code,alias=None):
     # Numeric serials may be padded differently on JavDB and on disk.
     # Keep calendar IDs, FC2 and compound identifiers exact.
     if re.fullmatch(r'FC2-\d{5,9}',code):return r'FC2[-_. ]*(?:PPV[-_. ]*)?'+code[4:]
     m=re.fullmatch(r'([A-Z0-9]*[A-Z][A-Z0-9]*)-(\d{2,6})',code)
-    if re.fullmatch(r'ENE-\d{3}',code):return r'(?:550)?ENE[-_. ]*0*'+(code[4:].lstrip('0') or '0')
+    alias=alias or catalog_alias(code)
+    if m and alias!=code:return r'(?:'+re.escape(alias[:-len(code)])+')?'+m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
     if m:return m[1]+r'[-_. ]*0*'+(m[2].lstrip('0') or '0')
     return r'[-_. ]*'.join(code.split('-'))
 
@@ -163,7 +179,7 @@ def ltx_subtitle(url,code):
     if not re.fullmatch(r'[a-z0-9_.@~() \[\]-]+',stem) or '..' in stem:return None
     stem=re.sub(r'^(?:[a-z]+(?: [a-z]+){1,4} ~ |[0-9]+\.com@)','',stem)
     stem=re.sub(r'(?:[ ._-]+(?:v\d{1,2}|ch|zh|\[zh\]|fixed|azer|whisper(?:jav)?|ja|u|\(extract from english\)))+$','',stem)
-    if key(stem)!=key(code) and not (re.fullmatch(r'ENE-\d{3}',code) and key(stem)=='550'+key(code)):return None
+    if key(stem)!=key(code) and key(stem)!=key(catalog_alias(code)):return None
     return {'zh-cn':'zh-Hans','zh-tw':'zh-Hant','zh-hans':'zh-Hans','zh-hant':'zh-Hant'}.get(m[2].lower(),m[2].lower())
 
 def fetch_srt(url,code):
@@ -212,7 +228,7 @@ def clean_page(raw,code):
         title=text(item.get('title'),480)
         prefix=re.match(r'^([A-Za-z0-9]{2,18}-(?:PPV-)?\d{2,9})\b',title,re.I)
         if prefix:
-            if code_of(prefix[1].upper())!=code and not (src=='ltx' and re.fullmatch(r'ENE-\d{3}',code) and prefix[1].upper()=='550'+code):continue
+            if code_of(prefix[1].upper())!=code and not (src=='ltx' and prefix[1].upper()==catalog_alias(code)):continue
             title=title[prefix.end():].lstrip(' -:|')
         if title and not re.fullmatch(r'JavDB|LTX(?:Lib)?|加载中|影片详情|资源详情|破解版',title,re.I):info['title']=title
         for k in ('plot','director','maker','label','series'):
@@ -389,6 +405,8 @@ class Bridge:
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_task_subtitle AFTER DELETE ON tasks
             BEGIN DELETE FROM ltx_subtitles WHERE h=OLD.h; END''')
         self.db.execute('CREATE TABLE IF NOT EXISTS page_metadata(h TEXT PRIMARY KEY,code TEXT NOT NULL,payload TEXT NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS task_aliases(h TEXT PRIMARY KEY,alias TEXT NOT NULL)')
+        self.db.execute('CREATE TRIGGER IF NOT EXISTS delete_alias AFTER DELETE ON tasks BEGIN DELETE FROM task_aliases WHERE h=OLD.h; END')
         self.db.execute('CREATE TABLE IF NOT EXISTS task_origins(h TEXT PRIMARY KEY,url TEXT NOT NULL)')
         self.db.execute('''CREATE TRIGGER IF NOT EXISTS delete_origin AFTER DELETE ON tasks
             BEGIN DELETE FROM task_origins WHERE h=OLD.h; END''')
@@ -901,13 +919,14 @@ class Bridge:
     @staticmethod
     def download_link(p,*,replacement=False):
         c=code_of(p['code'])
+        alias=task_alias(p,c)
         ed=p.get('ed2k')
         if ed is not None:
             from urllib.parse import quote
             m=re.fullmatch(r'ed2k://\|file\|([^|]{1,2048})\|([1-9]\d{0,11})\|([0-9a-fA-F]{32})\|(?:[hH]=[A-Za-z2-7]{32}\|)?/',ed if isinstance(ed,str) else '')
             if not m or p.get('magnet') or int(m[2])>=120*2**30:raise Stop('ED2K 链接格式或大小错误')
             name=unquote(m[1],errors='strict')
-            pattern=resource_pattern(c)
+            pattern=resource_pattern(c,alias)
             if (name.startswith('.') or re.search(r'[\x00-\x1f\x7f"<>|:*/?\\]|%[a-fA-F0-9]{2}',name)
                 or len(name.encode())>240 or Path(name).suffix.lower() not in VIDEO
                 or not re.search(r'(?i)(?<![A-Z0-9])'+pattern+r'(?![A-Z0-9])',name)):
@@ -921,7 +940,7 @@ class Bridge:
                 # before authorizing removal of an existing download.
                 for name in parse_qs(urlsplit(p['magnet']).query).get('dn',[]):
                     name=unicodedata.normalize('NFKC',name)
-                    if re.search(r'(?i)(?<![a-z0-9])'+resource_pattern(c)+r'(?![a-z0-9])',name):continue
+                    if re.search(r'(?i)(?<![a-z0-9])'+resource_pattern(c,alias)+r'(?![a-z0-9])',name):continue
                     if re.fullmatch(r'(?i)(?:movie|video|part|disc|cd|sample)[- _]\d+(?:\.\w+)?',name):continue
                     if not filename_code(name) and not re.fullmatch(r'\d{6}-\d{3}',c):continue
                     try:Bridge.check_title({'code':c},Path(name+'.mp4'))
@@ -1131,7 +1150,7 @@ class Bridge:
                                 if dst.parent.resolve()!=dst.parent:raise Stop('字幕缓存目录异常')
                                 if not os.path.lexists(dst):os.link(src,dst)
                                 elif dst.is_symlink() or not src.samefile(dst):raise Stop('字幕缓存冲突')
-                        for table in ('task_origins','page_metadata','ltx_subtitles','task_times','events','replacements','clips','coexist','keep_both'):
+                        for table in ('task_aliases','task_origins','page_metadata','ltx_subtitles','task_times','events','replacements','clips','coexist','keep_both'):
                             db.execute('UPDATE '+table+' SET h=? WHERE h=?',(new,h))
                         db.execute('UPDATE thunder_source SET h=?,uri=? WHERE h=?',(new,ed,h))
                         db.execute("UPDATE thunder_jobs SET h=?,tid='',nonce=?,detail='' WHERE h=?",(new,secrets.token_hex(16),h))
@@ -1238,6 +1257,7 @@ class Bridge:
                 self.thunder.assign(h,ed,estimate,db=db)
                 db.execute("INSERT INTO tasks(rowid,h,code,src,mode,phase,error) VALUES(?,?,?,?,?,?,'')",
                            (t['position'],h,c,p['src'],t['mode'],phase))
+                if p.get('catalogCode'):db.execute("INSERT INTO task_aliases VALUES(?,?)",(h,p['catalogCode']))
                 if url:db.execute("INSERT INTO task_origins VALUES(?,?)",(h,url))
                 # Recompute library ownership, clip migration and 4K coexistence for the new version.
                 for table in (() if changed else ('replacements','clips','coexist','keep_both','thunder_targets')):
@@ -1316,6 +1336,7 @@ class Bridge:
                 self.thunder.assign(h,ed,estimate)
                 self.store_page(h,c,p.get('page'))
                 self.db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,'')",(h,c,p['src'],mode,phase))
+            if p.get('catalogCode'):self.db.execute('INSERT OR REPLACE INTO task_aliases VALUES(?,?)',(h,p['catalogCode']))
             if url:self.db.execute('INSERT OR REPLACE INTO task_origins VALUES(?,?)',(h,url))
             url=p.get('subtitle')
             sub=bool(ltx_subtitle(url,c))
@@ -1353,7 +1374,7 @@ class Bridge:
         raise Stop('旧下载任务未分配给虚拟机迅雷，保留文件，请核对后取消')
 
     @staticmethod
-    def check_title(t,video):
+    def check_title(t,video,alias=None):
         code=code_of(t['code'])
         stem=video.stem
         # Site prefixes are not part of the six-digit calendar identifier.
@@ -1381,7 +1402,7 @@ class Bridge:
         # JavDB lists 300MIUM titles as MIUM. Preserve other numeric studios.
         allowed={code}
         if re.fullmatch(r'MIUM-\d{2,9}',code):allowed.add('300'+code)
-        pattern=resource_pattern(code)
+        pattern=resource_pattern(code,alias)
         def mismatch(value):
             return value and value not in allowed and not re.fullmatch(pattern,value,re.I)
         # A compound identifier can be truncated by filename_code (e.g. HEYDOUGA-4030-865).
@@ -1394,7 +1415,8 @@ class Bridge:
     def download_inventory(self,t,folder,video,files):
         code=code_of(t['code'])
         stem=code+('-LTX' if t['src']=='LTX' else '')
-        self.check_title(t,video)
+        alias=self.db.execute('SELECT alias FROM task_aliases WHERE h=?',(t['h'],)).fetchone() if 'h' in t.keys() and hasattr(self,'db') else None
+        self.check_title(t,video,alias[0] if alias else None)
         names=[video.name]
         entries={}
         extras=False
@@ -3136,6 +3158,14 @@ class API(BaseHTTPRequestHandler):
                 try:
                     result={'retried':app.thunder.resubmit_ed2k(p['h'],p['tid'])}
                     if result['retried']:app.progress.pop(p['h'],None)
+                finally:app.apply_lock.release()
+            elif self.path=='/settings/retry' and 'emptyId' in p:
+                if not app.apply_lock.acquire(False):raise Stop('任务正在处理，请稍后再试')
+                try:
+                    if not app.thunder.retry_empty(p['h'],p['emptyId']):
+                        raise Stop('任务状态已变化或目录有残留数据，未重新下载，请刷新核对')
+                    app.progress.pop(p['h'],None)
+                    result={'retried':1}
                 finally:app.apply_lock.release()
             elif self.path in ('/retry','/settings/retry'):
                 app.db.execute("DELETE FROM index_wait WHERE h=? AND EXISTS(SELECT 1 FROM tasks WHERE h=? AND error!='')",(p['h'],p['h']))
